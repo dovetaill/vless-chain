@@ -2,7 +2,24 @@ use super::*;
 
 const MAX_BODY: usize = 256 * 1024;
 const MAX_PROXIES: usize = 100;
-static REQUESTS: Mutex<BTreeMap<std::net::IpAddr, (u64, u32)>> = Mutex::new(BTreeMap::new());
+pub(super) type RequestCounts = Mutex<BTreeMap<std::net::IpAddr, (u64, u32)>>;
+static REQUESTS: RequestCounts = Mutex::new(BTreeMap::new());
+
+pub(super) fn count_request(
+    requests: &RequestCounts, peer: std::net::IpAddr, at: u64, limit: u32, action: &str,
+) -> ApiResult<()> {
+    let mut requests = requests.lock().unwrap();
+    requests.retain(|_, (since, _)| at.saturating_sub(*since) < 60);
+    if requests.len() >= 4096 && !requests.contains_key(&peer) {
+        return Err(error(StatusCode::TOO_MANY_REQUESTS, &format!("{action}繁忙，请稍后重试")));
+    }
+    let bucket = requests.entry(peer).or_insert((at, 0));
+    if bucket.1 >= limit {
+        return Err(error(StatusCode::TOO_MANY_REQUESTS, &format!("{action}过于频繁，请稍后重试")));
+    }
+    bucket.1 += 1;
+    Ok(())
+}
 
 #[derive(Deserialize)]
 struct Lookup {
@@ -222,7 +239,11 @@ fn lookup_result(doc: &Document, input: Lookup, at: u64) -> ApiResult<Value> {
     let lines: Vec<_> = lines
         .into_iter()
         .map(|line| {
-            let view = chain_panel::rental::view(doc, line, at);
+            let mut view = chain_panel::rental::view(doc, line, at);
+            if let Some(traffic) = view["traffic"].as_object_mut() {
+                traffic.remove("client_ips");
+                traffic.remove("client_ip_count");
+            }
             let rental = &view["rental"];
             json!({"id":line.id,"name":line.name,"status":view["rental_status"],"customer_plan_id":view["customer_plan_id"],
             "multiplier":view["multiplier"],"traffic":view["traffic"],"limits":line.limits,"sync_status":view["sync_status"],
@@ -236,21 +257,7 @@ fn lookup_result(doc: &Document, input: Lookup, at: u64) -> ApiResult<Value> {
 pub async fn lookup(State(app): State<App>, request: Request) -> ApiResult<Json<Value>> {
     let at = now();
     let peer = client_ip_from_request(&request);
-    {
-        let mut requests = REQUESTS.lock().unwrap();
-        requests.retain(|_, (since, _)| at.saturating_sub(*since) < 60);
-        if requests.len() >= 4096 && !requests.contains_key(&peer) {
-            return Err(error(StatusCode::TOO_MANY_REQUESTS, "查询繁忙，请稍后重试"));
-        }
-        let bucket = requests.entry(peer).or_insert((at, 0));
-        if bucket.1 >= 120 {
-            return Err(error(
-                StatusCode::TOO_MANY_REQUESTS,
-                "查询过于频繁，请稍后重试",
-            ));
-        }
-        bucket.1 += 1;
-    }
+    count_request(&REQUESTS, peer, at, 120, "查询")?;
     let body = axum::body::to_bytes(request.into_body(), MAX_BODY)
         .await
         .map_err(|_| error(StatusCode::PAYLOAD_TOO_LARGE, "查询内容不能超过 256 KiB"))?;
@@ -279,8 +286,24 @@ pub async fn query_link(State(app): State<App>, Path(id): Path<String>) -> ApiRe
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+    #[test]
+    fn public_lookup_preserves_usage_without_client_addresses_or_count() {
+        let mut doc = document();
+        doc.nodes[0].report.traffic.insert("one".into(), Traffic {
+            connections: 4, client_ip_count: 1,
+            client_ips: vec![ClientIp { ip: "203.0.113.78".into(), last_seen: 2, connections: 4 }],
+            ..Default::default()
+        });
+        let result = lookup_result(&doc, Lookup { config: Some(node("trojan").to_string()), token: None }, 2).unwrap();
+        let row = &result["lines"][0]["traffic"];
+        assert_eq!(row["connections"], 4);
+        assert!(row.get("client_ips").is_none() && row.get("client_ip_count").is_none());
+        assert!(!result.to_string().contains("203.0.113.78"));
+        assert_eq!(doc.nodes[0].report.traffic["one"].client_ip_count, 1);
+    }
+
     #[test]
     fn customer_member_link_cannot_read_another_member_or_backend_identity() {
         let mut doc=document();
@@ -309,7 +332,7 @@ mod tests {
             "uuid":"00000000-0000-4000-8000-000000000001", "password":"secret", "tls":true})
     }
 
-    fn document() -> Document {
+    pub(crate) fn document() -> Document {
         let server: Node = serde_json::from_value(json!({"id":"server", "name":"server", "host":"proxy.example",
             "token_hash":"private-agent-token", "reality":{"target":"origin.example:443", "server_name":"origin.example",
             "private_key":"private", "public_key":"public", "short_id":"abcd"}})).unwrap();

@@ -189,6 +189,8 @@ export function ProxyList({
   const [attention, setAttention] = useState("");
   const [selected, setSelected] = useState<string[]>([]);
   const [modal, setModal] = useState<ReactNode>(null);
+  const [policyId, setPolicyId] = useState<string>();
+  const policyLine = state.lines.find((line) => line.id === policyId);
   const [error, setError] = useState("");
   const [pending, setPending] = useState(false);
   const close = () => setModal(null);
@@ -799,15 +801,7 @@ export function ProxyList({
                                 <>
                                   <DropdownMenuSeparator />
                                   <DropdownMenuItem
-                                    onSelect={() =>
-                                      setModal(
-                                        <AccessPolicyEditor
-                                          line={line}
-                                          close={close}
-                                          saved={saved}
-                                        />,
-                                      )
-                                    }
+                                    onSelect={() => setPolicyId(line.id)}
                                   >
                                     <Shield />
                                     网站 / 端口 / 连接限制
@@ -920,6 +914,7 @@ export function ProxyList({
       </CardFooter>
 
       {modal}
+      {policyLine && <AccessPolicyEditor line={policyLine} now={state.time} close={() => setPolicyId(undefined)} saved={saved} />}
     </Card>
   );
 }

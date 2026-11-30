@@ -10,6 +10,7 @@ use std::{
 
 pub const DEFAULT_PROXY_CONNECTIONS: usize = 4096;
 pub const MAX_PROXY_CONNECTIONS: usize = 20_480;
+pub const MAX_CLIENT_IPS: usize = 1024;
 const DNS_CACHE_TTL: Duration = Duration::from_secs(30);
 const DNS_CACHE_MAX: usize = 4096;
 
@@ -23,6 +24,8 @@ pub struct Policy {
     pub udp: String,
     pub udp_ports: Vec<u16>,
     pub max_connections: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_client_ips: Option<usize>,
 }
 
 #[derive(Clone, Default, Serialize, Deserialize, Debug)]
@@ -127,6 +130,10 @@ pub fn compile(doc: &crate::model::Document, id: &str) -> Result<CompiledPolicy>
     ensure!(
         policy.max_connections.is_none_or(|n| (1..=MAX_PROXY_CONNECTIONS).contains(&n)),
         "连接上限须为 1–{MAX_PROXY_CONNECTIONS}"
+    );
+    ensure!(
+        policy.max_client_ips.is_none_or(|n| (1..=MAX_CLIENT_IPS).contains(&n)),
+        "同时在线 IP 上限须为 1–{MAX_CLIENT_IPS}"
     );
     ensure!(
         policy
@@ -404,6 +411,21 @@ mod tests {
         for (value, valid) in [(None, true), (Some(1), true), (Some(1024), true),
             (Some(20_480), true), (Some(0), false), (Some(20_481), false)] {
             doc.access_policies.entry("line".into()).or_default().max_connections = value;
+            assert_eq!(compile(&doc, "line").is_ok(), valid);
+        }
+    }
+    #[test]
+    fn client_ip_limit_bounds() {
+        let mut doc = crate::model::Document::default();
+        let line = serde_json::from_value(serde_json::json!({
+            "id":"line","name":"test","hops":[],"access":{"protocol":"vless"}
+        })).unwrap();
+        doc.lines.push(line);
+        let unchanged = serde_json::to_value(compile(&doc, "line").unwrap()).unwrap();
+        assert!(unchanged["policy"].get("max_client_ips").is_none());
+        for (limit, valid) in [(None, true), (Some(0), false), (Some(1), true),
+            (Some(MAX_CLIENT_IPS), true), (Some(MAX_CLIENT_IPS + 1), false)] {
+            doc.access_policies.entry("line".into()).or_default().max_client_ips = limit;
             assert_eq!(compile(&doc, "line").is_ok(), valid);
         }
     }

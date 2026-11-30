@@ -23,6 +23,7 @@ import {
 } from "./ui/card";
 import { Input } from "./ui/input";
 import { Popover, PopoverContent, PopoverTrigger } from "./ui/popover";
+import { ClientIpList } from "./rental-shared";
 import { Progress } from "./ui/progress";
 import {
   Empty,
@@ -781,11 +782,13 @@ export function RulesLibrary() {
 
 export function AccessPolicyEditor({
   line,
+  now,
   close,
   saved,
   request = api,
 }: {
   line: Line;
+  now: number;
   close: () => void;
   saved: () => Promise<void>;
   request?: typeof api;
@@ -834,6 +837,7 @@ export function AccessPolicyEditor({
                 denied_ports: ports(field(data, "denied")),
                 udp_ports: ports(field(data, "udp_ports")),
                 max_connections: number(data, "connections"),
+                max_client_ips: number(data, "client_ips"),
               });
               await saved();
               close();
@@ -968,6 +972,20 @@ export function AccessPolicyEditor({
             </Field>
           </div>
 
+          <div className="grid gap-3.5 sm:grid-cols-2">
+            <Field label="同时在线客户端 IP 上限">
+              <Input name="client_ips" type="number" min={1} max={1024}
+                placeholder="不限（单人防分享建议填 2–3）" defaultValue={policy.max_client_ips ?? ""} />
+            </Field>
+            <div className="space-y-2">
+              <h4 className="text-[13px] font-medium">在线客户端 IP</h4>
+              {line.traffic && (now - line.traffic.sampled_at > 30 || line.rental_status === "offline") ? (
+                <p className="muted">等待节点更新在线数据</p>
+              ) : line.traffic?.client_ips?.length ? (
+                <ClientIpList clients={line.traffic.client_ips} now={now} />
+              ) : <p className="muted">当前无在线客户端 IP</p>}
+            </div>
+          </div>
           <div className="grid gap-3.5 sm:grid-cols-2">
             <Field label="UDP 策略">
               <select

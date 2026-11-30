@@ -1,3 +1,8 @@
+export interface ClientIp {
+  ip: string;
+  last_seen: number;
+  connections: number;
+}
 export interface Traffic {
   charged?: number | null;
   upload: number;
@@ -5,6 +10,8 @@ export interface Traffic {
   upload_bps: number;
   download_bps: number;
   connections: number;
+  client_ips?: ClientIp[];
+  client_ip_count?: number;
   sampled_at: number;
   blocked: boolean;
   days: Record<string, [number, number]>;
@@ -185,6 +192,28 @@ export interface Security {
   origin: string;
   passkeys: { id: string; name: string; created: number }[];
 }
+export interface SubscriptionPolicy {
+  max_devices?: number;
+  expires_at?: number;
+  allowed_ua?: string[];
+  blocked_ua?: string[];
+}
+export interface SubscriptionClient {
+  key: string;
+  ip: string;
+  user_agent: string;
+  device?: string;
+  first_seen: number;
+  last_seen: number;
+  pulls: number;
+}
+export interface SubscriptionRejection {
+  at: number;
+  ip: string;
+  user_agent: string;
+  device?: string;
+  reason: string;
+}
 export interface PanelState {
   resources?: Resource[];
   version?: string;
@@ -210,6 +239,9 @@ export interface PanelState {
     name: string;
     line_ids: string[];
     created: number;
+    policy?: SubscriptionPolicy;
+    clients?: SubscriptionClient[];
+    rejected?: SubscriptionRejection[];
   }[];
   security: Security;
   alerts: { id: string; level: string; message: string }[];
@@ -249,4 +281,4 @@ export interface Preview {
 
 export interface Resource { id:string; name:string; members:string[]; monthly_gib:number|null; mbps:number|null; reset_day:number; reset_hour:number; timezone:string; }
 export interface Source { id:string; name:string; category:string; url:string; auto_apply:boolean; checked_at:number; applied_at:number; error:string; active:{count:number;excluded_count:number;excluded:string[]}|null; pending:{count:number;excluded_count:number;excluded:string[]}|null; added:number|null; removed:number|null; }
-export interface AccessPolicy { restricted:boolean; sources:string[]; domains:string[]; denied_ports:number[]; udp:string; udp_ports:number[]; max_connections:number|null; }
+export interface AccessPolicy { restricted:boolean; sources:string[]; domains:string[]; denied_ports:number[]; udp:string; udp_ports:number[]; max_connections:number|null; max_client_ips?:number|null; }

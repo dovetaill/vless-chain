@@ -65,6 +65,12 @@ fn fields(value: &serde_json::Value, names: &[&str]) -> serde_json::Value {
     serde_json::Value::Object(names.iter().filter_map(|key| value.get(*key).map(|v| ((*key).into(), v.clone()))).collect())
 }
 
+fn redact_client_ips(traffic: &mut serde_json::Value) {
+    if let Some(row) = traffic.as_object_mut() {
+        row.remove("client_ips");
+    }
+}
+
 pub fn state_for(value: serde_json::Value, actor: &Actor) -> serde_json::Value {
     use serde_json::{Value, json};
     if actor.role == Role::Admin {
@@ -81,6 +87,9 @@ pub fn state_for(value: serde_json::Value, actor: &Actor) -> serde_json::Value {
         n["host"] = if actor.role == Role::Ops { node["host"].clone() } else { json!("") };
         n["target"] = json!(""); n["server_name"] = json!("");
         n["report"] = fields(&node["report"], &["running", "applied", "revision", "traffic"]);
+        if actor.role != Role::Ops && let Some(rows) = n["report"]["traffic"].as_object_mut() {
+            rows.values_mut().for_each(redact_client_ips);
+        }
         let raw_err = node["report"]["error"].as_str().unwrap_or("");
         n["report"]["error"] = json!(if raw_err.is_empty() {
             String::new()
@@ -94,6 +103,9 @@ pub fn state_for(value: serde_json::Value, actor: &Actor) -> serde_json::Value {
     }).collect::<Vec<_>>());
     out["lines"] = json!(value["lines"].as_array().into_iter().flatten().map(|line| {
         let mut l = fields(line, &["id", "name", "kind", "enabled", "published", "limits", "traffic", "rental_status", "sync_status", "multiplier"]);
+        if actor.role != Role::Ops {
+            redact_client_ips(&mut l["traffic"]);
+        }
         l["hops"] = json!(line["hops"].as_array().into_iter().flatten().map(|h| fields(h, &["node_id", "port"])).collect::<Vec<_>>());
         l["access"] = json!(crate::model::Access::default());
         l["access"]["protocol"] = line["access"]["protocol"].clone();
@@ -366,6 +378,22 @@ mod tests {
         assert!(session.actor(&[], 100).is_none());
         let admin = Session { actor: Actor::admin(), expires: 1000 };
         assert_eq!(admin.actor(&members, 100), Some(Actor::admin()));
+    }
+
+    #[test]
+    fn client_addresses_are_only_visible_to_admin_and_ops() {
+        use serde_json::json;
+        let traffic = json!({"connections":4,"client_ip_count":1,"client_ips":[{"ip":"203.0.113.78","connections":4,"last_seen":10}]});
+        let raw = json!({"nodes":[{"report":{"traffic":{"line":traffic}}}],"lines":[{"traffic":traffic}]});
+        for role in [Role::Admin, Role::Ops, Role::Finance, Role::Viewer] {
+            let view = state_for(raw.clone(), &Actor { role, ..Actor::admin() });
+            for row in [&view["nodes"][0]["report"]["traffic"]["line"], &view["lines"][0]["traffic"]] {
+                assert_eq!(row["connections"], 4);
+                assert_eq!(row["client_ip_count"], 1);
+                assert_eq!(row.get("client_ips").is_some(), matches!(role, Role::Admin | Role::Ops));
+            }
+            assert_eq!(view.to_string().contains("203.0.113.78"), matches!(role, Role::Admin | Role::Ops));
+        }
     }
 
     #[test]

@@ -470,7 +470,8 @@ fn snapshot(doc: &Document) -> Value {
     let subscriptions: Vec<_> = doc
         .subscriptions
         .iter()
-        .map(|s| json!({"id":s.id,"name":s.name,"line_ids":s.line_ids,"created":s.created}))
+        .map(|s| json!({"id":s.id,"name":s.name,"line_ids":s.line_ids,"created":s.created,
+            "policy":s.policy,"clients":&s.clients[..s.clients.len().min(32)],"rejected":s.rejected}))
         .collect();
     let legacy: Vec<_> = doc.legacy_configs.iter().chain(doc.applied_legacy_configs.iter().filter(|p| !doc.legacy_configs.iter().any(|draft| draft.id == p.id))).map(|p| json!({"id":p.id,"node_id":p.node_id,"name":p.name,"enabled":p.enabled,
         "pending_delete":!doc.legacy_configs.iter().any(|draft| draft.id == p.id),
@@ -1949,7 +1950,8 @@ async fn run() -> Result<()> {
         .route("/api/lines/{id}/probe", post(diagnose))
         .route("/api/lines/{id}/export", get(delivery_api::export))
         .route("/api/subscriptions", post(delivery_api::subscribe))
-        .route("/api/subscriptions/{id}", delete(delivery_api::revoke))
+        .route("/api/subscriptions/{id}", post(delivery_api::update_subscription).delete(delivery_api::revoke))
+        .route("/api/subscriptions/{id}/reset", post(delivery_api::reset_subscription_clients))
         .route("/subscription/{token}", get(delivery_api::subscription))
         .route("/api/preview", post(preview))
         .route("/api/publish", post(publish))

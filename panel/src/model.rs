@@ -252,6 +252,14 @@ pub struct Limits {
     pub monthly_gib: Option<f64>,
 }
 
+#[derive(Clone, Default, Serialize, Deserialize, PartialEq, Eq, Debug)]
+pub struct ClientIp {
+    pub ip: String,
+    pub last_seen: u64,
+    #[serde(default)]
+    pub connections: u64,
+}
+
 #[derive(Clone, Default, Serialize, Deserialize, PartialEq, Debug)]
 pub struct Traffic {
     #[serde(default)]
@@ -269,6 +277,10 @@ pub struct Traffic {
     pub upload_bps: f64,
     pub download_bps: f64,
     pub connections: u64,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub client_ips: Vec<ClientIp>,
+    #[serde(default)]
+    pub client_ip_count: usize,
     pub sampled_at: u64,
     pub blocked: bool,
     #[serde(default)]
@@ -412,13 +424,53 @@ pub struct OperatorAudit {
     pub response_status: Option<u16>,
 }
 
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, Default, Serialize, Deserialize, PartialEq, Debug)]
+pub struct SubscriptionPolicy {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_devices: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_at: Option<u64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub allowed_ua: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub blocked_ua: Vec<String>,
+}
+
+#[derive(Clone, Serialize, Deserialize, PartialEq, Debug)]
+pub struct SubscriptionClient {
+    pub key: String,
+    pub ip: String,
+    pub user_agent: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub device: String,
+    pub first_seen: u64,
+    pub last_seen: u64,
+    pub pulls: u64,
+}
+
+#[derive(Clone, Serialize, Deserialize, PartialEq, Debug)]
+pub struct SubscriptionRejection {
+    pub at: u64,
+    pub ip: String,
+    pub user_agent: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub device: String,
+    pub reason: String,
+}
+
+#[derive(Clone, Serialize, Deserialize, PartialEq, Debug)]
 pub struct Subscription {
     pub id: String,
     pub name: String,
     pub token_hash: String,
     pub line_ids: Vec<String>,
     pub created: u64,
+    #[serde(default)]
+    pub policy: SubscriptionPolicy,
+    #[serde(default)]
+    pub clients: Vec<SubscriptionClient>,
+    #[serde(default)]
+    pub rejected: Vec<SubscriptionRejection>,
 }
 fn default_network() -> String {
     "tcp".into()

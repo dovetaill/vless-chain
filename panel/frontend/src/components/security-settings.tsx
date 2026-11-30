@@ -29,7 +29,7 @@ import {
   errorText,
   roleNames,
 } from "./shared";
-import { QR } from "./access-dialog";
+import { QR, SubscriptionFields, SubscriptionRecords, subscriptionPolicy } from "./access-dialog";
 import { api } from "../api";
 import { registerPasskey } from "../passkey";
 import type { PanelState } from "../types";
@@ -582,7 +582,7 @@ export function SecuritySettings({
               {state.subscriptions.map((s) => (
                 <div
                   key={s.id}
-                  className="flex items-center justify-between gap-4 rounded-xl border border-border bg-muted/20 px-4 py-3"
+                  className="space-y-3 rounded-xl border border-border bg-muted/20 px-4 py-3"
                 >
                   <div className="min-w-0">
                     <p className="break-all text-xs font-semibold text-foreground">
@@ -592,28 +592,59 @@ export function SecuritySettings({
                       包含 {s.line_ids.length} 条线路 · 创建于 {stamp(s.created)}
                     </p>
                   </div>
-                  <Button
-                    size="sm"
-                    variant="outline"
-                    className="shrink-0"
-                    onClick={() =>
-                      setModal(
-                        <Modal
-                          title="撤销订阅"
-                          description={`撤销「${s.name}」后订阅链接立即失效（已拉取的节点凭据不受影响）。`}
-                          submit="撤销订阅"
-                          close={close}
-                          action={async () => {
-                            await api(`/subscriptions/${s.id}`, "DELETE");
+                  <div className="flex flex-wrap gap-1.5">
+                    {s.policy?.max_devices && <Badge variant="secondary">限 {s.policy.max_devices} 台设备</Badge>}
+                    {s.policy?.expires_at && <Badge variant={s.policy.expires_at <= state.time ? "destructive" : "secondary"}>
+                      {s.policy.expires_at <= state.time ? "已过期" : "到期"} · {stamp(s.policy.expires_at)}
+                    </Badge>}
+                    {!!s.policy?.allowed_ua?.length && <Badge variant="secondary" className="max-w-full whitespace-normal break-all">允许 UA · {s.policy.allowed_ua.join(", ")}</Badge>}
+                    {!!s.policy?.blocked_ua?.length && <Badge variant="secondary" className="max-w-full whitespace-normal break-all">屏蔽 UA · {s.policy.blocked_ua.join(", ")}</Badge>}
+                  </div>
+                  <SubscriptionRecords subscription={s} />
+                  <div className="flex flex-wrap gap-2">
+                    <Button size="sm" variant="outline" onClick={() => setModal(
+                      <Modal title="限制设置" close={close} submit="保存设置" action={async (data) => {
+                        await api(`/subscriptions/${s.id}`, "POST", {
+                          name: field(data, "subscription_name"), policy: subscriptionPolicy(data),
+                        });
+                        await saved();
+                        close();
+                      }}>
+                        <SubscriptionFields name={s.name} policy={s.policy} />
+                      </Modal>
+                    )}>限制设置</Button>
+                    <Button size="sm" variant="outline" disabled={!s.clients?.length && !s.rejected?.length}
+                      onClick={() => setModal(
+                        <Modal title="重置设备" description={`清除「${s.name}」的设备绑定和拦截记录，允许客户端重新绑定。`}
+                          close={close} submit="重置设备" action={async () => {
+                            await api(`/subscriptions/${s.id}/reset`, "POST");
                             await saved();
                             close();
-                          }}
-                        />,
-                      )
-                    }
-                  >
-                    撤销
-                  </Button>
+                          }} />
+                      )}>重置设备</Button>
+                    <Button
+                      size="sm"
+                      variant="outline"
+                      className="shrink-0"
+                      onClick={() =>
+                        setModal(
+                          <Modal
+                            title="撤销订阅"
+                            description={`撤销「${s.name}」后订阅链接立即失效（已拉取的节点凭据不受影响）。`}
+                            submit="撤销订阅"
+                            close={close}
+                            action={async () => {
+                              await api(`/subscriptions/${s.id}`, "DELETE");
+                              await saved();
+                              close();
+                            }}
+                          />,
+                        )
+                      }
+                    >
+                      撤销
+                    </Button>
+                  </div>
                 </div>
               ))}
             </div>

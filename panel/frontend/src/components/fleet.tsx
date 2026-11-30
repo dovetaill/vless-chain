@@ -429,6 +429,7 @@ export function Fleet({ state }: { state: PanelState }) {
   const [selected, setSelected] = useState<string[]>([]),
     [selectedLines, setSelectedLines] = useState<string[]>([]);
   const [includeLocal, setIncludeLocal] = useState(false);
+  const [accessTarget, setAccessTarget] = useState<{ remote: string; line: string; request: typeof api }>();
   const [modal, setModal] = useState<ReactNode>(null),
     [detail, setDetail] = useState<string>();
   const [taskId, setTaskId] = useState<string>();
@@ -526,6 +527,8 @@ export function Fleet({ state }: { state: PanelState }) {
 
   const remotes = data?.remotes || [],
     stats = metrics(remotes, now);
+  const accessRemote = remotes.find((r) => r.id === accessTarget?.remote);
+  const accessLine = accessRemote?.snapshot?.lines.find((l) => l.id === accessTarget?.line);
 
   useEffect(() => {
     if (!data) return;
@@ -797,14 +800,7 @@ export function Fleet({ state }: { state: PanelState }) {
         />,
       );
     else if (action === "access")
-      setModal(
-        <AccessPolicyEditor
-          line={current}
-          request={request}
-          close={close}
-          saved={saved}
-        />,
-      );
+      setAccessTarget({ remote: r.id, line: current.id, request });
     else if (action === "share")
       setModal(
         <AccessDialog
@@ -3494,6 +3490,10 @@ export function Fleet({ state }: { state: PanelState }) {
       )}
 
       {modal}
+      {accessTarget && accessLine && accessRemote && <AccessPolicyEditor
+        line={accessLine} now={Math.floor(now)} request={accessTarget.request}
+        close={() => setAccessTarget(undefined)} saved={async () => { await freshState(accessRemote); }}
+      />}
     </div>
   );
 }

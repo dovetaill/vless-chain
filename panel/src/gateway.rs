@@ -8,6 +8,7 @@ use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeMap,
     io,
+    net::IpAddr,
     path::PathBuf,
     sync::{
         Arc, Mutex, RwLock,
@@ -29,6 +30,10 @@ pub mod capacity;
 use capacity::ProxyCapacity;
 
 const TCP_IDLE: Duration = Duration::from_secs(300);
+const CLIENT_IP_TTL: Duration = Duration::from_secs(60);
+const HANDSHAKE_WINDOW: Duration = Duration::from_secs(5);
+const PROBE_SETTLE_WINDOW: Duration = Duration::from_millis(25);
+const MAX_UNVERIFIED_PROBE_CHUNKS: u8 = 8;
 const FLUSH_INTERVAL: Duration = Duration::from_secs(5);
 const PACE_COALESCE: Duration = Duration::from_millis(2);
 const PACE_IDLE_RESET: Duration = Duration::from_millis(20);
@@ -101,6 +106,7 @@ pub struct Book {
     pub proxy_capacity: ProxyCapacity,
     quota: Arc<crate::quota::Journal>,
     ledger: Arc<Mutex<Ledger>>,
+    clients: Mutex<BTreeMap<String, Arc<Mutex<ClientState>>>>,
     sample: Mutex<(Instant, BTreeMap<String, [u64; 2]>)>,
     flusher: Option<std_mpsc::Sender<FlushRequest>>,
     writer: Option<std::thread::JoinHandle<()>>,
@@ -268,7 +274,9 @@ impl Book {
             // Import and the completion marker commit together. A crash during
             // initialization cannot turn an old JSON ledger into a fresh quota.
             let transaction = database.transaction()?;
-            for (id, traffic) in old {
+            for (id, mut traffic) in old {
+                traffic.client_ips.clear();
+                traffic.client_ip_count = 0;
                 transaction.execute(
                     "INSERT INTO traffic(line_id,body) VALUES(?1,?2)",
                     (id, serde_json::to_string(&traffic)?),
@@ -292,6 +300,8 @@ impl Book {
             v.connections = 0;
             v.upload_bps = 0.0;
             v.download_bps = 0.0;
+            v.client_ips.clear();
+            v.client_ip_count = 0;
         }
         let quota = crate::quota::Journal::open(&dir.join("line-quota.db"));
         let ledger = Arc::new(Mutex::new(Ledger { items, ..Default::default() }));
@@ -306,6 +316,7 @@ impl Book {
             proxy_capacity: ProxyCapacity::for_node(),
             quota,
             ledger,
+            clients: Mutex::default(),
             sample: Mutex::new((Instant::now(), BTreeMap::new())),
             flusher: Some(flusher),
             writer: Some(writer),
@@ -376,6 +387,14 @@ impl Book {
         }
         if elapsed >= 0.5 {
             sample.0 = Instant::now();
+        }
+        drop(ledger);
+        drop(sample);
+        let clients = self.clients.lock().unwrap();
+        for (id, row) in &mut items {
+            if let Some(state) = clients.get(id) {
+                state.lock().unwrap().snapshot(row);
+            }
         }
         items
     }
@@ -450,10 +469,295 @@ impl Policy {
             })
     }
 }
+struct VerifiedClient {
+    last_seen_mono: Instant,
+    last_seen_unix: u64,
+}
+impl VerifiedClient {
+    fn seen(at: Instant) -> Self {
+        Self { last_seen_mono: at, last_seen_unix: now() }
+    }
+}
+
+struct IngressSession {
+    ip: IpAddr,
+    last_uplink: Option<Instant>,
+    unverified_chunks: u8,
+    authenticated: bool,
+    cancel: CancellationToken,
+}
+
+#[derive(Default)]
+struct ClientState {
+    verified: BTreeMap<IpAddr, VerifiedClient>,
+    ingress: BTreeMap<u64, IngressSession>,
+    active_probe: Option<(u64, IpAddr)>,
+    last_probe: Option<(u64, IpAddr, Instant)>,
+    next_id: u64,
+}
+
+impl ClientState {
+    fn prune(&mut self, at: Instant) {
+        self.verified.retain(|_, v| at.saturating_duration_since(v.last_seen_mono) < CLIENT_IP_TTL);
+    }
+
+    fn full(&self, limit: Option<usize>) -> bool {
+        limit.is_some_and(|n| self.verified.len() >= n)
+    }
+
+    fn cancel_unverified(&self) {
+        for session in self.ingress.values() {
+            if !self.verified.contains_key(&session.ip) {
+                session.cancel.cancel();
+            }
+        }
+    }
+
+    fn verify(&mut self, ip: IpAddr, limit: Option<usize>, at: Instant) -> io::Result<()> {
+        self.prune(at);
+        if let Some(client) = self.verified.get_mut(&ip) {
+            *client = VerifiedClient::seen(at);
+            return Ok(());
+        }
+        if self.full(limit) {
+            for session in self.ingress.values().filter(|s| s.ip == ip) {
+                session.cancel.cancel();
+            }
+            return Err(io::Error::new(io::ErrorKind::PermissionDenied, "同时在线 IP 数量已达上限"));
+        }
+        self.verified.insert(ip, VerifiedClient::seen(at));
+        if self.full(limit) {
+            self.cancel_unverified();
+        }
+        Ok(())
+    }
+
+    fn apply_limit(&mut self, limit: Option<usize>) {
+        self.prune(Instant::now());
+        if let Some(limit) = limit && self.verified.len() > limit {
+            let mut recent: Vec<_> = self.verified.iter().map(|(ip, v)| (*ip, v.last_seen_mono)).collect();
+            recent.sort_by_key(|(_, seen)| std::cmp::Reverse(*seen));
+            for (ip, _) in &recent[limit..] {
+                self.verified.remove(ip);
+            }
+            self.cancel_unverified();
+        }
+    }
+
+    fn snapshot(&mut self, row: &mut Traffic) {
+        self.prune(Instant::now());
+        row.client_ip_count = self.verified.len();
+        if self.verified.is_empty() {
+            return;
+        }
+        let mut connections = BTreeMap::new();
+        for session in self.ingress.values() {
+            *connections.entry(session.ip).or_default() += 1;
+        }
+        row.client_ips = self.verified.iter().map(|(ip, v)| ClientIp {
+            ip: ip.to_string(), last_seen: v.last_seen_unix,
+            connections: connections.get(ip).copied().unwrap_or(0),
+        }).collect();
+        row.client_ips.sort_by(|a, b| b.last_seen.cmp(&a.last_seen).then_with(|| a.ip.cmp(&b.ip)));
+        row.client_ips.truncate(64);
+    }
+}
+
+struct ProbeCounter<'a>(&'a AtomicUsize);
+impl<'a> ProbeCounter<'a> {
+    fn new(counter: &'a AtomicUsize) -> Self {
+        counter.fetch_add(1, Ordering::AcqRel);
+        Self(counter)
+    }
+}
+impl Drop for ProbeCounter<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+struct IngressGuard {
+    lane: Arc<Lane>,
+    id: u64,
+    ip: IpAddr,
+    cancel: CancellationToken,
+}
+impl Drop for IngressGuard {
+    fn drop(&mut self) {
+        let mut state = self.lane.clients.lock().unwrap();
+        state.ingress.remove(&self.id);
+        if state.active_probe.is_some_and(|(id, _)| id == self.id) {
+            state.active_probe = None;
+        }
+        if state.last_probe.is_some_and(|(id, _, _)| id == self.id) {
+            state.last_probe = None;
+        }
+    }
+}
+
+impl IngressGuard {
+    fn verify_client_ip(&self) -> io::Result<()> {
+        let policy = self.lane.policy.read().unwrap();
+        let mut state = self.lane.clients.lock().unwrap();
+        if self.cancel.is_cancelled() {
+            return Err(io::ErrorKind::PermissionDenied.into());
+        }
+        let at = Instant::now();
+        state.verify(self.ip, policy.access_policy.policy.max_client_ips, at)?;
+        let session = state.ingress.get_mut(&self.id).unwrap();
+        session.authenticated = true;
+        session.last_uplink = Some(at);
+        state.last_probe = Some((self.id, self.ip, at));
+        Ok(())
+    }
+
+    fn note_activity(&self, uplink: bool) {
+        let mut state = self.lane.clients.lock().unwrap();
+        let at = Instant::now();
+        let auth = {
+            let session = state.ingress.get_mut(&self.id).unwrap();
+            if uplink {
+                session.last_uplink = Some(at);
+            }
+            session.authenticated
+        };
+        if uplink && auth {
+            state.last_probe = Some((self.id, self.ip, at));
+        }
+        if !auth || (self.lane.admissions.load(Ordering::Acquire) == 0 && !(uplink && !self.lane.metered)) {
+            return;
+        }
+        if let Some(client) = state.verified.get_mut(&self.ip) {
+            *client = VerifiedClient::seen(at);
+        } else {
+            // An authenticated connection can resume after its idle lease was reclaimed.
+            drop(state);
+            if self.verify_client_ip().is_err() {
+                self.cancel.cancel();
+            }
+        }
+    }
+
+    async fn send_uplink<F, Fut>(&self, send: F) -> io::Result<()>
+    where
+        F: FnOnce() -> Fut,
+        Fut: std::future::Future<Output = io::Result<()>>,
+    {
+        enum Mode {
+            Fast,
+            SerializeVerified,
+            ProbeUnverified,
+        }
+        let mode = {
+            let mut state = self.lane.clients.lock().unwrap();
+            if self.cancel.is_cancelled() {
+                return Err(io::ErrorKind::PermissionDenied.into());
+            }
+            let at = Instant::now();
+            let already_verified = state.verified.contains_key(&self.ip);
+            let (auth, chunks) = {
+                let session = state.ingress.get_mut(&self.id).unwrap();
+                (session.authenticated, session.unverified_chunks)
+            };
+            if !self.lane.metered {
+                drop(state);
+                self.note_activity(true);
+                Mode::Fast
+            } else if auth || already_verified {
+                if self.lane.probing.load(Ordering::Acquire) == 0 {
+                    state.ingress.get_mut(&self.id).unwrap().last_uplink = Some(at);
+                    state.last_probe = Some((self.id, self.ip, at));
+                    if auth {
+                        drop(state);
+                        self.note_activity(true);
+                    }
+                    Mode::Fast
+                } else {
+                    Mode::SerializeVerified
+                }
+            } else if chunks >= MAX_UNVERIFIED_PROBE_CHUNKS {
+                Mode::Fast
+            } else {
+                Mode::ProbeUnverified
+            }
+        };
+        match mode {
+            Mode::Fast => send().await,
+            Mode::SerializeVerified => {
+                let _turn = self.lane.uplink_turn.lock().await;
+                {
+                    let mut state = self.lane.clients.lock().unwrap();
+                    if self.cancel.is_cancelled() {
+                        return Err(io::ErrorKind::PermissionDenied.into());
+                    }
+                    let at = Instant::now();
+                    let auth = {
+                        let session = state.ingress.get_mut(&self.id).unwrap();
+                        session.last_uplink = Some(at);
+                        session.authenticated
+                    };
+                    state.last_probe = Some((self.id, self.ip, at));
+                    drop(state);
+                    if auth {
+                        self.note_activity(true);
+                    }
+                }
+                send().await
+            }
+            Mode::ProbeUnverified => {
+                let _probing = ProbeCounter::new(&self.lane.probing);
+                let _turn = self.lane.uplink_turn.lock().await;
+                let settled = self.lane.probe_settled.notified();
+                tokio::pin!(settled);
+                settled.as_mut().enable();
+                {
+                    let policy = self.lane.policy.read().unwrap();
+                    let mut state = self.lane.clients.lock().unwrap();
+                    let at = Instant::now();
+                    state.prune(at);
+                    if self.cancel.is_cancelled()
+                        || (!state.verified.contains_key(&self.ip)
+                            && state.full(policy.access_policy.policy.max_client_ips))
+                    {
+                        self.cancel.cancel();
+                        return Err(io::ErrorKind::PermissionDenied.into());
+                    }
+                    let session = state.ingress.get_mut(&self.id).unwrap();
+                    session.unverified_chunks = session.unverified_chunks.saturating_add(1);
+                    session.last_uplink = Some(at);
+                    state.active_probe = Some((self.id, self.ip));
+                    state.last_probe = Some((self.id, self.ip, at));
+                }
+                let write_res = send().await;
+                if write_res.is_ok() {
+                    let _ = tokio::time::timeout(PROBE_SETTLE_WINDOW, settled).await;
+                }
+                let cancelled = {
+                    let mut state = self.lane.clients.lock().unwrap();
+                    if state.active_probe.is_some_and(|(id, _)| id == self.id) {
+                        state.active_probe = None;
+                    }
+                    self.cancel.is_cancelled()
+                };
+                write_res?;
+                if cancelled {
+                    return Err(io::ErrorKind::PermissionDenied.into());
+                }
+                Ok(())
+            }
+        }
+    }
+}
+
 pub struct Lane {
     pub id: String,
     pub book: Arc<Book>,
     policy: RwLock<Policy>,
+    clients: Arc<Mutex<ClientState>>,
+    metered: bool,
+    uplink_turn: tokio::sync::Mutex<()>,
+    probing: AtomicUsize,
+    probe_settled: tokio::sync::Notify,
     directions: [tokio::sync::Mutex<Option<tokio::time::Instant>>; 2],
     customer_charge: tokio::sync::Mutex<()>,
     rates: tokio::sync::watch::Sender<[Option<f64>; 2]>,
@@ -475,9 +779,16 @@ impl Lane {
                 epoch: id(),
                 ..Default::default()
             });
+        let clients = book.clients.lock().unwrap().entry(spec.id.clone()).or_default().clone();
+        clients.lock().unwrap().apply_limit(spec.access_policy.policy.max_client_ips);
         Arc::new(Self {
             id: spec.id.clone(),
             book,
+            clients,
+            metered: spec.meter.is_some(),
+            uplink_turn: tokio::sync::Mutex::new(()),
+            probing: AtomicUsize::new(0),
+            probe_settled: tokio::sync::Notify::new(),
             policy: RwLock::new(Policy {
                 multiplier: spec.multiplier.max(1),
                 access_policy: spec.access_policy.clone(),
@@ -502,7 +813,8 @@ impl Lane {
         })
     }
     pub fn update(&self, spec: &Spec) {
-        *self.policy.write().unwrap() = Policy {
+        let mut policy = self.policy.write().unwrap();
+        *policy = Policy {
             multiplier: spec.multiplier.max(1),
             access_policy: spec.access_policy.clone(),
             resource_ids: spec.resource_ids.clone(),
@@ -510,6 +822,8 @@ impl Lane {
             lease: spec.lease.clone(),
             limits: spec.limits.clone(),
         };
+        self.clients.lock().unwrap().apply_limit(spec.access_policy.policy.max_client_ips);
+        drop(policy);
         let rates = [spec.limits.upload_mbps, spec.limits.download_mbps];
         self.rates.send_if_modified(|current| {
             if *current == rates {
@@ -521,6 +835,75 @@ impl Lane {
         self.available();
         self.changed.notify_one();
     }
+    fn begin_ingress(self: &Arc<Self>, peer: IpAddr) -> Option<IngressGuard> {
+        let ip = peer.to_canonical();
+        let policy = self.policy.read().unwrap();
+        let mut state = self.clients.lock().unwrap();
+        state.prune(Instant::now());
+        if !state.verified.contains_key(&ip) && state.full(policy.access_policy.policy.max_client_ips) {
+            return None;
+        }
+        let id = state.next_id;
+        state.next_id += 1;
+        let cancel = CancellationToken::new();
+        state.ingress.insert(id, IngressSession {
+            ip, last_uplink: None, unverified_chunks: 0, authenticated: false, cancel: cancel.clone(),
+        });
+        Some(IngressGuard { lane: self.clone(), id, ip, cancel })
+    }
+
+    pub(crate) fn admit_metered_client(&self) -> io::Result<()> {
+        let policy = self.policy.read().unwrap();
+        let mut state = self.clients.lock().unwrap();
+        if state.ingress.is_empty() {
+            return Ok(());
+        }
+        let at = Instant::now();
+        let candidate = state
+            .active_probe
+            .filter(|(id, _)| state.ingress.contains_key(id))
+            .or_else(|| {
+                state
+                    .last_probe
+                    .filter(|(id, _, t)| {
+                        state.ingress.contains_key(id)
+                            && at.saturating_duration_since(*t) < HANDSHAKE_WINDOW
+                    })
+                    .map(|(id, ip, _)| (id, ip))
+            })
+            .or_else(|| {
+                state
+                    .ingress
+                    .iter()
+                    .filter_map(|(id, s)| s.last_uplink.map(|t| (*id, s.ip, t)))
+                    .max_by_key(|(_, _, t)| *t)
+                    .map(|(id, ip, _)| (id, ip))
+            })
+            .or_else(|| {
+                let mut ips = state.ingress.iter().map(|(id, s)| (*id, s.ip));
+                let first = ips.next()?;
+                ips.all(|(_, ip)| ip == first.1).then_some(first)
+            });
+        state.active_probe = None;
+        let Some((session_id, ip)) = candidate else {
+            drop(state);
+            self.probe_settled.notify_waiters();
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "无法确认计量连接的客户端来源",
+            ));
+        };
+        let res = state.verify(ip, policy.access_policy.policy.max_client_ips, at);
+        if res.is_ok()
+            && let Some(session) = state.ingress.get_mut(&session_id)
+        {
+            session.authenticated = true;
+        }
+        drop(state);
+        self.probe_settled.notify_waiters();
+        res
+    }
+
     pub fn available(&self) -> bool {
         self.available_at(now())
     }
@@ -1187,7 +1570,7 @@ async fn socks_handshake<A: AsyncRead + AsyncWrite + Unpin>(
     client: &mut A,
     backend: &mut TcpStream,
     local: std::net::SocketAddr,
-    metered_lane: Option<&Lane>,
+    ingress: &IngressGuard,
 ) -> io::Result<Option<SocksUdp>> {
     let mut head = [0u8; 2];
     client.read_exact(&mut head).await?;
@@ -1212,6 +1595,10 @@ async fn socks_handshake<A: AsyncRead + AsyncWrite + Unpin>(
         client.read_exact(&mut password).await?;
         backend.write_all(&password).await?;
         backend.read_exact(&mut head).await?;
+        if head == [1, 0] && let Err(e) = ingress.verify_client_ip() {
+            client.write_all(&[1, 1]).await?;
+            return Err(e);
+        }
         client.write_all(&head).await?;
         if head[1] != 0 {
             return Err(io::ErrorKind::PermissionDenied.into());
@@ -1223,10 +1610,9 @@ async fn socks_handshake<A: AsyncRead + AsyncWrite + Unpin>(
     client.read_exact(&mut req).await?;
     let address = read_socks_address(client, req[3]).await?;
     // Xray acknowledges CONNECT before dialing the meter. Keep its atomic admission at the meter.
-    if req[..3] == [5, 1, 0] && metered_lane.is_some_and(|lane| {
-        lane.admissions.load(Ordering::Acquire) >= lane.connection_limit()
-            || lane.book.proxy_capacity.meter.available_permits() == 0
-    }) {
+    let lane = &ingress.lane;
+    if req[..3] == [5, 1, 0] && lane.metered && (lane.admissions.load(Ordering::Acquire) >= lane.connection_limit()
+        || lane.book.proxy_capacity.meter.available_permits() == 0) {
         client.write_all(&[5, 1, 0, 1, 0, 0, 0, 0, 0, 0]).await?;
         client.flush().await?;
         return Err(io::ErrorKind::WouldBlock.into());
@@ -1303,7 +1689,7 @@ async fn socks_udp<A: AsyncRead + Unpin>(
     client: &mut A,
     backend: &mut TcpStream,
     relay: SocksUdp,
-    peer: std::net::IpAddr,
+    ingress: &IngressGuard,
 ) -> io::Result<()> {
     let activity = TcpActivity::new();
     let mut source = None;
@@ -1318,11 +1704,12 @@ async fn socks_udp<A: AsyncRead + Unpin>(
                 _ = backend.read(&mut backend_control) => return Ok(()),
                 received = relay.public.recv_from(&mut input) => {
                     let (n, address) = received?;
-                    if address.ip().to_canonical() != peer.to_canonical()
+                    if address.ip().to_canonical() != ingress.ip
                         || (relay.client_port != 0 && address.port() != relay.client_port)
                         || source.is_some_and(|p| p != address)
                         || crate::meter::payload_size(&input[..n]).is_err() { continue }
                     source = Some(address);
+                    ingress.note_activity(true);
                     activity.mark_progress();
                     relay.backend.send(&input[..n]).await?;
                 },
@@ -1331,6 +1718,7 @@ async fn socks_udp<A: AsyncRead + Unpin>(
                     if let Some(address) = source {
                         activity.mark_progress();
                         relay.public.send_to(&output[..n], address).await?;
+                        ingress.note_activity(false);
                     }
                 },
             }
@@ -1342,14 +1730,63 @@ async fn socks_udp<A: AsyncRead + Unpin>(
         res = activity.idle() => res,
     }
 }
+async fn copy_ingress_tcp<A: AsyncRead + AsyncWrite + Unpin>(
+    client: A,
+    backend: &mut TcpStream,
+    ingress: &IngressGuard,
+) -> io::Result<()> {
+    let activity = TcpActivity::new();
+    let (mut cr, mut cw) = tokio::io::split(client);
+    let (mut br, mut bw) = backend.split();
+    let copying = async {
+        let up = async {
+            let mut buf = vec![0u8; GATEWAY_COPY_BUF];
+            loop {
+                let n = cr.read(&mut buf).await?;
+                if n == 0 {
+                    bw.shutdown().await?;
+                    return Ok::<(), io::Error>(());
+                }
+                activity.mark_progress();
+                ingress
+                    .send_uplink(|| async {
+                        bw.write_all(&buf[..n]).await?;
+                        bw.flush().await
+                    })
+                    .await?;
+            }
+        };
+        let down = async {
+            let mut buf = vec![0u8; GATEWAY_COPY_BUF];
+            loop {
+                let n = br.read(&mut buf).await?;
+                if n == 0 {
+                    cw.shutdown().await?;
+                    return Ok::<(), io::Error>(());
+                }
+                activity.mark_progress();
+                cw.write_all(&buf[..n]).await?;
+                cw.flush().await?;
+                ingress.note_activity(false);
+            }
+        };
+        tokio::try_join!(up, down)?;
+        Ok(())
+    };
+    tokio::select! {
+        biased;
+        result = copying => result,
+        result = activity.idle() => result,
+    }
+}
+
 async fn connection<A: AsyncRead + AsyncWrite + Unpin>(
-    mut stream: A,
+    stream: A,
     spec: Spec,
-    lane: Arc<Lane>,
-    peer: std::net::IpAddr,
+    ingress: &IngressGuard,
     local: std::net::SocketAddr,
 ) -> Result<()> {
-    if !lane.available() {
+    if !ingress.lane.available() {
         return Ok(());
     }
     let mut backend = tokio::time::timeout(
@@ -1359,21 +1796,34 @@ async fn connection<A: AsyncRead + AsyncWrite + Unpin>(
     .await??;
     backend.set_nodelay(true)?;
     if spec.protocol == Protocol::Socks {
+        let stream = InspectReader::new(stream, |bytes| {
+            if !bytes.is_empty() { ingress.note_activity(true); }
+        });
+        let mut stream = InspectWriter::new(stream, |bytes| {
+            if !bytes.is_empty() { ingress.note_activity(false); }
+        });
         if let Some(relay) = tokio::time::timeout(
             Duration::from_secs(15),
             socks_handshake(
                 &mut stream,
                 &mut backend,
                 local,
-                spec.meter.as_ref().map(|_| lane.as_ref()),
+                ingress,
             ),
         )
         .await??
         {
-            return Ok(socks_udp(&mut stream, &mut backend, relay, peer).await?);
+            return Ok(socks_udp(&mut stream, &mut backend, relay, ingress).await?);
         }
+        if let Err(error) = copy_tcp(stream, &mut backend, None).await {
+            if error.kind() == io::ErrorKind::ConnectionReset {
+                let _ = backend.set_zero_linger();
+            }
+            return Err(error.into());
+        }
+        return Ok(());
     }
-    if let Err(error) = copy_tcp(stream, &mut backend, None).await {
+    if let Err(error) = copy_ingress_tcp(stream, &mut backend, ingress).await {
         if error.kind() == io::ErrorKind::ConnectionReset {
             // A reset client cannot consume a delayed reply. Pass the abort to the local core.
             let _ = backend.set_zero_linger();
@@ -1634,6 +2084,8 @@ impl Gateway {
                                     let Ok(Ok(peer)) = tokio::time::timeout(Duration::from_secs(3),proxy_peer(&mut stream)).await else { return; };
                                     peer
                                 } else { peer.ip() };
+                                let Some(ingress) = lane.begin_ingress(peer) else { return };
+                                let forward = async {
                                 if let Some(cache) = tls_cache {
                                     let config = {
                                         let mut guard = cache.lock().unwrap();
@@ -1660,8 +2112,10 @@ impl Gateway {
                                         }
                                         guard.1.clone()
                                     };
-                                    if let Ok(Ok(tls))=tokio::time::timeout(Duration::from_secs(15),tokio_rustls::TlsAcceptor::from(config).accept(stream)).await {let _=connection(tls,spec,lane,peer,local).await;}
-                                } else {let _=connection(stream,spec,lane,peer,local).await;}
+                                    if let Ok(Ok(tls))=tokio::time::timeout(Duration::from_secs(15),tokio_rustls::TlsAcceptor::from(config).accept(stream)).await {let _=connection(tls,spec,&ingress,local).await;}
+                                } else {let _=connection(stream,spec,&ingress,local).await;}
+                                };
+                                tokio::select! {biased; _=ingress.cancel.cancelled()=>{},_=forward=>{}}
                                 };
                                 tokio::select! {_=stopped.cancelled()=>{},_=transfer=>{}}
                             });
@@ -1691,6 +2145,7 @@ impl Gateway {
                             if sessions.get(&peer).is_some_and(|tx|tx.is_closed()) {sessions.remove(&peer);}
                             if !sessions.contains_key(&peer) {
                                 if sessions.len() >= lane.transport_limit() { continue; }
+                                let Some(ingress) = lane.begin_ingress(peer.ip()) else { continue };
                                 let Some(slot) = lane.book.proxy_capacity.acquire_ingress(&spec.id) else { continue };
                                 let (tx,mut rx)=mpsc::channel::<bytes::Bytes>(512);sessions.insert(peer,tx);
                                 let socket=socket.clone();let lane=lane.clone();let backend_port=spec.backend;
@@ -1703,14 +2158,21 @@ impl Gateway {
                                         loop {tokio::select!{
                                             packet=tokio::time::timeout(Duration::from_secs(60),rx.recv())=>{
                                                 let Ok(Some(packet))=packet else {break};
-                                                backend.send(&packet).await?;
+                                                if packet.is_empty() {
+                                                    backend.send(&packet).await?;
+                                                } else {
+                                                    ingress.send_uplink(|| async {
+                                                        backend.send(&packet).await.map(|_| ())
+                                                    }).await?;
+                                                }
                                             }
                                             response=backend.recv(&mut out)=>{
                                                 let n=response?;
                                                 socket.send_to(&out[..n],peer).await?;
+                                                if n > 0 { ingress.note_activity(false); }
                                             }
                                         }}Ok::<(),io::Error>(())
-                                    };tokio::select! {_=stopped.cancelled()=>{},_=result=>{}}
+                                    };tokio::select! {biased; _=ingress.cancel.cancelled()=>{},_=stopped.cancelled()=>{},_=result=>{}}
                                 });
                             }
                             let _=sessions[&peer].try_send(bytes::Bytes::copy_from_slice(&buf[..n]));
@@ -1767,6 +2229,7 @@ pub fn same_listeners(a: &[Spec], b: &[Spec]) -> bool {
             item.limits = Limits::default();
             item.enabled = true;
             item.lease = None;
+            item.access_policy.policy.max_client_ips = None;
         }
         s
     };
@@ -2384,10 +2847,13 @@ mod tests {
         let mut book = Book::open(dir.path()).unwrap();
         Arc::get_mut(&mut book).unwrap().proxy_capacity = ProxyCapacity::new(1);
         let mut s = spec(Limits::default());
+        s.meter = Some(crate::meter::Spec { port: 1, backend: 2, password: "test".into() });
         s.access_policy.policy.max_connections = Some(1);
         let lane = Lane::new(&s, book.clone());
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let local = listener.local_addr().unwrap();
+        let scanner = lane.begin_ingress("203.0.113.90".parse().unwrap()).unwrap();
+        scanner.note_activity(true);
         let request = [5, 1, 0, 1, 127, 0, 0, 1, 0, 80];
         for (line_full, node_full, valid_auth) in [
             (true, false, false), (true, false, true), (false, true, true), (false, false, true),
@@ -2399,7 +2865,17 @@ mod tests {
             let (mut core, _) = listener.accept().await.unwrap();
             let full = line_full || node_full;
             let proxy = async {
-                let result = socks_handshake(&mut gateway, &mut backend, local, Some(&lane)).await;
+                let ingress = lane.begin_ingress("::ffff:192.0.2.1".parse().unwrap()).unwrap();
+                let result = socks_handshake(&mut gateway, &mut backend, local, &ingress).await;
+                let traffic = book.snapshot();
+                let row = &traffic[&s.id];
+                if valid_auth {
+                    assert_eq!(row.client_ip_count, 1);
+                    assert_eq!((&*row.client_ips[0].ip, row.client_ips[0].connections), ("192.0.2.1", 1));
+                } else {
+                    assert_eq!(row.client_ip_count, 0);
+                    assert!(row.client_ips.is_empty());
+                }
                 drop(backend);
                 match (valid_auth, full) {
                     (false, _) => assert_eq!(result.err().unwrap().kind(), io::ErrorKind::PermissionDenied),
@@ -2439,6 +2915,179 @@ mod tests {
             };
             tokio::time::timeout(Duration::from_secs(2), async { tokio::join!(proxy, server, user); }).await.unwrap();
         }
+    }
+
+    #[test]
+    fn client_ip_admission_evicts_by_recency_and_expires_without_new_connections() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut s = spec(Limits::default());
+        s.access_policy.policy.max_client_ips = Some(2);
+        let book = Book::open(dir.path()).unwrap();
+        let lane = Lane::new(&s, book.clone());
+        let first = lane.begin_ingress("::ffff:192.0.2.1".parse().unwrap()).unwrap();
+        let second = lane.begin_ingress("2001:db8::2".parse().unwrap()).unwrap();
+        let slow = lane.begin_ingress("192.0.2.99".parse().unwrap()).unwrap();
+        slow.note_activity(true);
+        slow.note_activity(false);
+        assert_eq!(book.snapshot()[&s.id].client_ip_count, 0);
+
+        first.verify_client_ip().unwrap();
+        second.verify_client_ip().unwrap();
+        assert!(slow.cancel.is_cancelled());
+        assert!(lane.begin_ingress(slow.ip).is_none());
+        assert_eq!(slow.verify_client_ip().unwrap_err().kind(), io::ErrorKind::PermissionDenied);
+        let same = lane.begin_ingress(first.ip).unwrap();
+        let traffic = book.snapshot();
+        let row = &traffic[&s.id];
+        assert_eq!(row.client_ip_count, 2);
+        assert_eq!(row.client_ips.iter().find(|c| c.ip == "192.0.2.1").unwrap().connections, 2);
+
+        let old = s.clone();
+        s.access_policy.policy.max_client_ips = Some(1);
+        assert!(same_listeners(&[old], &[s.clone()]));
+        lane.clients.lock().unwrap().verified.get_mut(&first.ip).unwrap().last_seen_mono = Instant::now() - Duration::from_secs(10);
+        lane.update(&s);
+        assert!(first.cancel.is_cancelled() && same.cancel.is_cancelled());
+        assert!(!second.cancel.is_cancelled());
+        assert_eq!(book.snapshot()[&s.id].client_ips[0].ip, "2001:db8::2");
+        drop(second);
+        assert_eq!(book.snapshot()[&s.id].client_ips[0].connections, 0);
+        for v in lane.clients.lock().unwrap().verified.values_mut() {
+            v.last_seen_mono = Instant::now() - CLIENT_IP_TTL;
+        }
+        let traffic = book.snapshot();
+        assert!(traffic[&s.id].client_ips.is_empty());
+        assert_eq!(traffic[&s.id].client_ip_count, 0);
+        assert!(lane.begin_ingress(slow.ip).is_some());
+    }
+
+    #[tokio::test]
+    async fn public_socks_keeps_authenticated_traffic_and_closes_evicted_transports() {
+        async fn open(addr: std::net::SocketAddr, ip: &str) -> TcpStream {
+            let mut client = TcpStream::connect(addr).await.unwrap();
+            client.write_all(format!("PROXY TCP6 {ip} ::1 12345 443\r\n").as_bytes()).await.unwrap();
+            client
+        }
+        async fn login(addr: std::net::SocketAddr, ip: &str, backend: &TcpListener) -> (TcpStream, TcpStream) {
+            let mut client = open(addr, ip).await;
+            client.write_all(b"\x05\x01\x02\x01\x01u\x01p").await.unwrap();
+            let (mut core, _) = backend.accept().await.unwrap();
+            let mut method = [0; 3];
+            core.read_exact(&mut method).await.unwrap();
+            assert_eq!(method, [5, 1, 2]);
+            core.write_all(&[5, 2]).await.unwrap();
+            let mut credentials = [0; 5];
+            core.read_exact(&mut credentials).await.unwrap();
+            assert_eq!(&credentials, b"\x01\x01u\x01p");
+            core.write_all(&[1, 0]).await.unwrap();
+            let mut ack = [0; 4];
+            client.read_exact(&mut ack).await.unwrap();
+            assert_eq!(ack, [5, 2, 1, 0]);
+            let cmd = [5, 1, 0, 1, 127, 0, 0, 1, 0, 80];
+            client.write_all(&cmd).await.unwrap();
+            let mut request = [0; 10];
+            core.read_exact(&mut request).await.unwrap();
+            assert_eq!(request, cmd);
+            core.write_all(&[5, 0, 0, 1, 0, 0, 0, 0, 0, 0]).await.unwrap();
+            client.read_exact(&mut request).await.unwrap();
+            assert_eq!(request[1], 0);
+            (client, core)
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let book = Book::open(dir.path()).unwrap();
+        let core = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
+        let mut s = spec(Limits::default());
+        s.listen = "127.0.0.1".into();
+        s.port = addr.port();
+        s.backend = core.local_addr().unwrap().port();
+        s.network = "tcp".into();
+        s.protocol = Protocol::Socks;
+        s.proxy_protocol = true;
+        s.access_policy.policy.max_client_ips = Some(2);
+        let mut gw = Gateway::start(vec![s.clone()], book.clone(), dir.path().into()).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let mut slow = open(addr, "2001:db8::99").await;
+            slow.write_all(&[5]).await.unwrap();
+            let (_slow_core, _) = core.accept().await.unwrap();
+            assert_eq!(book.snapshot()[&s.id].client_ip_count, 0);
+            let (mut first, mut first_core) = login(addr, "::ffff:192.0.2.1", &core).await;
+            let (mut second, _second_core) = login(addr, "2001:db8::2", &core).await;
+            assert_eq!(slow.read(&mut [0]).await.unwrap(), 0);
+            let mut refused = open(addr, "2001:db8::3").await;
+            assert_eq!(refused.read(&mut [0]).await.unwrap(), 0);
+            assert!(tokio::time::timeout(Duration::from_millis(40), core.accept()).await.is_err());
+
+            first.write_all(b"a").await.unwrap();
+            assert_eq!(first_core.read_u8().await.unwrap(), b'a');
+            s.access_policy.policy.max_client_ips = Some(1);
+            gw.update_limits(std::slice::from_ref(&s));
+            assert_eq!(second.read(&mut [0]).await.unwrap(), 0);
+            first_core.write_all(b"b").await.unwrap();
+            assert_eq!(first.read_u8().await.unwrap(), b'b');
+            let row = &book.snapshot()[&s.id];
+            assert_eq!((row.client_ip_count, &*row.client_ips[0].ip), (1, "192.0.2.1"));
+        }).await.unwrap();
+        gw.close().await;
+    }
+
+    #[test]
+    fn only_authenticated_activity_renews_an_ip_and_idle_sessions_can_resume() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut s = spec(Limits::default());
+        s.meter = Some(crate::meter::Spec { port: 1, backend: 2, password: "unit".into() });
+        let lane = Lane::new(&s, Book::open(dir.path()).unwrap());
+        let peer = "192.0.2.9".parse().unwrap();
+        let session = lane.begin_ingress(peer).unwrap();
+        session.verify_client_ip().unwrap();
+        let other = lane.begin_ingress(peer).unwrap();
+        let last = Instant::now() - Duration::from_secs(58);
+        lane.clients.lock().unwrap().verified.get_mut(&peer).unwrap().last_seen_mono = last;
+        session.note_activity(false);
+        assert_eq!(lane.clients.lock().unwrap().verified[&peer].last_seen_mono, last);
+        let _admission = lane.admit().unwrap();
+        other.note_activity(true);
+        other.note_activity(false);
+        assert_eq!(lane.clients.lock().unwrap().verified[&peer].last_seen_mono, last);
+        session.note_activity(false);
+        assert!(lane.clients.lock().unwrap().verified[&peer].last_seen_mono > last);
+        lane.clients.lock().unwrap().verified.get_mut(&peer).unwrap().last_seen_mono = Instant::now() - CLIENT_IP_TTL;
+        assert_eq!(lane.book.snapshot()[&s.id].client_ip_count, 0);
+        session.note_activity(true);
+        assert_eq!(lane.book.snapshot()[&s.id].client_ip_count, 1);
+    }
+
+    #[test]
+    fn client_ip_snapshot_caps_details_and_keeps_addresses_out_of_the_ledger() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = spec(Limits::default());
+        let book = Book::open(dir.path()).unwrap();
+        let lane = Lane::new(&s, book.clone());
+        for n in 1..=70 {
+            let ip = IpAddr::from([192, 0, 2, n]);
+            lane.begin_ingress(ip).unwrap().verify_client_ip().unwrap();
+        }
+        for (ip, v) in &mut lane.clients.lock().unwrap().verified {
+            v.last_seen_unix = u64::from(*ip == IpAddr::from([192, 0, 2, 70]));
+        }
+        let traffic = book.snapshot();
+        let row = &traffic[&s.id];
+        assert_eq!((row.client_ip_count, row.client_ips.len()), (70, 64));
+        assert_eq!(row.client_ips[0].ip, "192.0.2.70");
+        assert!(row.client_ips[1..].windows(2).all(|p| p[0].ip < p[1].ip));
+        book.ledger.lock().unwrap().mark_dirty(&s.id);
+        book.flush().unwrap();
+        let db = Database::open(dir.path().join("traffic.db")).unwrap();
+        let body: String = db.query_row("SELECT body FROM traffic WHERE line_id=?1", [&s.id], |r| r.get(0)).unwrap();
+        assert!(!body.contains("192.0.2.") && !body.contains("client_ips"));
+        drop(lane);
+        drop(book);
+        db.execute("UPDATE traffic SET body=?1 WHERE line_id=?2", (serde_json::to_string(row).unwrap(), &s.id)).unwrap();
+        drop(db);
+        let reopened = Book::open(dir.path()).unwrap().snapshot();
+        assert_eq!(reopened[&s.id].client_ip_count, 0);
+        assert!(reopened[&s.id].client_ips.is_empty());
     }
 
     #[test]
@@ -3093,5 +3742,148 @@ mod tests {
             tx: 1,
         };
         assert_eq!(metric_rates(Some(&next), &reset), (None, None, None));
+    }
+
+    #[tokio::test]
+    async fn metered_vless_and_quic_track_authenticated_ips_without_scanner_hijack() {
+        async fn dial_meter(meter_port: u16, line_id: &str, pass: &str) -> io::Result<TcpStream> {
+            let mut m = TcpStream::connect(("127.0.0.1", meter_port)).await?;
+            m.write_all(&[5, 1, 2]).await?;
+            let mut reply = [0u8; 2];
+            m.read_exact(&mut reply).await?;
+            let mut auth = vec![1, line_id.len() as u8];
+            auth.extend_from_slice(line_id.as_bytes());
+            auth.push(pass.len() as u8);
+            auth.extend_from_slice(pass.as_bytes());
+            m.write_all(&auth).await?;
+            m.read_exact(&mut reply).await?;
+            m.write_all(&[5, 1, 0, 1, 127, 0, 0, 1, 0, 80]).await?;
+            let mut bound = [0u8; 10];
+            m.read_exact(&mut bound).await?;
+            if bound[1] != 0 {
+                return Err(io::ErrorKind::PermissionDenied.into());
+            }
+            Ok(m)
+        }
+
+        async fn spawn_egress(line_id: String, pass: String) -> (u16, JoinHandle<()>) {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let task = tokio::spawn(async move {
+                while let Ok((mut s, _)) = listener.accept().await {
+                    let (line_id, pass) = (line_id.clone(), pass.clone());
+                    tokio::spawn(async move {
+                        let mut g = [0u8; 3];
+                        if s.read_exact(&mut g).await.is_err() { return; }
+                        let _ = s.write_all(&[5, 2]).await;
+                        let mut head = [0u8; 2];
+                        if s.read_exact(&mut head).await.is_err() { return; }
+                        let mut u = vec![0u8; head[1] as usize];
+                        if s.read_exact(&mut u).await.is_err() { return; }
+                        let Ok(plen) = s.read_u8().await else { return };
+                        let mut p = vec![0u8; plen as usize];
+                        if s.read_exact(&mut p).await.is_err() { return; }
+                        if u != line_id.as_bytes() || p != pass.as_bytes() {
+                            let _ = s.write_all(&[1, 1]).await;
+                            return;
+                        }
+                        let _ = s.write_all(&[1, 0]).await;
+                        let mut req = [0u8; 10];
+                        if s.read_exact(&mut req).await.is_err() { return; }
+                        let _ = s.write_all(&[5, 0, 0, 1, 127, 0, 0, 1, 0, 1]).await;
+                        let mut buf = [0u8; 64];
+                        while let Ok(n) = s.read(&mut buf).await {
+                            if n == 0 || s.write_all(&buf[..n]).await.is_err() { break; }
+                        }
+                    });
+                }
+            });
+            (port, task)
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let book = Book::open(dir.path()).unwrap();
+        let mut s = spec(Limits::default());
+        s.listen = "127.0.0.1".into();
+        s.proxy_protocol = true;
+        s.access_policy.policy.max_client_ips = Some(1);
+        let pub_probe = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        s.port = pub_probe.local_addr().unwrap().port();
+        drop(pub_probe);
+        let meter_probe = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let meter_port = meter_probe.local_addr().unwrap().port();
+        drop(meter_probe);
+        let core_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        s.backend = core_listener.local_addr().unwrap().port();
+        let (egress_port, egress_task) = spawn_egress(s.id.clone(), "msecret".into()).await;
+        s.meter = Some(crate::meter::Spec { port: meter_port, backend: egress_port, password: "msecret".into() });
+        let line_id = s.id.clone();
+        let core_task = tokio::spawn(async move {
+            while let Ok((mut c, _)) = core_listener.accept().await {
+                let line_id = line_id.clone();
+                tokio::spawn(async move {
+                    let mut tag = [0u8; 5];
+                    if c.read_exact(&mut tag).await.is_err() { return; }
+                    if &tag != b"VALID" {
+                        // Simulate REALITY cover-site fallback without touching the meter.
+                        let _ = c.write_all(b"COVER").await;
+                        let mut sink = [0u8; 32];
+                        while c.read(&mut sink).await.is_ok_and(|n| n > 0) {}
+                        return;
+                    }
+                    let Ok(mut m) = dial_meter(meter_port, &line_id, "msecret").await else { return };
+                    let _ = tokio::io::copy_bidirectional(&mut c, &mut m).await;
+                });
+            }
+        });
+
+        let mut gw = Gateway::start(vec![s.clone()], book.clone(), dir.path().into()).await.unwrap();
+        let open_pp = |ip: &str| {
+            let port = s.port;
+            let ip = ip.to_owned();
+            async move {
+                let mut stream = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+                let fam = if ip.contains(':') && !ip.starts_with("::ffff:") { "TCP6" } else { "TCP4" };
+                let clean = ip.strip_prefix("::ffff:").unwrap_or(&ip);
+                stream.write_all(format!("PROXY {fam} {clean} {clean} 40000 {port}\r\n").as_bytes()).await.unwrap();
+                stream
+            }
+        };
+
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let mut scanner = open_pp("198.51.100.99").await;
+            scanner.write_all(b"PROBE").await.unwrap();
+            let mut cover = [0u8; 5];
+            scanner.read_exact(&mut cover).await.unwrap();
+            assert_eq!(&cover, b"COVER");
+            assert_eq!(book.snapshot()[&s.id].client_ip_count, 0);
+
+            // Interleave scanner traffic and valid VLESS client handshake concurrently.
+            let mut friend = open_pp("203.0.113.10").await;
+            let (_, _) = tokio::join!(
+                scanner.write_all(b"NOISE"),
+                friend.write_all(b"VALIDping"),
+            );
+            let mut pong = [0u8; 4];
+            friend.read_exact(&mut pong).await.unwrap();
+            assert_eq!(&pong, b"ping");
+            let row = &book.snapshot()[&s.id];
+            assert_eq!(row.client_ip_count, 1);
+            assert_eq!(row.client_ips[0].ip, "203.0.113.10");
+
+            // Unverified scanner session was evicted once the slot filled; extra IP is rejected.
+            assert_eq!(scanner.read(&mut [0u8; 1]).await.unwrap_or(0), 0);
+            let mut extra = open_pp("203.0.113.20").await;
+            let _ = extra.write_all(b"VALIDtest").await;
+            assert_eq!(extra.read(&mut [0u8; 1]).await.unwrap_or(0), 0);
+
+            // Original authenticated friend keeps working smoothly.
+            friend.write_all(b"keep").await.unwrap();
+            friend.read_exact(&mut pong).await.unwrap();
+            assert_eq!(&pong, b"keep");
+        }).await.unwrap();
+        gw.close().await;
+        core_task.abort();
+        egress_task.abort();
     }
 }

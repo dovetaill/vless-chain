@@ -1,7 +1,8 @@
-import type { Line, PaymentAdjustment, PublicLine, RentalStatus, SyncStatus } from "../types";
+import type { ClientIp, Line, PaymentAdjustment, PublicLine, RentalStatus, SyncStatus } from "../types";
 import { beijingTime, money, terms } from "../lib/business";
 import { Progress } from "./ui/progress";
 import { Badge } from "./ui/badge";
+import { Popover, PopoverContent, PopoverTrigger } from "./ui/popover";
 import { bytes, Status } from "./shared";
 
 export const rentalStatusNames: Record<RentalStatus, string> = {
@@ -114,6 +115,21 @@ export function RentalUsage({ line }: { line: Line | PublicLine }) {
   );
 }
 
+export function ClientIpList({ clients, now }: { clients: ClientIp[]; now: number }) {
+  return (
+    <ul className="max-h-56 space-y-2 overflow-y-auto text-xs">
+      {clients.map((client) => (
+        <li key={client.ip} className="flex flex-wrap items-baseline justify-between gap-x-3">
+          <code className="break-all text-foreground">{client.ip}</code>
+          <span className="whitespace-nowrap text-muted-foreground">
+            {client.connections} 连接 · {Math.max(0, now - client.last_seen)} 秒前
+          </span>
+        </li>
+      ))}
+    </ul>
+  );
+}
+
 export function RentalSpeed({
   line,
   now,
@@ -127,6 +143,8 @@ export function RentalSpeed({
     !["offline", "draft"].includes(
       "status" in line ? line.status : line.rental_status,
     );
+  const clients = line.traffic?.client_ips;
+  const count = line.traffic?.client_ip_count || clients?.length || 0;
   return (
     <div className="space-y-0.5 whitespace-nowrap text-xs tabular-nums">
       <p className="font-medium text-foreground">
@@ -135,6 +153,18 @@ export function RentalSpeed({
       <p className="text-[11px] text-muted-foreground">
         ↑ {fresh ? `${bytes(line.traffic!.upload_bps)}/s` : "—"}
         {fresh ? ` · ${line.traffic!.connections} 连接` : ""}
+        {"rental_status" in line && fresh && count > 0 && (
+          clients?.length ? <Popover>
+            <PopoverTrigger asChild>
+              <button type="button" className="ml-1 cursor-pointer rounded px-1 font-medium text-primary hover:bg-accent"
+                aria-label={`查看 ${count} 个在线客户端 IP`}>· {count} IP</button>
+            </PopoverTrigger>
+            <PopoverContent className="w-80 max-w-[90vw] space-y-3 p-3">
+              <h4 className="text-sm font-semibold">在线客户端 IP · {count}</h4>
+              <ClientIpList clients={clients} now={now} />
+            </PopoverContent>
+          </Popover> : <span> · {count} IP</span>
+        )}
       </p>
     </div>
   );

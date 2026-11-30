@@ -72,7 +72,9 @@ const assets = path.resolve(process.argv[2]);
           else if (url.pathname === '/api/publish') {
             state.lines.forEach(l => { l.published = true; l.rental_status = 'active'; l.sync_status = 'synced'; }); state.jobs = [{ id: 'job', state: 'applied', events: [] }]; body = { job_id: 'job' };
           }
-          else if (url.pathname === '/api/subscriptions') { state.subscriptions.push({ id: 'subscription', ...data, created: 1 }); body = { path: '/subscription/test-private-token' }; }
+          else if (url.pathname === '/api/subscriptions') { state.subscriptions.push({ id: 'sub-' + (state.subscriptions.length + 1), ...data, created: 1 }); body = { path: '/subscription/test-private-token' }; }
+          else if (url.pathname === '/api/subscriptions/sub-2') { Object.assign(state.subscriptions[1], data); body = { ok: true }; }
+          else if (url.pathname === '/api/subscriptions/sub-2/reset') { Object.assign(state.subscriptions[1], { clients: [], rejected: [] }); body = { ok: true }; }
           else if (url.pathname === '/api/externals') { body = { id: 'imported', name: data.name || 'Mihomo 落地', url: state.externals[0].url }; state.externals.push(body); }
           else throw new Error('Unexpected mutation: ' + url.pathname);
         }
@@ -418,6 +420,40 @@ const assets = path.resolve(process.argv[2]);
     const confirms = dialogMessages.length;
     await close();
     assert.equal(dialogMessages.length, confirms, '创建成功后的订阅窗口不再提示放弃修改');
+
+    await button('首次本机代理 更多操作').click();
+    await page.getByRole('menuitem', { name: '分享配置', exact: true }).click();
+    await button('订阅链接').click();
+    await page.getByLabel('订阅名称', { exact: true }).fill('带限制的订阅');
+    await page.getByLabel('设备数量上限', { exact: true }).fill('2');
+    await page.getByLabel('订阅到期时间', { exact: true }).fill('2031-05-06T07:08:09');
+    await page.getByText('mihomo', { exact: true }).click();
+    await page.getByText('mozilla/', { exact: true }).click();
+    await button('创建订阅链接').click();
+    await page.getByLabel('订阅地址', { exact: true }).waitFor();
+    await close();
+    const expires = await page.evaluate(() => new Date('2031-05-06T07:08:09').getTime() / 1000);
+    assert.deepEqual(state.subscriptions[1].policy, { max_devices: 2, expires_at: expires, allowed_ua: ['mihomo'], blocked_ua: ['mozilla/'] });
+    Object.assign(state.subscriptions[1], {
+      clients: [{ key: 'hwid:test', device: 'Phone', user_agent: 'Mihomo/1', ip: '192.0.2.88', first_seen: 1, last_seen: 2, pulls: 3 }],
+      rejected: [{ reason: '禁止的客户端或浏览器', user_agent: 'Mozilla/5', ip: '192.0.2.89', at: 3 }],
+    });
+    await page.locator('aside nav').getByRole('button', { name: '设置', exact: true }).click();
+    await page.reload();
+    await page.getByText('最近拉取客户端 1 · 拦截记录 1', { exact: true }).click();
+    await page.getByText('192.0.2.88', { exact: true }).waitFor();
+    await page.getByText('禁止的客户端或浏览器', { exact: true }).waitFor();
+    await button('限制设置').nth(1).click();
+    assert.equal(await page.getByLabel('订阅到期时间').inputValue(), '2031-05-06T07:08:09');
+    await page.getByLabel('设备数量上限').fill('5');
+    await page.getByText('mozilla/', { exact: true }).click();
+    await button('保存设置').click();
+    await page.getByRole('dialog').waitFor({ state: 'hidden' });
+    assert.deepEqual(state.subscriptions[1].policy, { max_devices: 5, expires_at: expires, allowed_ua: ['mihomo'] });
+    await button('重置设备').nth(1).click();
+    await page.getByRole('dialog').getByRole('button', { name: '重置设备', exact: true }).click();
+    await page.getByRole('dialog').waitFor({ state: 'hidden' });
+    assert.equal(await button('重置设备').nth(1).isDisabled(), true);
 
     const existingData = JSON.stringify(state);
     const writesBeforeModes = writes.length;

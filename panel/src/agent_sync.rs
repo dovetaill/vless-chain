@@ -107,6 +107,7 @@ impl Sync {
         let mut last_saved_state: Option<StateFp> = None;
         let mut last_saved_at: Option<Instant> = None;
         let mut last_acked_fp: Option<FullFp> = None;
+        let mut last_acked_clients = None;
         let mut last_acked_had_rate = false;
         let mut last_acked_at: Option<Instant> = None;
         loop {
@@ -156,10 +157,14 @@ impl Sync {
                     self.book.check_ledger()
                 };
                 if paged {
+                    let clients = rows.iter().map(|(id, v)|
+                        (id.clone(), (v.client_ip_count, v.client_ips.clone()))
+                    ).collect::<std::collections::BTreeMap<_, _>>();
                     let has_rate = rows
                         .values()
                         .any(|v| v.upload_bps > 0.0 || v.download_bps > 0.0);
                     let upload_due = last_acked_fp.as_ref() != Some(&full_fp)
+                        || last_acked_clients.as_ref() != Some(&clients)
                         || has_rate
                         || last_acked_had_rate
                         || last_acked_at.is_none_or(|t| t.elapsed() >= Duration::from_secs(15));
@@ -191,6 +196,7 @@ impl Sync {
                             }
                         }
                         last_acked_fp = Some(full_fp);
+                        last_acked_clients = Some(clients);
                         last_acked_had_rate = has_rate;
                         last_acked_at = Some(Instant::now());
                     }

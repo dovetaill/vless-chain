@@ -11,9 +11,102 @@ import {
   errorText,
   Field,
   field,
+  number,
+  stamp,
 } from "./shared";
 import { api } from "../api";
-import type { Line, PanelState, External } from "../types";
+import type { Line, PanelState, External, SubscriptionPolicy } from "../types";
+
+const keywords = (text: string) => text.split(/[,，]/).map((word) => word.trim()).filter(Boolean);
+
+export function subscriptionPolicy(data: FormData): SubscriptionPolicy {
+  const policy: SubscriptionPolicy = {};
+  const limit = number(data, "max_devices");
+  const expiry = field(data, "expires_at");
+  if (limit !== null) policy.max_devices = limit;
+  if (expiry) {
+    const ts = Math.floor(new Date(expiry).getTime() / 1000);
+    if (Number.isFinite(ts) && ts > 0) policy.expires_at = ts;
+  }
+  for (const key of ["allowed_ua", "blocked_ua"] as const) {
+    const words = keywords(field(data, key));
+    if (words.length) policy[key] = words;
+  }
+  return policy;
+}
+
+function UaField({ name, label, presets, values }: {
+  name: string; label: string; presets: string[]; values?: string[];
+}) {
+  const [text, setText] = useState(values?.join(", ") || "");
+  const words = keywords(text);
+  return (
+    <div className="space-y-2">
+      <Field label={label}>
+        <Input name={name} value={text} onChange={(e) => setText(e.target.value)} placeholder="多个关键词用逗号分隔" />
+      </Field>
+      <div className="flex flex-wrap gap-1.5">
+        {presets.map((preset) => {
+          const selected = words.some((word) => word.toLowerCase() === preset);
+          return (
+            <label key={preset} className={`cursor-pointer rounded-md border px-2 py-1 text-xs focus-within:ring-2 ${selected ? "border-primary bg-primary/10 text-primary" : "border-border text-muted-foreground"}`}>
+              <input className="sr-only" type="checkbox" checked={selected}
+                onChange={() => setText((selected ? words.filter((word) => word.toLowerCase() !== preset) : [...words, preset]).join(", "))} />
+              {preset}
+            </label>
+          );
+        })}
+      </div>
+    </div>
+  );
+}
+
+export function SubscriptionFields({ name, policy }: { name: string; policy?: SubscriptionPolicy }) {
+  const expiry = policy?.expires_at ? new Date(policy.expires_at * 1000) : null;
+  const localExpiry = expiry && Number.isFinite(expiry.getTime())
+    ? new Date(expiry.getTime() - expiry.getTimezoneOffset() * 60_000).toISOString().slice(0, 19) : "";
+  return (
+    <>
+      <Field label="订阅名称">
+        <Input name="subscription_name" defaultValue={name} required maxLength={120} />
+      </Field>
+      <div className="grid gap-3.5 sm:grid-cols-2">
+        <Field label="设备数量上限">
+          <Input name="max_devices" type="number" min={1} max={200} defaultValue={policy?.max_devices} placeholder="留空不限" />
+        </Field>
+        <Field label="订阅到期时间" hint="使用本地时间，留空不过期。">
+          <Input name="expires_at" type="datetime-local" step={1} defaultValue={localExpiry} />
+        </Field>
+      </div>
+      <UaField name="allowed_ua" label="允许的客户端 UA 关键词" values={policy?.allowed_ua}
+        presets={["clash", "mihomo", "shadowrocket", "sing-box", "stash"]} />
+      <UaField name="blocked_ua" label="屏蔽的 UA 关键词" values={policy?.blocked_ua} presets={["mozilla/"]} />
+    </>
+  );
+}
+
+export function SubscriptionRecords({ subscription }: { subscription: PanelState["subscriptions"][number] }) {
+  const { clients = [], rejected = [] } = subscription;
+  return (
+    <details className="text-xs">
+      <summary className="cursor-pointer text-muted-foreground">最近拉取客户端 {clients.length} · 拦截记录 {rejected.length}</summary>
+      <ul className="mt-2 max-h-64 space-y-2.5 overflow-y-auto break-words">
+        {clients.map((client) => (
+          <li key={client.key}>
+            <p>{client.user_agent || "未提供 UA"}{client.device && ` · ${client.device}`}</p>
+            <p className="text-muted-foreground"><code>{client.ip}</code> · 拉取 {client.pulls} 次 · {stamp(client.last_seen)}</p>
+          </li>
+        ))}
+        {rejected.map((entry, i) => (
+          <li key={i}>
+            <p><span className="font-medium text-destructive">{entry.reason}</span> · {entry.user_agent || "未提供 UA"}</p>
+            <p className="text-muted-foreground"><code>{entry.ip}</code> · {stamp(entry.at)}</p>
+          </li>
+        ))}
+      </ul>
+    </details>
+  );
+}
 
 export function QR({ value }: { value: string }) {
   const [url, setUrl] = useState("");
@@ -108,12 +201,14 @@ export function AccessDialog({
       action={
         tab === "subscription" && !subscription && localLine
           ? async (data) => {
+              const policy = subscriptionPolicy(data);
               const result = await request<{ path: string }>(
                 "/subscriptions",
                 "POST",
                 {
                   name: field(data, "subscription_name"),
                   line_ids: [line.id],
+                  ...(Object.keys(policy).length ? { policy } : {}),
                 },
               );
               setSubscription(new URL(result.path, location.origin).href);
@@ -210,15 +305,14 @@ export function AccessDialog({
               <CopyButton value={subscription} label="复制订阅链接" />
             </>
           ) : (
-            <Field label="订阅名称">
-              <Input
-                name="subscription_name"
-                defaultValue={line.name}
-                required
-                maxLength={120}
-              />
-            </Field>
+            <SubscriptionFields name={line.name} />
           )}
+          {state.subscriptions.filter((s) => s.line_ids.includes(line.id)).map((s) => (
+            <div key={s.id} className="space-y-1.5 rounded-lg border border-border p-3">
+              <p className="text-xs font-medium">{s.name}</p>
+              <SubscriptionRecords subscription={s} />
+            </div>
+          ))}
         </div>
       )}
     </Modal>
