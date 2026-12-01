@@ -570,7 +570,11 @@ pub fn mihomo_node(line: &Line, doc: &Document) -> Result<Value> {
             v["servername"] = json!(sni);
             if !matches!(a.tls.mode.as_str(), "auto" | "manual") {
                 let (_, public_key, short_id) = a.reality_credentials(node);
-                v["reality-opts"] = json!({"public-key":public_key,"short-id":short_id});
+                v["reality-opts"] = json!({
+                    "public-key": public_key,
+                    "short-id": short_id,
+                    "support-x25519mlkem768": true,
+                });
             }
         }
         Protocol::Http | Protocol::Socks => {

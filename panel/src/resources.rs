@@ -436,7 +436,8 @@ impl Client {
                 let recovered = quota.recovered(&resource, cycle);
                 if end > now() {
                     grants.insert(resource.clone(), GrantEntry {
-                        grant: Grant { cycle, end, cap, rate: None, valid_for: 0 }, expiry: Instant::now(),
+                        grant: Grant { cycle, end, cap, rate: None, valid_for: 10 },
+                        expiry: Instant::now() + Duration::from_secs(10),
                         window: MIN_GRANT_WANT, window_used: 0, granted_delta: cap.saturating_sub(used.max(recovered)),
                     });
                 }
@@ -637,7 +638,7 @@ impl Client {
             let low_bytes = entry.granted_delta >= 1024 * 1024
                 && entry.window_used >= (entry.granted_delta * 3) / 4
                 && entry.grant.cap.saturating_sub(used) <= entry.granted_delta / 4;
-            let low_time = entry.grant.rate.is_some() && entry.expiry.saturating_duration_since(now) <= Duration::from_secs(2)
+            let low_time = entry.expiry.saturating_duration_since(now) <= Duration::from_secs(2)
                 && (entry.window_used > 0 || now >= entry.expiry);
             if !low_bytes && !low_time {
                 return;
@@ -666,6 +667,10 @@ impl Client {
                         eprintln!("保存预取资源授权 {name} 失败: {e:#}");
                     }
                 }
+            } else if let Some(entry) = client.grants.lock().unwrap().get_mut(&name)
+                && entry.grant.cycle == cycle && entry.grant.rate.is_none()
+            {
+                entry.expiry = Instant::now() + Duration::from_secs(10);
             }
             client.refreshing.lock().unwrap().remove(&name);
         });
@@ -887,12 +892,13 @@ mod tests {
         assert_eq!(client.used("legacy").unwrap(), (7, 19));
         assert!(!client.grants.lock().unwrap().contains_key("legacy"));
         let pool = vec!["plan:test".to_owned()];
-        let grant = Grant { cycle: 7, end: now()+120, cap: MIN_GRANT_WANT, rate: None, valid_for: 1 };
+        let grant = Grant { cycle: 7, end: now()+120, cap: MIN_GRANT_WANT, rate: None, valid_for: 10 };
         let past = Instant::now() - Duration::from_secs(9);
-        client.apply_grant(&pool[0], grant.clone(), past, MIN_GRANT_WANT, None).unwrap();
+        let active_window = Instant::now() + Duration::from_secs(9);
+        client.apply_grant(&pool[0], grant.clone(), active_window, MIN_GRANT_WANT, None).unwrap();
         client.charge_weighted(&pool, 64, 1).await.unwrap();
         client.maybe_prefetch(&pool[0], 64);
-        assert!(client.refreshing.lock().unwrap().is_empty(), "充足的纯字节授权不应发起时间预取");
+        assert!(client.refreshing.lock().unwrap().is_empty(), "窗口未到期的纯字节授权不应提前预取");
         let stored: (u64, u64) = db.query_row("SELECT grant_end,grant_cap FROM consumption WHERE resource='plan:test'", [], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
         assert_eq!(stored, (grant.end, grant.cap), "授权须在首次统计刷盘前持久化");
         client.db.lock().unwrap().execute_batch("PRAGMA query_only=ON").unwrap();

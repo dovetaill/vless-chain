@@ -194,7 +194,7 @@ pub async fn mihomo_routes(
 }
 pub async fn run(work: &Workspace, stage: &Path) -> Result<()> {
     let mut h = Harness::new(work, stage, "protocols")?;
-    let (target, cert, key) = h.tls("localhost").await?;
+    let (target, cert, key) = h.tls("localhost.test").await?;
     let http = h.http(b"chain-integration-ok".to_vec()).await?;
     let udp = h.echo().await?;
     h.allow_loopback(&[http, udp])?;
@@ -205,7 +205,7 @@ pub async fn run(work: &Workspace, stage: &Path) -> Result<()> {
     .await?;
     let n = node(&h, "protocol-test", Some(target)).await?;
     crate::runtime::private_dir(&h.root.join("agent-0"), "chain-agent")?;
-    let live = h.root.join("agent-0/acme/config/live/localhost");
+    let live = h.root.join("agent-0/acme/config/live/localhost.test");
     fs::create_dir_all(&live)?;
     fs::copy(&cert, live.join("fullchain.pem"))?;
     fs::copy(&key, live.join("privkey.pem"))?;
@@ -233,7 +233,7 @@ pub async fn run(work: &Workspace, stage: &Path) -> Result<()> {
     {
         h.request("/api/lines","POST",Some(&json!({"name":format!("reserved-{port}"),"kind":"vless","enabled":false,"hops":[{"node_id":n["id"],"port":port}],"access":{"protocol":"socks"}})),200).await?;
     }
-    let tls = json!({"mode":"manual","domain":"localhost","cert":fs::read_to_string(&cert)?,"key":fs::read_to_string(&key)?});
+    let tls = json!({"mode":"manual","domain":"localhost.test","cert":fs::read_to_string(&cert)?,"key":fs::read_to_string(&key)?});
     let mut lines = vec![];
     for (protocol, secure) in [
         ("vless", false),
@@ -247,7 +247,7 @@ pub async fn run(work: &Workspace, stage: &Path) -> Result<()> {
         ("tuic", true),
     ] {
         let tls = if protocol == "tuic" {
-            json!({"mode":"auto","domain":"localhost"})
+            json!({"mode":"auto","domain":"localhost.test"})
         } else if secure {
             tls.clone()
         } else {
@@ -351,16 +351,19 @@ pub async fn run(work: &Workspace, stage: &Path) -> Result<()> {
     h.remember(backend)?;
     let occupied = UdpSocket::bind(("127.0.0.1", backend)).await?;
     let pid = h.launch("agent-occupied", &h.bin.join("chain-agent"), env, &[])?;
-    wait("TUIC 监听失败退出", async || {
-        Ok(work.poll(pid)?.is_some())
+    let expected_err = format!("udp/{backend}");
+    h.wait_state("TUIC 监听冲突上报", 30, |s| {
+        s["nodes"][0]["online"] == true
+            && s["nodes"][0]["report"]["applied"] == false
+            && s["nodes"][0]["report"]["running"] == false
+            && s["nodes"][0]["report"]["error"]
+                .as_str()
+                .is_some_and(|e| e.contains("Mihomo 监听未就绪") && e.contains(&expected_err))
     })
-    .await?;
-    ensure!(
-        !work.poll(pid)?.unwrap().success()
-            && fs::read_to_string(h.root.join("agent-occupied.log"))?
-                .contains("Mihomo 监听启动失败"),
-        "TUIC 监听冲突被报告为正常"
-    );
+    .await
+    .context("TUIC 监听冲突被报告为正常")?;
+    ensure!(work.poll(pid)?.is_none(), "TUIC 监听冲突导致管理通道退出");
+    work.stop(pid).await?;
     drop(occupied);
     h.close().await?;
     println!("PASS 原始协议导出真实 TCP/UDP、往返导入、TUIC 各链位置及后端监听冲突");

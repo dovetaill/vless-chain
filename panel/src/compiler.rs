@@ -185,10 +185,10 @@ pub fn share(line: &Line, doc: &Document) -> Result<String> {
     Ok(u.to_string())
 }
 pub fn empty_config() -> Value {
-    // Give a half-closed peer time to finish its reply without pinning a metered slot for five minutes.
+    // Give a half-closed peer time to finish its reply without stalling HTTP/1.0 or pinning metered slots.
     json!({
         "log": {"loglevel": log_level()},
-        "policy": {"levels": {"0": {"handshake": 8, "connIdle": 300, "uplinkOnly": 30, "downlinkOnly": 30}}},
+        "policy": {"levels": {"0": {"handshake": 8, "connIdle": 300, "uplinkOnly": 1, "downlinkOnly": 1}}},
         "inbounds": [],
         "outbounds": [{"tag": "blocked", "protocol": "blackhole"}],
         "routing": {"rules": []}
@@ -248,6 +248,34 @@ fn vless_out(node: &Node, hop: &Hop, tag: &str) -> Value {
     apply_outbound_keepalive(&mut out);
     out
 }
+fn host_reservation_key(node: &Node) -> Option<String> {
+    let host = node.host.trim();
+    (!host.is_empty()).then(|| format!("host:{}", host.to_ascii_lowercase()))
+}
+fn config_ports(config: &Value) -> BTreeSet<u16> {
+    let mut out = BTreeSet::new();
+    for (entries, fields) in [
+        (&config["inbounds"], &["port"][..]),
+        (&config["_mihomo"]["listeners"], &["port"][..]),
+        (&config["_chain"], &["port", "backend", "probe_backend", "fallback_port"][..]),
+    ] {
+        for entry in entries.as_array().into_iter().flatten() {
+            for field in fields {
+                if let Some(port) = entry[field].as_u64().and_then(|p| u16::try_from(p).ok()) {
+                    out.insert(port);
+                }
+            }
+        }
+    }
+    for entry in config["_chain"].as_array().into_iter().flatten() {
+        for field in ["port", "probe_port", "backend"] {
+            if let Some(port) = entry["meter"][field].as_u64().and_then(|p| u16::try_from(p).ok()) {
+                out.insert(port);
+            }
+        }
+    }
+    out
+}
 fn backend_port(
     reserved: &mut BTreeMap<String, BTreeSet<u16>>,
     legacy_ranges: &BTreeMap<String, Vec<(u16, u16)>>,
@@ -259,17 +287,21 @@ fn backend_port(
         .zip(range[1].as_u64())
         .filter(|(low, high)| *low > 0 && low <= high && *high <= 65535)
         .unwrap_or((32768, 60999));
-    let used = reserved.entry(node.id.clone()).or_default();
+    let host_key = host_reservation_key(node);
     let legacy = legacy_ranges.get(&node.id).map(Vec::as_slice).unwrap_or(&[]);
     // macOS reserves 49152–65535 for outgoing connections; keep Linux's existing choices first.
     let port = (50000..65535).chain(30000..50000)
         .find(|p| {
             !(ephemeral.0..=ephemeral.1).contains(&u64::from(*p))
-                && !used.contains(p)
+                && !reserved.get(&node.id).is_some_and(|s| s.contains(p))
+                && !host_key.as_ref().and_then(|k| reserved.get(k)).is_some_and(|s| s.contains(p))
                 && !crate::legacy_config::port_in_ranges(legacy, *p)
         })
         .context("没有可供内部接入使用的端口：30000–65534 必须避开已用端口及系统临时端口范围")?;
-    used.insert(port);
+    reserved.entry(node.id.clone()).or_default().insert(port);
+    if let Some(key) = host_key {
+        reserved.entry(key).or_default().insert(port);
+    }
     Ok(port)
 }
 fn mihomo_config(config: &mut Value) -> &mut Value {
@@ -485,24 +517,18 @@ pub fn compile(doc: &Document) -> Result<BTreeMap<String, Value>> {
         if let Some(active) = &node.desired
             && node.report.running && node.report.applied && node.report.revision == active.revision
         {
-            for (entries, fields) in [
-                (&active.config["inbounds"], &["port"][..]),
-                (&active.config["_mihomo"]["listeners"], &["port"][..]),
-                (&active.config["_chain"], &["port", "backend", "probe_backend", "fallback_port"][..]),
-            ] {
-                for entry in entries.as_array().into_iter().flatten() {
-                    for field in fields {
-                        if let Some(port) = entry[field].as_u64() {
-                            used.remove(&u16::try_from(port)?);
-                        }
-                    }
-                }
+            for port in config_ports(&active.config) {
+                used.remove(&port);
             }
-            for entry in active.config["_chain"].as_array().into_iter().flatten() {
-                for field in ["port", "probe_port"] {
-                    if let Some(port) = entry["meter"][field].as_u64() {
-                        used.remove(&u16::try_from(port)?);
-                    }
+        }
+        // Multiple agents sharing the same host/IP must never steal another node's active ports.
+        if let Some(host_key) = host_reservation_key(node) {
+            for other in &doc.nodes {
+                if other.id != node.id
+                    && host_reservation_key(other).as_deref() == Some(host_key.as_str())
+                    && let Some(active) = &other.desired
+                {
+                    used.extend(config_ports(&active.config));
                 }
             }
         }
@@ -510,6 +536,11 @@ pub fn compile(doc: &Document) -> Result<BTreeMap<String, Value>> {
     for line in &doc.lines {
         for hop in &line.hops {
             reserved.entry(hop.node_id.clone()).or_default().insert(hop.port);
+            if let Some(node) = doc.nodes.iter().find(|n| n.id == hop.node_id)
+                && let Some(host_key) = host_reservation_key(node)
+            {
+                reserved.entry(host_key).or_default().insert(hop.port);
+            }
         }
     }
     let legacy_ranges = crate::legacy_config::node_ranges(doc)?;
@@ -914,6 +945,45 @@ mod tests {
     }
 
     #[test]
+    fn same_host_nodes_never_overlap_internal_ports_across_staggered_publishes() {
+        let mut d = fixture();
+        d.nodes.truncate(2);
+        for n in &mut d.nodes {
+            n.host = "127.0.0.1".into();
+        }
+        d.lines[0].id = "z-first".into();
+        d.lines[0].hops = vec![Hop { node_id: "a".into(), port: 24001, uuid: id() }];
+        let first = compile(&d).unwrap();
+        let active_a = config_ports(&first["a"]);
+        let list: Vec<u16> = active_a.iter().copied().collect();
+        for n in &mut d.nodes {
+            n.report.system = json!({"listening_ports": list});
+        }
+        d.nodes[0].report.running = true;
+        d.nodes[0].report.applied = true;
+        d.nodes[0].report.revision = "r1".into();
+        d.nodes[0].desired = Some(Desired { revision: "r1".into(), config: first["a"].clone() });
+
+        let mut line_b = d.lines[0].clone();
+        line_b.id = "a-second".into();
+        line_b.hops = vec![Hop { node_id: "b".into(), port: 24002, uuid: id() }];
+        let mut line_ab = d.lines[0].clone();
+        line_ab.id = "m-third".into();
+        line_ab.hops = vec![
+            Hop { node_id: "a".into(), port: 24003, uuid: id() },
+            Hop { node_id: "b".into(), port: 24004, uuid: id() },
+        ];
+        d.lines.push(line_b);
+        d.lines.push(line_ab);
+
+        let second = compile(&d).unwrap();
+        let ports_a = config_ports(&second["a"]);
+        let ports_b = config_ports(&second["b"]);
+        assert!(ports_a.is_disjoint(&ports_b), "same-host nodes overlapped: a={ports_a:?} b={ports_b:?}");
+        assert!(active_a.is_subset(&ports_a), "node a did not reuse its active ports");
+    }
+
+    #[test]
     fn authenticated_payload_crosses_meter_and_operational_updates_keep_core_config() {
         let mut d = fixture();
         d.lines[0].hops.truncate(1);
@@ -1259,7 +1329,7 @@ mod tests {
         assert_eq!(out[1]["streamSettings"]["sockopt"]["tcpNoDelay"], true);
         assert_eq!(out[2]["streamSettings"]["sockopt"]["tcpKeepAliveInterval"], 30);
         assert_eq!(c["a"]["policy"]["levels"]["0"], json!({
-            "handshake": 8, "connIdle": 300, "uplinkOnly": 30, "downlinkOnly": 30
+            "handshake": 8, "connIdle": 300, "uplinkOnly": 1, "downlinkOnly": 1
         }));
         d.lines[0].chain = vec![format!("line:{}", d.lines[0].id)];
         assert!(compile(&d).unwrap_err().to_string().contains("循环"));

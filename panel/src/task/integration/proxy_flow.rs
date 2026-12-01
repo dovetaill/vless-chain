@@ -12,7 +12,7 @@ use std::{fs, os::unix::fs::PermissionsExt, path::Path};
 
 pub async fn run(work: &Workspace, stage: &Path) -> Result<()> {
     let mut h = Harness::new(work, stage, "proxy-flow")?;
-    let (_, cert, key) = h.tls("localhost").await?;
+    let (_, cert, key) = h.tls("landing.test").await?;
     let data = h.root.join("control");
     fs::create_dir(&data)?;
     fs::set_permissions(&data, fs::Permissions::from_mode(0o700))?;
@@ -105,7 +105,7 @@ pub async fn run(work: &Workspace, stage: &Path) -> Result<()> {
             == id,
         "恢复本机身份改变 ID"
     );
-    let live = h.root.join("agent/acme/config/live/localhost");
+    let live = h.root.join("agent/acme/config/live/landing.test");
     fs::create_dir_all(&live)?;
     fs::write(h.root.join("agent/.chain-owner"), "chain-agent")?;
     fs::copy(&cert, live.join("fullchain.pem"))?;
@@ -147,7 +147,7 @@ pub async fn run(work: &Workspace, stage: &Path) -> Result<()> {
         "恢复产生重复节点"
     );
     let nodes = vec![json!({"id":id})];
-    let tls = json!({"mode":"auto","domain":"localhost"});
+    let tls = json!({"mode":"auto","domain":"landing.test"});
     let access = json!({"protocol":"vless","host":"127.0.0.1","tls":tls});
     let a = line(&h, &nodes, "Landing A", &[0], json!({"access":access}), 200).await?;
     let b = line(&h, &nodes, "Landing B", &[0], json!({"access":access}), 200).await?;

@@ -363,7 +363,7 @@ pub async fn run(work: &Workspace, stage: &Path) -> Result<()> {
     let mut wrong = proxies[0].clone();
     wrong["password"] = json!("incorrect");
     public(&h, json!({"config":serde_json::to_string(&wrong)?}), 404).await?;
-    public(&h,json!({"config":r#"{"proxy-providers":{"remote":{"url":"http://127.0.0.1:1/never-fetch"}}}"#}),404).await?;
+    public(&h,json!({"config":r#"{"proxy-providers":{"remote":{"url":"http://127.0.0.1:1/never-fetch"}}}"#}),400).await?;
     let mut wrong = proxies[1].clone();
     wrong["password"] = json!("incorrect");
     let result = public(

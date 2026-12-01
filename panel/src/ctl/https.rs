@@ -216,17 +216,19 @@ pub async fn activate(
     let directory = nginx::site_directory(&main)?;
     let path = directory.join("chain-panel.conf");
     ordinary(&path)?;
+    let expected_proxy_acme = proxy_acme_config(manager);
     for (file, text) in &files {
         if file == &path
-            || (file == &directory.join("chain-proxy-acme.conf") && text.starts_with(OWNER))
+            || (file == &directory.join("chain-proxy-acme.conf") && text == &expected_proxy_acme)
         {
             continue;
         }
         let existing_names = super::ingress::server_names_on_ports(text, &["80", "443"], false)?;
         ensure!(
-            !existing_names
-                .iter()
-                .any(|n| super::ingress::domain_matches(&domain, n)),
+            !existing_names.iter().any(|n| {
+                matches!(n.as_str(), "~^.+$" | "~^.+?" | "~.*" | "~^.*$")
+                    || super::ingress::domain_matches(&domain, n)
+            }),
             "域名与已有站点冲突：{}",
             file.display()
         );

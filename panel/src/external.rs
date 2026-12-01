@@ -77,7 +77,15 @@ pub fn import(input: &str) -> Result<(String, String)> {
         || matches!(text(&node,"network","tcp")?, "ws" | "grpc" | "h2" | "http")
         || kind == "hysteria2" && fields.keys().any(|k| ["obfs","ports","hop-interval","up","down","udp-mtu","handshake-timeout"].contains(&k.as_str()))
         || kind == "socks5" && flag(&node,"tls",false)?
-        || matches!(kind, "vless" | "vmess" | "trojan") && flag(&node, "skip-cert-verify", false)? {
+        || matches!(kind, "vless" | "vmess" | "trojan") && flag(&node, "skip-cert-verify", false)?
+        || kind == "vless"
+            && node
+                .get("reality-opts")
+                .filter(|v| !v.is_null())
+                .map(|r| flag(r, "support-x25519mlkem768", true))
+                .transpose()?
+                == Some(false)
+    {
         native::validate(&node)?;
         return native::stored(&node);
     }
@@ -270,10 +278,18 @@ pub fn import(input: &str) -> Result<(String, String)> {
             .keys()
         {
             ensure!(
-                ["public-key", "short-id", "mldsa65-verify", "spider-x"].contains(&key.as_str()),
+                [
+                    "public-key",
+                    "short-id",
+                    "mldsa65-verify",
+                    "spider-x",
+                    "support-x25519mlkem768",
+                ]
+                .contains(&key.as_str()),
                 "暂不能转换 reality-opts 参数：{key}"
             );
         }
+        flag(reality, "support-x25519mlkem768", true)?;
         url.query_pairs_mut()
             .append_pair("pbk", text(reality, "public-key", "")?)
             .append_pair("sid", text(reality, "short-id", "")?)
@@ -416,8 +432,11 @@ pub fn mihomo(link: &str, name: &str) -> Result<Value> {
             .cloned()
             .unwrap_or(json!(false));
         if stream["security"] == "reality" {
-            node["reality-opts"] =
-                json!({"public-key":settings["publicKey"],"short-id":settings["shortId"]});
+            node["reality-opts"] = json!({
+                "public-key": settings["publicKey"],
+                "short-id": settings["shortId"],
+                "support-x25519mlkem768": true,
+            });
             if let Some(pqv) = settings.get("mldsa65Verify") {
                 node["reality-opts"]["mldsa65-verify"] = pqv.clone();
             }
@@ -466,7 +485,19 @@ mod tests {
             let node = mihomo(&link, &name).unwrap();
             assert_eq!(node["servername"], "cover.example");
             assert_eq!(node["reality-opts"]["spider-x"], "/crawl");
+            if network == "tcp" {
+                assert_eq!(node["reality-opts"]["support-x25519mlkem768"], true);
+                let (reimported, _) = import(&node.to_string()).unwrap();
+                assert_eq!(reimported, link);
+            }
         }
+        let mut legacy_reality = json!({"name":"v","type":"vless","server":"proxy.example","port":443,"tls":true,"uuid":uuid,
+            "servername":"cover.example","network":"tcp","reality-opts":{"public-key":"public","short-id":"01","support-x25519mlkem768":false}});
+        let (legacy_link, _) = import(&legacy_reality.to_string()).unwrap();
+        assert!(legacy_link.starts_with("mihomo://"));
+        assert_eq!(mihomo(&legacy_link, "v").unwrap()["reality-opts"]["support-x25519mlkem768"], false);
+        legacy_reality["reality-opts"]["support-x25519mlkem768"] = json!("invalid");
+        assert!(import(&legacy_reality.to_string()).is_err());
         let ws = format!("vless://{uuid}@proxy.example:443?security=tls&type=ws&ed=512&eh=Sec-WebSocket-Protocol");
         let (link, _) = import(&ws).unwrap();
         let ws_opts = &mihomo(&link, "ws").unwrap()["ws-opts"];

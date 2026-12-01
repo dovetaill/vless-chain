@@ -509,7 +509,7 @@ async fn sharing(
     )
     .await?;
     ensure!(
-        slave.request("/api/resources", "GET", None, 200).await?["resources"][0]["mbps"] == 100
+        slave.request("/api/resources", "GET", None, 200).await?["resources"][0]["mbps"] == 100.0
             && master.request("/api/resources", "GET", None, 200).await?["resources"] == json!([]),
         "资源组数据隔离失败"
     );

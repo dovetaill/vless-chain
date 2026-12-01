@@ -3,7 +3,7 @@ use crate::{model::*, resources};
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Clone, Serialize, Deserialize, Debug)]
 pub struct Member {
@@ -135,14 +135,23 @@ pub fn view(doc: &Document, at: u64) -> Vec<Value> {
                 "reserved":ledger.map(|l| l.allocations.values().fold(0u64, |sum, a| sum.saturating_add(a.granted))).unwrap_or(0)})
         };
         let ledger = current_ledger(doc, &key, rental, at);
-        let mut nodes: BTreeSet<&String> = plan.lines().filter_map(|id| {
+        let mut by_node: BTreeMap<&str, (u64, u64)> = BTreeMap::new();
+        for id in plan.lines().filter_map(|id| {
             doc.applied_lines.iter().find(|l| &l.id == id).or_else(|| doc.lines.iter().find(|l| &l.id == id))?
-                .hops.first().map(|h| &h.node_id)
-        }).collect();
-        if let Some(l) = ledger { nodes.extend(l.allocations.keys()); }
-        let allocations: Vec<_> = nodes.into_iter().map(|id| {
-            let (granted, used) = ledger.and_then(|l| l.allocations.get(id)).map_or((0, 0), |a| (a.granted, a.used));
-            let name = doc.nodes.iter().find(|n| &n.id == id).map_or(id, |n| &n.name);
+                .hops.first().map(|h| h.node_id.as_str())
+        }) {
+            by_node.entry(id).or_insert((0, 0));
+        }
+        if let Some(l) = ledger {
+            for (k, a) in &l.allocations {
+                let node_id = k.split_once(':').map_or(k.as_str(), |(n, _)| n);
+                let entry = by_node.entry(node_id).or_insert((0, 0));
+                entry.0 = entry.0.saturating_add(a.granted);
+                entry.1 = entry.1.saturating_add(a.used);
+            }
+        }
+        let allocations: Vec<_> = by_node.into_iter().map(|(id, (granted, used))| {
+            let name = doc.nodes.iter().find(|n| n.id == id).map_or(id, |n| n.name.as_str());
             json!({"node_id":id,"node_name":name,"granted":granted,"used":used,"reserved":granted.saturating_sub(used)})
         }).collect();
         let query_link_exists = doc.customer_query_tokens.contains_key(&key);
@@ -178,8 +187,9 @@ mod tests {
         let key = p.key();
         doc.rentals.insert(key.clone(), Rental {started_at:100, ..Default::default()});
         doc.customer_ledgers.insert(key, resources::Ledger {cycle:100, allocations:[
-            ("a".into(), resources::Allocation {granted:100,used:25,..Default::default()}),
-            ("old".into(), resources::Allocation {granted:40,used:40,..Default::default()})].into(),..Default::default()});
+            ("a:epoch-1".into(), resources::Allocation {granted:60,used:15,..Default::default()}),
+            ("a:epoch-2".into(), resources::Allocation {granted:40,used:10,..Default::default()}),
+            ("old:epoch-1".into(), resources::Allocation {granted:40,used:40,..Default::default()})].into(),..Default::default()});
         doc.customer_plans.push(p);
         let v = &view(&doc, 120)[0];
         assert_eq!(v["allocations"], json!([

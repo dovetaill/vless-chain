@@ -412,37 +412,37 @@ pub async fn run(work: &Workspace, stage: &Path) -> Result<()> {
         echo(line, echo_port, &payload).await?;
     }
     let expected = [4 * payload.len() as u64, 2 * payload.len() as u64];
-    for (i, rows) in consumption(&h)?.iter().enumerate() {
-        let used = rows
-            .iter()
-            .map(|r| (r[0].as_str().unwrap(), r[2].as_u64().unwrap()))
-            .collect::<BTreeMap<_, _>>();
-        ensure!(
-            used[plan_key.as_str()] == expected[i]
-                && used[format!(
-                    "member:{plan_id}:{}",
-                    plan["members"][i]["id"].as_str().unwrap()
-                )
-                .as_str()]
-                    == expected[i],
-            "共享/成员账本流量错误：{used:?}"
-        );
-    }
+    super::scenarios::wait("本地资源账本刷盘", async || {
+        let rows = consumption(&h)?;
+        Ok((0..2).all(|i| {
+            let used = rows[i]
+                .iter()
+                .map(|r| (r[0].as_str().unwrap(), r[2].as_u64().unwrap()))
+                .collect::<BTreeMap<_, _>>();
+            used.get(plan_key.as_str()) == Some(&expected[i])
+                && used.get(
+                    format!(
+                        "member:{plan_id}:{}",
+                        plan["members"][i]["id"].as_str().unwrap()
+                    )
+                    .as_str(),
+                ) == Some(&expected[i])
+        }))
+    })
+    .await?;
     tokio::time::sleep(Duration::from_secs(10)).await;
     for line in &lines {
         echo(line, echo_port, b"x").await?;
     }
     let view = h
         .wait_state("共享用量上报", 30, |s| {
-            s["customer_plans"][0]["usage"]["used"] == expected.iter().sum::<u64>()
+            let p = &s["customer_plans"][0];
+            p["usage"]["used"] == expected.iter().sum::<u64>()
+                && p["members"][0]["usage"]["used"] == expected[0]
+                && p["members"][1]["usage"]["used"] == expected[1]
         })
         .await?["customer_plans"][0]
         .clone();
-    ensure!(
-        view["members"][0]["usage"]["used"] == expected[0]
-            && view["members"][1]["usage"]["used"] == expected[1],
-        "成员上报错误"
-    );
     let reserved = view["usage"]["reserved"].as_u64().context("缺少预留额度")?;
     ensure!(
         reserved > expected.iter().sum::<u64>() && reserved <= 128 * 1024 * 1024,
@@ -554,6 +554,16 @@ pub async fn run(work: &Workspace, stage: &Path) -> Result<()> {
     )
     .await?;
     h.restore_cookie(admin.clone());
+    let settled = [expected[0] + 4, expected[1] + 2];
+    super::scenarios::wait("上报后本地账本稳定", async || {
+        let rows = consumption(&h)?;
+        Ok((0..2).all(|i| {
+            rows[i]
+                .iter()
+                .any(|r| r[0].as_str() == Some(plan_key.as_str()) && r[2].as_u64() == Some(settled[i]))
+        }))
+    })
+    .await?;
     let before = stored(&h)?;
     let counters = consumption(&h)?;
     h.anonymous(
@@ -698,6 +708,14 @@ pub async fn run(work: &Workspace, stage: &Path) -> Result<()> {
         Some(&json!({"token":finance["token"]})),
         401,
     )
+    .await?;
+    let final_agent1 = settled[1] + 20;
+    super::scenarios::wait("停用前本地账本稳定", async || {
+        let rows = consumption(&h)?;
+        Ok(rows[1]
+            .iter()
+            .any(|r| r[0].as_str() == Some(plan_key.as_str()) && r[2].as_u64() == Some(final_agent1)))
+    })
     .await?;
     let before = stored(&h)?;
     let counters = consumption(&h)?;

@@ -88,15 +88,27 @@ pub async fn validate_legacy(binary: &Path, config: &Path, asset_dir: &str) -> R
     Ok(())
 }
 pub async fn check_reality(input: &RealityTarget) -> Result<Value> {
-    compiler::target(&input.target)?;
+    let (host, port) = compiler::target(&input.target)?;
     ensure!(compiler::host_valid(&input.server_name), "SNI 域名无效");
+    let addresses: Vec<_> = match tokio::net::lookup_host((host.as_str(), port)).await {
+        Ok(addrs) => addrs.collect(),
+        Err(_) => {
+            return Ok(json!({"ok":false,"sni_mismatch":false,"tls13":false,"certificate_valid":false,"h2":false,
+                "latency_ms":0,"target":input.target,"server_name":input.server_name,"detail":"REALITY 目标域名解析失败"}));
+        }
+    };
+    if addresses.is_empty() || !addresses.iter().all(|a| crate::rules::public_ip(a.ip())) {
+        return Ok(json!({"ok":false,"sni_mismatch":false,"tls13":false,"certificate_valid":false,"h2":false,
+            "latency_ms":0,"target":input.target,"server_name":input.server_name,"detail":"REALITY 目标必须为公网地址"}));
+    }
+    let connect_addr = addresses[0].to_string();
     let start = std::time::Instant::now();
     let mut command = Command::new("openssl");
     command
         .args([
             "s_client",
             "-connect",
-            &input.target,
+            &connect_addr,
             "-servername",
             &input.server_name,
             "-verify_hostname",

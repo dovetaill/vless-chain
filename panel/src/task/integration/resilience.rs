@@ -24,9 +24,6 @@ fn total(t: &Value) -> u64 {
 fn read(path: &Path) -> Result<Value> {
     Ok(serde_json::from_slice(&fs::read(path)?)?)
 }
-fn disk(h: &Harness<'_>, l: &Value) -> Result<Value> {
-    Ok(read(&h.root.join("agent-0/traffic.json"))?[l["id"].as_str().unwrap()].clone())
-}
 fn durable(h: &Harness<'_>, l: &Value) -> Result<Value> {
     let db = rusqlite::Connection::open_with_flags(
         h.root.join("agent-0/traffic.db"),
@@ -303,7 +300,7 @@ pub async fn run(work: &Workspace, stage: &Path) -> Result<()> {
     h.synced(&lines).await?;
     echo(main, target, b"durable-baseline").await?;
     wait("基线持久化", async || {
-        Ok(total(&disk(&h, main)?) >= 2 * b"durable-baseline".len() as u64)
+        Ok(total(&durable(&h, main)?) >= 2 * b"durable-baseline".len() as u64)
     })
     .await?;
     let before_term = durable(&h, main)?;
@@ -526,10 +523,10 @@ pub async fn run(work: &Workspace, stage: &Path) -> Result<()> {
     blocked(exhausted).await?;
     kill(&h, control).await?;
     wait("面板离线时 Agent 自主跨周期", async || {
-        Ok(disk(&h, cycling)?["cycle_start"] == boundary)
+        Ok(durable(&h, cycling)?["cycle_start"] == boundary)
     })
     .await?;
-    let reset = disk(&h, cycling)?;
+    let reset = durable(&h, cycling)?;
     ensure!(
         period(&reset) == 0 && total(&reset) == 64 + 4 * b"before-reset".len() as u64,
         "跨周期计数错误：{reset}"
@@ -558,7 +555,6 @@ pub async fn run(work: &Workspace, stage: &Path) -> Result<()> {
     })
     .await?;
     for t in [
-        disk(&h, exhausted)?,
         durable(&h, exhausted)?,
         h.current(exhausted).await?["traffic"].clone(),
         h.state().await?["nodes"][0]["report"]["traffic"][exhausted["id"].as_str().unwrap()]
@@ -771,15 +767,20 @@ fn install_boundaries(
         h.root.join("agent-0/active.json"),
         serde_json::to_vec(&desired)?,
     )?;
-    let path = h.root.join("agent-0/traffic.json");
-    let mut book = read(&path)?;
     let ledger = rusqlite::Connection::open(h.root.join("agent-0/traffic.db"))?;
     for l in [cycling, exhausted] {
         let id = l["id"].as_str().unwrap();
-        let value = &mut book[id];
+        let body: String = ledger.query_row(
+            "SELECT body FROM traffic WHERE line_id=?1",
+            [id],
+            |row| row.get(0),
+        )?;
+        let mut value: Value = serde_json::from_str(&body)?;
         value.as_object_mut().unwrap().extend(json!({"cycle_start":previous.timestamp(),"cycle_end":boundary,"charged":64,"upload":64,"download":0,"total_upload":64,"total_download":0,"upload_bps":0,"download_bps":0,"connections":0,"days":{previous.format("%Y-%m-%d").to_string():[64,0]}}).as_object().unwrap().clone());
-        ledger.execute("INSERT INTO traffic(line_id,body) VALUES(?1,?2) ON CONFLICT(line_id) DO UPDATE SET body=excluded.body",rusqlite::params![id,serde_json::to_string(value)?])?;
+        ledger.execute(
+            "INSERT INTO traffic(line_id,body) VALUES(?1,?2) ON CONFLICT(line_id) DO UPDATE SET body=excluded.body",
+            rusqlite::params![id, serde_json::to_string(&value)?],
+        )?;
     }
-    fs::write(path, serde_json::to_vec(&book)?)?;
     Ok(())
 }

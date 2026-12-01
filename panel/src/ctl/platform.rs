@@ -321,10 +321,7 @@ pub async fn stop_openrc_residue(manager: &Manager, name: &str) -> Result<()> {
         && args.ends_with(&[expected_cmd, "--".into()])
         && vars.get("RC_SVCNAME") == Some(&name)
         && vars.get("RC_SERVICE").copied() == Some(format!("/etc/init.d/{name}").as_str());
-    if !matches_supervisor {
-        fs::remove_file(pidfile)?;
-        return Ok(());
-    }
+    ensure!(matches_supervisor, "supervisor 身份不匹配，拒绝清理");
     command(
         "env",
         &[
