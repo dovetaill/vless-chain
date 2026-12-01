@@ -343,7 +343,7 @@ async fn execute(manager: &Manager, directory: &Path, job: &mut Value) -> Result
     Ok(())
 }
 
-fn redacted(error: &str) -> String {
+pub(super) fn redact_error(error: &str) -> String {
     crate::diagnostics::redact(error)
         .chars()
         .filter(|c| *c == '\n' || !c.is_control())
@@ -360,8 +360,51 @@ async fn network(manager: &Manager, args: &[&str]) -> Result<Value> {
     }
 }
 
+pub const MAINTENANCE_SOCKET: &str = "/run/chain-maintenance/control.sock";
+
+pub async fn maintenance_response<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
+    value: Value,
+    connection: std::io::Result<S>,
+    installed: bool,
+) -> Result<Value> {
+    use std::io::ErrorKind;
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt};
+    let exchange: Result<Value> = async {
+        let mut stream = connection?;
+        stream.write_all(format!("{}\n", serde_json::to_string(&value)?).as_bytes()).await?;
+        let mut line = Vec::new();
+        tokio::time::timeout(Duration::from_secs(5),
+            tokio::io::BufReader::new(stream).take(65537).read_until(b'\n', &mut line)).await??;
+        ensure!(line.len() <= 65536, "维护响应过大");
+        if !line.ends_with(b"\n") {
+            return Err(std::io::Error::new(ErrorKind::UnexpectedEof, "维护连接在完整回执前断开").into());
+        }
+        Ok(serde_json::from_slice(&line)?)
+    }.await;
+    let result = match exchange {
+        Ok(result) => result,
+        Err(e) => {
+            let kind = e.downcast_ref::<std::io::Error>().map(std::io::Error::kind);
+            if kind == Some(ErrorKind::NotFound) && !installed {
+                return Err(e.context("尚未安装 Linux systemd / OpenRC 远程维护组件，请先在该 VPS 手工更新"));
+            }
+            if matches!(kind, Some(ErrorKind::ConnectionRefused | ErrorKind::NotFound |
+                ErrorKind::UnexpectedEof | ErrorKind::BrokenPipe | ErrorKind::ConnectionReset))
+                || e.is::<tokio::time::error::Elapsed>() {
+                return Err(e.context("维护服务暂不可用，请按原任务 ID 查询").context(axum::http::StatusCode::SERVICE_UNAVAILABLE));
+            }
+            return Err(e);
+        }
+    };
+    ensure!(
+        result["state"].is_string() || result["error"].is_null(),
+        "{}",
+        result["error"].as_str().unwrap_or("维护失败")
+    );
+    Ok(result)
+}
+
 pub async fn serve() -> Result<()> {
-    use std::os::fd::FromRawFd;
     ensure!(unsafe { libc::geteuid() } == 0, "维护服务需要管理员身份");
     let manager = Arc::new(Manager::open(Path::new("/"))?);
     let directory = manager.path("/var/lib/chain-maintenance");
@@ -376,6 +419,81 @@ pub async fn serve() -> Result<()> {
             && fs::read_to_string(marker)? == OWNER,
         "维护目录归属或权限不匹配"
     );
+    let user = unsafe { libc::getpwnam(c"chain-panel".as_ptr()) };
+    ensure!(!user.is_null(), "缺少 chain-panel 服务账户");
+    let panel_uid = unsafe { (*user).pw_uid };
+    ensure!(panel_uid != 0, "chain-panel 不能是 root 账户");
+    serve_at(manager, directory, panel_uid, unsafe { (*user).pw_gid }).await
+}
+
+async fn serve_at(manager: Arc<Manager>, directory: PathBuf, panel_uid: libc::uid_t, panel_gid: libc::gid_t) -> Result<()> {
+    use std::os::fd::FromRawFd;
+    let runtime = manager.path("/run/chain-maintenance");
+    let socket = runtime.join("control.sock");
+    let listener_lock;
+    let listener = if manager.kind() == "openrc" {
+        use std::os::{
+            fd::AsRawFd,
+            unix::fs::{FileTypeExt, OpenOptionsExt, PermissionsExt},
+        };
+        super::upgrade::ordinary(&runtime)?;
+        if !runtime.exists() {
+            fs::create_dir(&runtime)?;
+            fs::set_permissions(&runtime, fs::Permissions::from_mode(0o755))?;
+        }
+        let info = fs::symlink_metadata(&runtime)?;
+        ensure!(
+            info.is_dir() && info.uid() == unsafe { libc::geteuid() } && info.mode() & 0o022 == 0,
+            "维护运行目录归属无效"
+        );
+        let lock = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(runtime.join("listener.lock"))?;
+        if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+            let e = std::io::Error::last_os_error();
+            let reason = if e.kind() == std::io::ErrorKind::WouldBlock { "已有维护监听器" } else { "获取维护监听锁失败" };
+            return Err(e).context(reason);
+        }
+        listener_lock = Some(lock);
+        match fs::symlink_metadata(&socket) {
+            Ok(meta) => {
+                ensure!(meta.file_type().is_socket() && meta.uid() == 0, "已有 socket 不属于维护服务");
+                fs::remove_file(&socket)?;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e).context("无法检查维护 socket"),
+        }
+        let listener = std::os::unix::net::UnixListener::bind(&socket)?;
+        let path = std::ffi::CString::new(socket.to_str().context("socket 路径无效")?)?;
+        ensure!(
+            unsafe { libc::chown(path.as_ptr(), 0, panel_gid) } == 0,
+            "无法设置新 socket 属组"
+        );
+        fs::set_permissions(&socket, fs::Permissions::from_mode(0o660))?;
+        listener
+    } else {
+        listener_lock = None;
+        ensure!(
+            std::env::var("LISTEN_PID").as_deref() == Ok(std::process::id().to_string().as_str())
+                && std::env::var("LISTEN_FDS").as_deref() == Ok("1"),
+            "需要 systemd socket activation"
+        );
+        let mut accepting: libc::c_int = 0;
+        let mut len = std::mem::size_of_val(&accepting) as libc::socklen_t;
+        if unsafe { libc::getsockopt(3, libc::SOL_SOCKET, libc::SO_ACCEPTCONN,
+            (&mut accepting as *mut libc::c_int).cast(), &mut len) } != 0 {
+            return Err(std::io::Error::last_os_error()).context("无法接管 systemd 监听 fd 3");
+        }
+        ensure!(accepting != 0, "systemd fd 3 未监听");
+        unsafe { std::os::unix::net::UnixListener::from_raw_fd(3) }
+    };
+    listener.set_nonblocking(true)?;
+    let listener = tokio::net::UnixListener::from_std(listener)?;
     for (path, mut job) in jobs(&directory)? {
         if matches!(job["state"].as_str(), Some("queued" | "running")) {
             job["state"] = json!("unknown");
@@ -394,72 +512,9 @@ pub async fn serve() -> Result<()> {
             fs::remove_dir_all(entry.path())?;
         }
     }
-    let user = unsafe { libc::getpwnam(c"chain-panel".as_ptr()) };
-    ensure!(!user.is_null(), "缺少 chain-panel 服务账户");
-    let panel_uid = unsafe { (*user).pw_uid };
-    ensure!(panel_uid != 0, "chain-panel 不能是 root 账户");
-    if !manager.base.join(".update-pending.json").exists() && !manager.base.join(".core-pending.json").exists() {
-        // Reclaim the previous worker only after it has exited. An installer doing the handoff
-        // holds the install lock and performs this cleanup itself.
-        if let Err(error) = manager.prune().await { eprintln!("旧发行目录清理延后：{error:#}"); }
+    if let Err(error) = manager.prune_before_update().await {
+        eprintln!("旧发行目录清理延后：{error:#}");
     }
-    let _listener_lock;
-    let listener = if manager.kind() == "openrc" {
-        use std::os::{
-            fd::AsRawFd,
-            unix::fs::{FileTypeExt, OpenOptionsExt, PermissionsExt},
-        };
-        let runtime = manager.path("/run/chain-maintenance");
-        super::upgrade::ordinary(&runtime)?;
-        if !runtime.exists() {
-            fs::create_dir(&runtime)?;
-            fs::set_permissions(&runtime, fs::Permissions::from_mode(0o755))?;
-        }
-        let info = fs::symlink_metadata(&runtime)?;
-        ensure!(
-            info.is_dir() && info.uid() == 0 && info.mode() & 0o022 == 0,
-            "维护运行目录归属无效"
-        );
-        let lock = fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .mode(0o600)
-            .custom_flags(libc::O_NOFOLLOW)
-            .open(runtime.join("listener.lock"))?;
-        ensure!(
-            unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0,
-            "已有维护监听器"
-        );
-        _listener_lock = Some(lock);
-        let socket = runtime.join("control.sock");
-        if let Ok(meta) = fs::symlink_metadata(&socket) {
-            ensure!(
-                meta.file_type().is_socket() && meta.uid() == 0,
-                "已有 socket 不属于维护服务"
-            );
-            fs::remove_file(&socket)?;
-        }
-        let listener = std::os::unix::net::UnixListener::bind(&socket)?;
-        let path = std::ffi::CString::new(socket.to_str().context("socket 路径无效")?)?;
-        ensure!(
-            unsafe { libc::chown(path.as_ptr(), 0, (*user).pw_gid) } == 0,
-            "无法设置新 socket 属组"
-        );
-        fs::set_permissions(&socket, fs::Permissions::from_mode(0o660))?;
-        listener
-    } else {
-        _listener_lock = None;
-        ensure!(
-            std::env::var("LISTEN_PID").ok().as_deref() == Some(&std::process::id().to_string())
-                && std::env::var("LISTEN_FDS").as_deref() == Ok("1"),
-            "需要 systemd socket activation"
-        );
-        unsafe { std::os::unix::net::UnixListener::from_raw_fd(3) }
-    };
-    listener.set_nonblocking(true)?;
-    let listener = tokio::net::UnixListener::from_std(listener)?;
     let lock = Arc::new(tokio::sync::Mutex::new(()));
     let (finished, mut completion) = tokio::sync::mpsc::channel::<()>(1);
     loop {
@@ -507,7 +562,7 @@ pub async fn serve() -> Result<()> {
                         }
                         Err(error) => {
                             work["state"] = json!("failed");
-                            work["error"] = json!(redacted(&format!("{error:#}")));
+                            work["error"] = json!(redact_error(&format!("{error:#}")));
                         }
                     }
                     if let Ok(after) = versions(&manager) {
@@ -530,10 +585,14 @@ pub async fn serve() -> Result<()> {
             Ok(job)
         }
         .await;
-        let value = response.unwrap_or_else(|error| json!({"error":redacted(&error.to_string())}));
+        let value = response.unwrap_or_else(|error| json!({"error":redact_error(&format!("{error:#}"))}));
         let bytes = format!("{value}\n");
         let _ =
             tokio::time::timeout(Duration::from_secs(3), writer.write_all(bytes.as_bytes())).await;
+    }
+    if listener_lock.is_some() {
+        fs::remove_file(&socket)
+            .context("移除交接前的 OpenRC 维护 socket 失败")?;
     }
     Ok(())
 }
@@ -541,6 +600,30 @@ pub async fn serve() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn second_listener_cannot_abandon_a_running_job_or_remove_its_work() -> Result<()> {
+        use std::os::{fd::AsRawFd, unix::fs::PermissionsExt};
+        let root = tempfile::tempdir()?;
+        let manager = Arc::new(super::super::lifecycle::open(root.path())?);
+        fs::create_dir_all(manager.path("/run/openrc"))?;
+        let runtime = manager.path("/run/chain-maintenance");
+        fs::create_dir(&runtime)?;
+        fs::set_permissions(&runtime, fs::Permissions::from_mode(0o755))?;
+        let lock = fs::File::create(runtime.join("listener.lock"))?;
+        assert_eq!(unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) }, 0);
+        let jobs = manager.path("/var/lib/chain-maintenance");
+        fs::create_dir_all(jobs.join("work-active"))?;
+        let id = uuid::Uuid::new_v4().to_string();
+        let path = jobs.join(format!("{id}.json"));
+        let job = json!({"id":id,"state":"running"});
+        write(&path, &job)?;
+        let err = serve_at(manager, jobs.clone(), 1, 1).await.unwrap_err();
+        assert!(err.to_string().contains("已有维护监听器"), "{err:#}");
+        assert_eq!(load_job(&path, &id)?, job);
+        assert!(jobs.join("work-active").is_dir());
+        Ok(())
+    }
     #[test]
     fn repeated_verification_reuses_the_accepted_decision() {
         let directory = tempfile::tempdir().unwrap();
@@ -623,7 +706,7 @@ mod tests {
     }
     #[test]
     fn error_receipts_do_not_expose_credentials() {
-        let text = redacted(
+        let text = redact_error(
             "connection failed: https://github.com/XTLS/Xray-core/releases/tag/v26.10.31: HTTP 502\nhttps://user:mysecret@example.test/?token=toksecret\nAuthorization: Bearer bearersecret\npassword=pwsecret\napi_key: keysecret",
         );
         assert!(text.contains("connection failed"));

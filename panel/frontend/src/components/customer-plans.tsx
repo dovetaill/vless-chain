@@ -1,4 +1,4 @@
-import { useState, type ReactNode } from "react";
+import { useState } from "react";
 import { Plus, Trash2, Users } from "lucide-react";
 import { api } from "../api";
 import type { CustomerPlan, PanelState, Prices } from "../types";
@@ -26,6 +26,11 @@ import {
 } from "./shared";
 import { QueryLinkModal, RenewalDialog } from "./rental-editor";
 
+type PlanDialog =
+  | { kind: "edit"; id?: string }
+  | { kind: "query" | "renew" | "delete"; id: string }
+  | { kind: "member"; id: string; memberId: string };
+
 export function CustomerPlans({
   state,
   saved,
@@ -33,12 +38,77 @@ export function CustomerPlans({
   state: PanelState;
   saved: () => Promise<void>;
 }) {
-  const [modal, setModal] = useState<ReactNode>(null);
+  const [modal, setModal] = useState<PlanDialog | null>(null);
   const plans = state.customer_plans || [];
   const close = () => setModal(null);
 
+  function renderDialog() {
+    if (!modal) return null;
+    const plan = plans.find((p) => p.id === modal.id);
+    if (modal.kind === "edit") {
+      return (!modal.id || plan) && <PlanEditor plan={plan} state={state} close={close} saved={saved} />;
+    }
+    if (!plan) return null;
+    const member = modal.kind === "member" ? plan.members.find((m) => m.id === modal.memberId) : undefined;
+    switch (modal.kind) {
+    case "query":
+      return (
+        <QueryLinkModal
+          title="套餐私密查询链接"
+          description={plan.name}
+          hint="凭此链接可查看整套共享套餐与全部成员用量，适合交付客户负责人；重新生成将使旧查询链接失效。"
+          path={`/customer-plans/${plan.id}/query-link`}
+          exists={Boolean(plan.rental?.query_link_exists)}
+          close={close}
+          saved={saved}
+        />
+      );
+    case "renew":
+      return (
+        <RenewalDialog
+          state={state}
+          lines={[
+            {
+              id: `plan:${plan.id}`,
+              name: plan.name,
+              rental: plan.rental,
+            },
+          ]}
+          close={close}
+          saved={saved}
+        />
+      );
+    case "delete":
+      return (
+        <Modal
+          title="删除共享套餐"
+          description={`确定删除共享套餐「${plan.name}」吗？关联线路将解除套餐绑定，历史收款流水仍保留。`}
+          submit="确认删除套餐"
+          close={close}
+          action={async () => {
+            await api(`/customer-plans/${plan.id}`, "DELETE");
+            await saved();
+            close();
+          }}
+        />
+      );
+    case "member":
+      return member && (
+        <QueryLinkModal
+          title="成员私密查询链接"
+          description={`${plan.name} / ${member.name}`}
+          hint="凭此链接仅可查看该成员自身及套餐共享总额，不展示其他成员明细；重新生成将使旧查询链接失效。"
+          path={`/customer-plans/${plan.id}/members/${member.id}/query-link`}
+          exists={Boolean(member.query_link_exists)}
+          close={close}
+          saved={saved}
+        />
+      );
+    }
+  }
+
   return (
-    <Card>
+    <Card id="plans">
       <CardHeader className="gap-3">
         <CardHeading className="flex items-center gap-1.5 space-y-0">
           <CardTitle>客户共享套餐</CardTitle>
@@ -53,7 +123,7 @@ export function CustomerPlans({
           <Button
             disabled={state.busy || !state.customers.length}
             onClick={() =>
-              setModal(<PlanEditor state={state} close={close} saved={saved} />)
+              setModal({ kind: "edit" })
             }
           >
             <Plus />
@@ -114,14 +184,7 @@ export function CustomerPlans({
                       variant="outline"
                       disabled={state.busy}
                       onClick={() =>
-                        setModal(
-                          <PlanEditor
-                            plan={plan}
-                            state={state}
-                            close={close}
-                            saved={saved}
-                          />,
-                        )
+                        setModal({ kind: "edit", id: plan.id })
                       }
                     >
                       套餐 / 成员设置
@@ -131,38 +194,16 @@ export function CustomerPlans({
                       variant="outline"
                       disabled={state.busy}
                       onClick={() =>
-                        setModal(
-                          <QueryLinkModal
-                            title="套餐私密查询链接"
-                            description={plan.name}
-                            hint="凭此链接可查看整套共享套餐与全部成员用量，适合交付客户负责人；重新生成将使旧查询链接失效。"
-                            path={`/customer-plans/${plan.id}/query-link`}
-                            exists={Boolean(plan.rental?.query_link_exists)}
-                            close={close}
-                            saved={saved}
-                          />,
-                        )
+                        setModal({ kind: "query", id: plan.id })
                       }
                     >
                       套餐查询链接
                     </Button>
                     <Button
                       size="sm"
-                      disabled={state.busy || !plan.rental}
+                      disabled={state.busy}
                       onClick={() =>
-                        setModal(
-                          <RenewalDialog
-                            lines={[
-                              {
-                                id: `plan:${plan.id}`,
-                                name: plan.name,
-                                rental: plan.rental,
-                              },
-                            ]}
-                            close={close}
-                            saved={saved}
-                          />,
-                        )
+                        setModal({ kind: "renew", id: plan.id })
                       }
                     >
                       开通 / 续费订单
@@ -177,19 +218,7 @@ export function CustomerPlans({
                           : undefined
                       }
                       onClick={() =>
-                        setModal(
-                          <Modal
-                            title="删除共享套餐"
-                            description={`确定删除共享套餐「${plan.name}」吗？关联线路将解除套餐绑定，历史收款流水仍保留。`}
-                            submit="确认删除套餐"
-                            close={close}
-                            action={async () => {
-                              await api(`/customer-plans/${plan.id}`, "DELETE");
-                              await saved();
-                              close();
-                            }}
-                          />,
-                        )
+                        setModal({ kind: "delete", id: plan.id })
                       }
                     >
                       <Trash2 />
@@ -204,10 +233,18 @@ export function CustomerPlans({
                       已用 {bytes(plan.usage.used)} / 总额 {bytes(totalBytes)}
                     </span>
                     <span className="text-muted-foreground">
-                      已预留 {bytes(plan.usage.reserved)}
+                      已授权 {bytes(plan.usage.reserved)}
                     </span>
                   </div>
                   <Progress value={usedPct} />
+                  {plan.allocations?.length > 0 && <details>
+                    <summary className="cursor-pointer">各入口节点额度</summary>
+                    <table className="mt-2 w-full text-left"><thead><tr><th>入口节点</th><th>已授权</th><th>已消费</th><th>本地预留中</th></tr></thead>
+                      <tbody>{plan.allocations.map((a) => <tr key={a.node_id}>
+                        <td>{a.node_name}</td><td>{bytes(a.granted)}</td><td>{bytes(a.used)}</td><td>{bytes(a.reserved)}</td>
+                      </tr>)}</tbody>
+                    </table>
+                  </details>}
                   <div className="flex flex-wrap justify-between gap-2 pt-1 text-[11px] text-muted-foreground">
                     <span>
                       到期：
@@ -254,17 +291,7 @@ export function CustomerPlans({
                         variant="ghost"
                         disabled={state.busy}
                         onClick={() =>
-                          setModal(
-                            <QueryLinkModal
-                              title="成员私密查询链接"
-                              description={`${plan.name} / ${member.name}`}
-                              hint="凭此链接仅可查看该成员自身及套餐共享总额，不展示其他成员明细；重新生成将使旧查询链接失效。"
-                              path={`/customer-plans/${plan.id}/members/${member.id}/query-link`}
-                              exists={Boolean(member.query_link_exists)}
-                              close={close}
-                              saved={saved}
-                            />,
-                          )
+                          setModal({ kind: "member", id: plan.id, memberId: member.id })
                         }
                       >
                         成员查询链接
@@ -277,7 +304,7 @@ export function CustomerPlans({
           })
         )}
       </CardContent>
-      {modal}
+      {renderDialog()}
     </Card>
   );
 }

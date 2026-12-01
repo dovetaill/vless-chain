@@ -121,10 +121,13 @@ pub fn external(link: &str, tag: &str) -> Result<Value> {
     if u.scheme() == "ss" && u.host_str().is_some() && u.username().is_empty() {
         let payload = link
             .trim_start_matches("ss://")
-            .split('#')
+            .split(['?', '#'])
             .next()
             .unwrap_or_default();
-        u = Url::parse(&format!("ss://{}", b64(payload)?))?;
+        let mut decoded = Url::parse(&format!("ss://{}", b64(payload)?))?;
+        decoded.set_query(u.query());
+        decoded.set_fragment(u.fragment());
+        u = decoded;
     }
     let host = u
         .host_str()
@@ -633,24 +636,91 @@ pub fn mihomo_node(line: &Line, doc: &Document) -> Result<Value> {
     }
     Ok(v)
 }
+#[derive(Clone, Copy, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SubscriptionFormat { Mihomo, Uri, Singbox }
+
+impl SubscriptionFormat {
+    pub fn for_ua(ua: &str) -> Self {
+        if ua.contains("mihomo") || ua.contains("clash") { return Self::Mihomo; }
+        if ["shadowrocket", "v2ray", "streisand", "nekobox", "loon"].iter().any(|s| ua.contains(s)) {
+            return Self::Uri;
+        }
+        if ua.contains("sing-box") || ua.split(|c: char| !c.is_ascii_alphanumeric()).any(|p| matches!(p, "sfi" | "sfa")) {
+            return Self::Singbox;
+        }
+        Self::Mihomo
+    }
+
+    pub fn render(self, lines: &[&Line], doc: &Document) -> Result<(&'static str, &'static str, String)> {
+        ensure!(!lines.is_empty(), "没有已应用且启用的代理线路");
+        if matches!(self, Self::Uri) {
+            let links = lines.iter().map(|line| crate::compiler::share(line, doc)).collect::<Result<Vec<_>>>()?;
+            return Ok(("text/plain; charset=utf-8", "attachment; filename=chain-panel.txt", STANDARD.encode(links.join("\n"))));
+        }
+        let mut names: std::collections::BTreeSet<String> =
+            ["代理选择", "自动选择", "DIRECT", "REJECT", "PASS", "GLOBAL"].map(String::from).into();
+        let mut proxies = Vec::with_capacity(lines.len());
+        for line in lines {
+            let mut node = mihomo_node(line, doc)?;
+            let mut name = line.name.clone();
+            while !names.insert(name.clone()) { name = format!("{name} · {}", line.id); }
+            node["name"] = json!(name);
+            proxies.push(match self {
+                Self::Singbox => singbox_node(&node, &line.access.protocol)?,
+                _ => node,
+            });
+        }
+        if matches!(self, Self::Singbox) {
+            return Ok(("application/json", "attachment; filename=chain-panel.json", serde_json::to_string(&json!({"outbounds":proxies}))?));
+        }
+        Ok(("application/yaml; charset=utf-8", "attachment; filename=chain-panel.yaml", mihomo_profile(proxies)?))
+    }
+}
+
+fn singbox_node(node: &Value, protocol: &Protocol) -> Result<Value> {
+    let mut out = json!({"tag":node["name"], "type":protocol, "server":node["server"], "server_port":node["port"]});
+    for field in ["username", "password", "uuid", "flow"] {
+        if let Some(v) = node.get(field) { out[field] = v.clone(); }
+    }
+    if node["udp"] == false { out["network"] = json!("tcp"); }
+    let mut tls = json!({"enabled":true});
+    if let Some(sni) = node.get("servername").or_else(|| node.get("sni")) { tls["server_name"] = sni.clone(); }
+    match protocol {
+        Protocol::Vless => {
+            ensure!(node["network"] == "tcp", "Sing-box 不支持线路 {} 的 XHTTP 传输，请使用 URI 或 Mihomo 订阅", node["name"]);
+            tls["utls"] = json!({"enabled":true,"fingerprint":node["client-fingerprint"]});
+            if let Some(r) = node.get("reality-opts") {
+                tls["reality"] = json!({"enabled":true,"public_key":r["public-key"],"short_id":r["short-id"]});
+            }
+            out["packet_encoding"] = node["packet-encoding"].clone();
+        }
+        Protocol::Vmess => out["security"] = node["cipher"].clone(),
+        Protocol::Shadowsocks => out["method"] = node["cipher"].clone(),
+        Protocol::Socks => ensure!(node["tls"] != true, "Sing-box SOCKS 出站不支持 TLS"),
+        Protocol::Tuic => out["congestion_control"] = node["congestion-controller"].clone(),
+        _ => {}
+    }
+    if let Some(alpn) = node.get("alpn") { tls["alpn"] = alpn.clone(); }
+    if node["tls"] == true || matches!(protocol, Protocol::Trojan | Protocol::Tuic | Protocol::Hysteria2) {
+        out["tls"] = tls;
+    }
+    Ok(out)
+}
+
 pub fn mihomo(lines: &[Line], doc: &Document) -> Result<String> {
-    let mut names = std::collections::BTreeSet::new();
-    let proxies: Vec<Value> = lines
-        .iter()
-        .filter(|l| l.enabled)
-        .map(|l| {
-            let mut n = mihomo_node(l, doc)?;
-            let name = if names.insert(l.name.clone()) {
-                l.name.clone()
-            } else {
-                format!("{} · {}", l.name, l.id)
-            };
-            n["name"] = json!(name);
-            Ok(n)
-        })
-        .collect::<Result<_>>()?;
-    ensure!(!proxies.is_empty(), "没有已应用且启用的代理线路");
+    let enabled = lines.iter().filter(|line| line.enabled).collect::<Vec<_>>();
+    Ok(SubscriptionFormat::Mihomo.render(&enabled, doc)?.2)
+}
+
+fn mihomo_profile(proxies: Vec<Value>) -> Result<String> {
     let choices: Vec<_> = proxies.iter().map(|p| p["name"].clone()).collect();
+    let mut groups = vec![json!({"name":"代理选择","type":"select","proxies":choices})];
+    if choices.len() > 1 {
+        groups[0]["proxies"].as_array_mut().unwrap().push(json!("自动选择"));
+        groups.push(json!({"name":"自动选择","type":"url-test","proxies":choices,
+            "url":"https://www.gstatic.com/generate_204","interval":300}));
+    }
     let rules = vec![
         "DOMAIN-SUFFIX,localhost,DIRECT",
         "DOMAIN-SUFFIX,local,DIRECT",
@@ -675,7 +745,7 @@ pub fn mihomo(lines: &[Line], doc: &Document) -> Result<String> {
         "tcp-concurrent": true,
         "keep-alive-interval": 30,
         "proxies": proxies,
-        "proxy-groups": [{"name": "代理选择", "type": "select", "proxies": choices}],
+        "proxy-groups": groups,
         "rules": rules
     }))?)
 }

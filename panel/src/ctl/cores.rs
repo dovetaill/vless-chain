@@ -7,7 +7,7 @@ use serde_json::{Value, json};
 use std::{
     collections::BTreeMap,
     fs,
-    io::Read,
+    io::{Read, Seek},
     os::unix::fs::{MetadataExt, PermissionsExt},
     path::{Path, PathBuf},
     time::Duration,
@@ -25,7 +25,7 @@ pub fn validate(v: &Value) -> Result<()> {
     let has = |keys: &[&str]| keys.iter().any(|k| v.get(*k).is_some_and(|v| !v.is_null()));
     match v["action"].as_str() {
         Some("core-upgrade") => {
-            package::version(v["version"].as_str().context("缺少内核版本")?)?;
+            package::core_version(v["version"].as_str().context("缺少内核版本")?)?;
             ensure!(!has(&["task_id"]), "升级不能指定原任务 ID");
             for k in ["security_update", "rollback_safe", "prerelease"] {
                 ensure!(
@@ -55,7 +55,7 @@ pub fn validate(v: &Value) -> Result<()> {
 }
 pub async fn download(core: &str, version: &str, directory: &Path, allow: bool) -> Result<Value> {
     let repo = valid(core)?;
-    package::version(version)?;
+    package::core_version(version)?;
     let client = reqwest::Client::builder()
         .https_only(true)
         .user_agent("chainctl")
@@ -113,7 +113,6 @@ pub(crate) fn asset(
     allow: bool,
 ) -> Result<(String, String, String)> {
     let repo = valid(core)?;
-    package::version(version)?;
     ensure!(
         release["tag_name"] == format!("v{version}")
             && release["draft"] == false
@@ -308,14 +307,18 @@ fn snapshot(env: &BTreeMap<String, String>, core: &str) -> Result<Value> {
     }
     Ok(Value::Object(result))
 }
+pub(super) fn installed_release(manager: &Manager, state: &Value) -> Result<Option<(PathBuf, Value)>> {
+    let Some(id) = state["roles"]["agent"]["current"].as_str() else { return Ok(None); };
+    let release = manager.base.join("releases").join(id);
+    let manifest = serde_json::from_reader(fs::File::open(release.join("release.json"))?)?;
+    Ok(Some((release, manifest)))
+}
+
 pub fn status(manager: &Manager) -> Result<Value> {
     let state = manager.state()?;
-    let Some(id) = state["roles"]["agent"]["current"].as_str() else {
+    let Some((_, m)) = installed_release(manager, &state)? else {
         return Ok(json!({"supported":false}));
     };
-    let m: Value = serde_json::from_slice(&fs::read(
-        manager.base.join("releases").join(id).join("release.json"),
-    )?)?;
     let p = manager.base.join(".core-pending.json");
     ordinary(&p)?;
     let pending = if p.exists() {
@@ -432,41 +435,48 @@ async fn recover(manager: &Manager, j: &Value) -> Result<String> {
     let core = j["core"].as_str().context("缺少内核名")?;
     let services = super::lifecycle::ServiceMigration::prepare(manager, &["agent".into()])?;
     let old = &j["before"];
-    let rollback_release = (j["rollback_allowed"] == true)
-        .then(|| old["current"].as_str())
-        .flatten()
-        .filter(|release| {
-            super::upgrade::release_name(release).is_ok()
-                && snapshot(&env, core).is_ok_and(|s| s == j["config_snapshot"])
-                && package::verify(&manager.base.join("releases").join(release), false).is_ok()
-        });
+    let rollback_release = (|| -> Result<_> {
+        ensure!(j["rollback_allowed"] == true, "此升级不允许回退");
+        let release = old["current"].as_str().context("缺少回退发行目录")?;
+        super::upgrade::release_name(release)?;
+        ensure!(snapshot(&env, core)? == j["config_snapshot"], "待验收期间配置已变化");
+        let manifest = package::verify(&manager.base.join("releases").join(release), false)?;
+        let installed = state["roles"]["agent"]["version"].as_str().context("Agent 版本缺失")?;
+        ensure!(package::version(&manifest.version)? >= package::version(installed)?,
+            "回退内核会将 Agent 程序从 {installed} 降至 {}", manifest.version);
+        Ok((release, manifest.version))
+    })();
     manager.service("stop", "agent").await?;
     services.ingress(manager, "stop").await?;
-    let detail = if let Some(release) = rollback_release {
-        manager.link("agent", release)?;
-        state["roles"]["agent"] = old.clone();
-        save(manager, &state)?;
-        if j["was_running"] == true {
-            let baseline = services.request(manager)?;
-            services.ingress(manager, "start").await?;
-            manager.service("start", "agent").await?;
-            manager.healthy("agent".into()).await?;
-            services.applied(manager, baseline)?;
+    let detail = match rollback_release {
+        Ok((release, version)) => {
+            manager.link("agent", release)?;
+            state["roles"]["agent"]["current"] = json!(release);
+            state["roles"]["agent"]["version"] = json!(version);
+            save(manager, &state)?;
+            if j["was_running"] == true {
+                let baseline = services.request(manager)?;
+                services.ingress(manager, "start").await?;
+                manager.service("start", "agent").await?;
+                manager.healthy("agent".into()).await?;
+                services.applied(manager, baseline).await?;
+            }
+            "已恢复原内核；配置和节点身份保持原样".to_owned()
         }
-        "已恢复原内核；配置和节点身份保持原样"
-    } else {
-        block(
-            manager,
-            &mut state,
-            core,
-            j["task_id"].as_str().context("缺少任务 ID")?,
-            &env,
-        )
-        .await?;
-        "代理内核已隔离，Agent 保持管理和心跳；请安装安全内核"
+        Err(reason) => {
+            block(
+                manager,
+                &mut state,
+                core,
+                j["task_id"].as_str().context("缺少任务 ID")?,
+                &env,
+            )
+            .await?;
+            format!("代理内核已隔离，Agent 保持管理和心跳；请安装安全内核。无法安全回退：{reason:#}")
+        }
     };
     fs::remove_file(manager.base.join(".core-pending.json"))?;
-    Ok(detail.into())
+    Ok(detail)
 }
 fn account_groups(account: &std::ffi::CStr, gid: libc::gid_t) -> Result<Vec<libc::gid_t>> {
     // Darwin's getgrouplist uses signed int IDs; setgroups still takes gid_t IDs.
@@ -612,26 +622,25 @@ fn sandbox(directory: &Path) -> Result<()> {
         unsafe { libc::close(fd) };
         ensure!(result, "无法启用写入隔离");
     } else {
-        let errno = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
-        ensure!(
-            matches!(errno, libc::ENOSYS | libc::EOPNOTSUPP),
-            "查询 Landlock 状态失败：{errno}"
-        );
+        let error = std::io::Error::last_os_error();
+        if !matches!(error.raw_os_error(), Some(libc::ENOSYS | libc::EOPNOTSUPP | libc::EPERM | libc::EACCES)) {
+            return Err(error).context("查询 Landlock 状态失败");
+        }
     }
     let (arch, denied): (u32, &[u32]) = if cfg!(target_arch = "x86_64") {
         (
             0xc000003e,
             &[
-                42, 43, 44, 46, 49, 50, 53, 90, 91, 92, 93, 94, 132, 188, 189, 190, 197, 198, 199,
-                235, 260, 261, 268, 280, 288, 307, 437, 452,
+                42, 43, 44, 46, 49, 50, 90, 91, 92, 93, 94, 132, 188, 189, 190, 197, 198, 199,
+                235, 260, 261, 268, 280, 288, 307, 452,
             ],
         )
     } else {
         (
             0xc00000b7,
             &[
-                5, 6, 7, 14, 15, 16, 52, 53, 54, 55, 88, 199, 200, 201, 202, 203, 206, 211, 242,
-                269, 437, 452,
+                5, 6, 7, 14, 15, 16, 52, 53, 54, 55, 88, 200, 201, 202, 203, 206, 211, 242,
+                269, 452,
             ],
         )
     };
@@ -645,11 +654,10 @@ fn sandbox(directory: &Path) -> Result<()> {
     if cfg!(target_arch = "x86_64") {
         code.extend([f(0x45, 0, 1, 0x40000000), f(0x06, 0, 0, 0x80000000)]);
     }
+    let errno = |e| f(0x06, 0, 0, libc::SECCOMP_RET_ERRNO | e as u32);
+    code.extend([f(0x15, 0, 1, libc::SYS_openat2 as u32), errno(libc::ENOSYS)]);
     for &nr in denied {
-        code.extend([
-            f(0x15, 0, 1, nr),
-            f(0x06, 0, 0, 0x50000 | libc::EPERM as u32),
-        ]);
+        code.extend([f(0x15, 0, 1, nr), errno(libc::EPERM)]);
     }
     code.push(f(0x06, 0, 0, 0x7fff0000));
     let program = libc::sock_fprog {
@@ -822,18 +830,21 @@ async fn preflight(
             );
         }
     }
+    let mut log = fs::OpenOptions::new().create_new(true).read(true).write(true)
+        .open(root.join("check.log")).context("创建内核预检日志 check.log 失败")?;
     for (i, (args, assets)) in checks.into_iter().enumerate() {
         let child_env = json!({"PATH":super::platform::PATH,"HOME":root,"TMPDIR":root,"SAFE_PATHS":Path::new(agent_dir).join("acme/config"),"XRAY_LOCATION_ASSET":if assets.is_empty(){root.to_string_lossy().into_owned()}else{assets}});
         let req = serde_json::to_vec(&json!({"args":args,"env":child_env}))?;
         super::install::owned_write(&root.join("request.json"), &req, 0o600, uid, gid)?;
-        let log = fs::File::create(root.join("check.log"))?;
+        log.set_len(0)?;
+        log.rewind()?;
         let mut cmd = tokio::process::Command::new(std::env::current_exe()?);
         cmd.args(["internal-core-worker", root.to_str().unwrap()])
             .env_clear()
             .env("PATH", super::platform::PATH)
             .current_dir(root)
             .stdout(log.try_clone()?)
-            .stderr(log)
+            .stderr(log.try_clone()?)
             .kill_on_drop(true)
             .process_group(0);
         if unsafe { libc::geteuid() } == 0 {
@@ -842,20 +853,39 @@ async fn preflight(
         let mut child = cmd.spawn().context("无法以 Agent 身份启动内核预检进程")?;
         let pid = child.id().context("预检进程未启动")?;
         let result = tokio::time::timeout(Duration::from_secs(30), child.wait()).await;
-        unsafe { libc::kill(-(pid as i32), libc::SIGKILL) };
-        let _ = child.wait().await;
-        ensure!(
-            result.context("内核预检超时")??.success(),
-            "{core} 隔离版本/配置预检失败，未替换现用配置"
-        );
-        if i == 0 {
-            let text = fs::read_to_string(root.join("check.log"))?;
-            ensure!(
-                text.split(|c: char| !c.is_ascii_digit() && c != '.')
-                    .any(|s| s == version),
-                "候选内核实际版本不匹配"
-            );
+        if unsafe { libc::kill(-(pid as i32), libc::SIGKILL) } != 0 {
+            let error = std::io::Error::last_os_error();
+            if error.raw_os_error() != Some(libc::ESRCH) {
+                return Err(error).context("结束内核预检进程组失败");
+            }
         }
+        let status = match result {
+            Ok(result) => Some(result.context("等候内核预检进程失败")?),
+            Err(_) => {
+                child.wait().await.context("回收超时的内核预检进程失败")?;
+                None
+            }
+        };
+        check_output(core, &mut log, status, (i == 0).then_some(version))?;
+    }
+    Ok(())
+}
+fn check_output(core: &str, log: &mut fs::File, status: Option<std::process::ExitStatus>, version: Option<&str>) -> Result<()> {
+    if status.is_some_and(|s| s.success()) && version.is_none() {
+        return Ok(());
+    }
+    log.rewind()?;
+    let mut bytes = Vec::new();
+    log.read_to_end(&mut bytes).context("读取内核预检日志 check.log 失败")?;
+    let text = String::from_utf8_lossy(&bytes);
+    let summary = || super::maintenance::redact_error(&text).chars().take(2000).collect::<String>();
+    if !status.is_some_and(|s| s.success()) {
+        let cause = status.map_or_else(|| "预检超时".to_owned(), |s| s.to_string());
+        anyhow::bail!("{core} 隔离版本/配置预检失败，未替换现用配置：{cause} {}", summary());
+    }
+    if let Some(version) = version {
+        ensure!(text.split_whitespace().any(|word| word.strip_prefix('v').unwrap_or(word) == version),
+            "候选 {core} 实际版本不匹配，期望 {version}，实际输出：{}", summary());
     }
     Ok(())
 }
@@ -895,13 +925,11 @@ pub async fn operate(manager: &Manager, job: &Value, directory: &Path) -> Result
                 == manager.base.join("releases").join(release).canonicalize()?,
             "Agent 链接与状态不一致"
         );
-        let env = serde_json::from_value(j["env"].clone())?;
         let verification_failed = action == "core-reject"
             && current == &j["target"]
             && (original["state"] == "awaiting_verification"
                 || original["verification_failed"] == true);
         let detail = if verification_failed {
-            share_panel(manager, &mut state, &journal, &mut j).await?;
             original["verification_failed"] = json!(true);
             "原链接验收未通过，Agent 和现有服务继续运行。可修复线路或提交新的内核升级。".into()
         } else if action == "core-reject" {
@@ -918,6 +946,7 @@ pub async fn operate(manager: &Manager, job: &Value, directory: &Path) -> Result
                 original["state"] == "awaiting_verification" || original["state"] == "succeeded",
                 "原任务尚未完成切换"
             );
+            let env = serde_json::from_value(j["env"].clone())?;
             ensure!(
                 snapshot(&env, core)? == j["config_snapshot"],
                 "配置已变化，未确认旧检查结果"
@@ -1051,7 +1080,7 @@ pub async fn operate(manager: &Manager, job: &Value, directory: &Path) -> Result
         services.ingress(manager, "start").await?;
         manager.service("start", "agent").await?;
         manager.healthy("agent".into()).await?;
-        services.applied(manager, baseline)?;
+        services.applied(manager, baseline).await?;
         Ok(())
     }
     .await;
@@ -1066,6 +1095,36 @@ pub async fn operate(manager: &Manager, job: &Value, directory: &Path) -> Result
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn preflight_tolerates_container_blocked_landlock_and_keeps_seccomp_boundaries() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let protected = root.path().join("config.json");
+        fs::write(&protected, "{}")?;
+        for blocked in [libc::EPERM, libc::EACCES] {
+            std::thread::scope(|threads| threads.spawn(|| -> Result<()> {
+                let f = |code, jt, jf, k| libc::sock_filter { code, jt, jf, k };
+                let mut filter = [
+                    f(0x20, 0, 0, 0), f(0x15, 0, 1, libc::SYS_landlock_create_ruleset as u32),
+                    f(0x06, 0, 0, libc::SECCOMP_RET_ERRNO | blocked as u32),
+                    f(0x06, 0, 0, libc::SECCOMP_RET_ALLOW),
+                ];
+                let program = libc::sock_fprog { len: filter.len() as u16, filter: filter.as_mut_ptr() };
+                assert_eq!(unsafe { libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) }, 0);
+                assert_eq!(unsafe { libc::prctl(libc::PR_SET_SECCOMP, 2, &program) }, 0);
+                sandbox(root.path())?;
+                // Preflight working directory must stay writable (e.g. Mihomo cache.db & sandbox-worker fixture).
+                fs::write(root.path().join("allowed"), "ok")?;
+                assert_eq!(fs::set_permissions(&protected, fs::Permissions::from_mode(0o777)).unwrap_err().raw_os_error(), Some(libc::EPERM));
+                assert_eq!(std::net::TcpStream::connect("127.0.0.1:9").unwrap_err().raw_os_error(), Some(libc::EPERM));
+                assert_eq!(unsafe { libc::syscall(libc::SYS_openat2, -1, c"".as_ptr(), 0, 0) }, -1);
+                assert_eq!(std::io::Error::last_os_error().raw_os_error(), Some(libc::ENOSYS));
+                drop(std::os::unix::net::UnixStream::pair()?);
+                Ok(())
+            }).join().unwrap())?;
+        }
+        Ok(())
+    }
     #[test]
     fn account_groups_preserve_native_gid_type_and_primary_group() {
         let entry = unsafe { libc::getpwuid(libc::geteuid()) };
@@ -1157,6 +1216,11 @@ mod tests {
     async fn failed_link_verification_closes_only_the_receipt() {
         let root = tempfile::tempdir().unwrap();
         let (m, env) = installed(root.path());
+        package::tests::fixture(&m.base.join("releases/panel-original"));
+        let mut state = m.state().unwrap();
+        state["roles"]["panel"] = json!({"current":"panel-original","version":"0.3.0"});
+        m.link("panel", "panel-original").unwrap();
+        save(&m, &state).unwrap();
         let original = uuid::Uuid::new_v4().to_string();
         let record = root.path().join(format!("{original}.json"));
         let journal = m.base.join(".core-pending.json");
@@ -1173,10 +1237,70 @@ mod tests {
         assert!(!journal.exists());
         assert!(!Path::new(&env["CHAIN_AGENT_DIR"]).join(".core-upgrade-blocked").exists());
         assert_eq!(fs::read_link(m.base.join("current-agent")).unwrap(), Path::new("releases/old"));
+        assert_eq!(fs::read_link(m.base.join("current-panel")).unwrap(), Path::new("releases/panel-original"));
+        assert!(m.base.join("current-panel/release.json").is_file());
+    }
+    #[test]
+    fn core_preflight_matches_the_entire_prerelease_tag() {
+        use std::{io::Write, os::unix::process::ExitStatusExt, process::ExitStatus};
+        for (core, output) in [("xray", "Xray 26.10.21-rc.2 (Xray)"), ("mihomo", "Mihomo Meta v26.10.21-rc.2 linux amd64")] {
+            let mut log = tempfile::tempfile().unwrap();
+            writeln!(log, "{output}").unwrap();
+            let status = Some(ExitStatus::from_raw(0));
+            check_output(core, &mut log, status, Some("26.10.21-rc.2")).unwrap();
+            assert!(check_output(core, &mut log, status, Some("26.10.21")).is_err());
+            assert!(check_output(core, &mut log, status, Some("26.10.21-rc.1")).is_err());
+        }
+    }
+
+    #[test]
+    fn preflight_failures_include_bounded_redacted_output() {
+        use std::{io::Write, os::unix::process::ExitStatusExt, process::ExitStatus};
+        let mut log = tempfile::tempfile().unwrap();
+        writeln!(log, "Xray 1.2.3: invalid configuration token=do-not-log\n{}", "长".repeat(3000)).unwrap();
+        for status in [None, Some(ExitStatus::from_raw(256)), Some(ExitStatus::from_raw(0))] {
+            let err = check_output("xray", &mut log, status, Some("2.0.0")).unwrap_err().to_string();
+            assert!(err.contains("Xray 1.2.3") && !err.contains("do-not-log"), "{err}");
+            assert!(err.chars().count() < 2100);
+            if status.is_none() { assert!(err.contains("超时")); }
+        }
+    }
+    #[tokio::test]
+    async fn recovery_uses_the_program_repaired_while_the_core_was_pending() -> Result<()> {
+        for version in ["0.3.0", "0.3.1"] {
+            let root = tempfile::tempdir()?;
+            let (m, env) = installed(root.path());
+            let agent_env = m.path("/etc/chain-agent/agent.env");
+            fs::create_dir_all(agent_env.parent().unwrap())?;
+            fs::write(agent_env, format!("CHAIN_AGENT_DIR={}\n", env["CHAIN_AGENT_DIR"]))?;
+            let journal = m.base.join(".core-pending.json");
+            let before = m.state()?["roles"]["agent"].clone();
+            let pending = json!({"core":"xray","task_id":"pending","target":"interrupted","before":before,
+                "env":env,"config_snapshot":snapshot(&env, "xray")?,"rollback_allowed":true,"was_running":false});
+            fs::write(&journal, serde_json::to_vec(&pending)?)?;
+            let source = root.path().join("program");
+            package::tests::fixture(&source);
+            let manifest = source.join("release.json");
+            let mut release: Value = serde_json::from_slice(&fs::read(&manifest)?)?;
+            release["version"] = json!(version);
+            fs::write(manifest, serde_json::to_vec(&release)?)?;
+            m.update(&source, Some("agent")).await?;
+            let repaired = m.state()?["roles"]["agent"].clone();
+            let pending: Value = serde_json::from_slice(&fs::read(&journal)?)?;
+            assert_eq!(pending["before"], repaired);
+            let link = fs::read_link(m.base.join("current-agent"))?;
+            recover(&m, &pending).await?;
+            assert_eq!(m.state()?["roles"]["agent"], repaired);
+            assert_eq!(fs::read_link(m.base.join("current-agent"))?, link);
+            assert!(!journal.try_exists()?);
+        }
+        Ok(())
     }
     #[tokio::test]
     async fn recovery_restores_safe_binary_but_never_changed_customer_config() {
-        for (safe, changed) in [(true, false), (false, false), (true, true)] {
+        for (safe, changed, newer_program) in [
+            (true, false, false), (false, false, false), (true, true, false), (true, false, true),
+        ] {
             let root = tempfile::tempdir().unwrap();
             let (m, env) = installed(root.path());
             let baseline = snapshot(&env, "xray").unwrap();
@@ -1185,6 +1309,13 @@ mod tests {
             m.link("agent", "new").unwrap();
             let mut state = m.state().unwrap();
             state["roles"]["agent"]["current"] = json!("new");
+            if newer_program {
+                let path = m.base.join("releases/new/release.json");
+                let mut manifest: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+                manifest["version"] = json!("0.3.1");
+                fs::write(path, serde_json::to_vec(&manifest).unwrap()).unwrap();
+                state["roles"]["agent"]["version"] = manifest["version"].clone();
+            }
             save(&m, &state).unwrap();
             let config = Path::new(&env["CHAIN_AGENT_DIR"]).join("xray.json");
             if changed {
@@ -1199,17 +1330,22 @@ mod tests {
                 serde_json::to_vec(&j).unwrap(),
             )
             .unwrap();
-            recover(&m, &j).await.unwrap();
+            let detail = recover(&m, &j).await.unwrap();
             assert_eq!(fs::read(&config).unwrap(), before);
             assert_eq!(
                 fs::metadata(&config).unwrap().ctime_nsec(),
                 metadata.ctime_nsec()
             );
             let state = m.state().unwrap();
-            if safe && !changed {
+            if safe && !changed && !newer_program {
                 assert_eq!(state["roles"]["agent"]["current"], "old");
             } else {
                 assert_eq!(state["core_blocked"]["task_id"], id);
+                if newer_program {
+                    assert!(detail.contains("从 0.3.1 降至 0.3.0"), "{detail}");
+                    assert_eq!(state["roles"]["agent"]["version"], "0.3.1");
+                    assert_eq!(fs::read_link(m.base.join("current-agent")).unwrap(), Path::new("releases/new"));
+                }
                 assert!(
                     Path::new(&env["CHAIN_AGENT_DIR"])
                         .join(".core-upgrade-blocked")

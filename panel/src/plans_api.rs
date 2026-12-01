@@ -20,7 +20,7 @@ fn query_link(app: App, id: String, member_id: Option<String>) -> ApiResult<Json
             (plan.key(), plan.lines().collect())
         };
         ensure!(
-            scoped_lines.iter().any(|lid| doc.applied_lines.iter().any(|l| l.id == **lid && l.kind == Kind::Vless)),
+            scoped_lines.iter().any(|lid| doc.applied_lines.iter().any(|l| l.id == **lid)),
             "请先应用此套餐关联的代理线路"
         );
         doc.customer_query_tokens.insert(key, digest(&token));
@@ -37,6 +37,14 @@ struct Input {
     plan: plans::Plan,
     prices: Prices,
 }
+fn detach_lines(doc: &mut Document, ids: &[String]) -> Result<()> {
+    if ids.is_empty() { return Ok(()); }
+    for line in doc.lines.iter_mut().filter(|line| ids.contains(&line.id)) {
+        line.enabled = false;
+    }
+    patch_deployed_specs(doc, DeployedPatch::Enabled(ids, false))
+}
+
 async fn save(State(app): State<App>, Json(mut input): Json<Input>) -> ApiResult<Json<Value>> {
     let value = edit(&app, |doc| {
         let creating = input.plan.id.is_empty();
@@ -47,7 +55,7 @@ async fn save(State(app): State<App>, Json(mut input): Json<Input>) -> ApiResult
         plans::validate(doc, &input.plan, previous.as_ref())?;
         input.prices.validate()?;
         let key = input.plan.key();
-        let mut schedule_targets = vec![key.clone()];
+        let mut detached = Vec::new();
         if let Some(old) = &previous {
             for old_member in &old.members {
                 if !input.plan.members.iter().any(|m| m.id == old_member.id) {
@@ -56,19 +64,19 @@ async fn save(State(app): State<App>, Json(mut input): Json<Input>) -> ApiResult
             }
             for old_line in old.lines() {
                 if !input.plan.lines().any(|lid| lid == old_line) {
-                    if let Some(line) = doc.lines.iter_mut().find(|l| l.id == *old_line) {
-                        line.enabled = false;
-                        schedule_targets.push(old_line.clone());
+                    if doc.lines.iter().any(|l| l.id == *old_line) {
+                        detached.push(old_line.clone());
                     }
                 }
             }
         }
-        let rental = doc.rentals.entry(key).or_default();
+        let rental = doc.rentals.entry(key.clone()).or_default();
         rental.customer_id = input.plan.customer_id.clone();
         rental.prices = input.prices;
         doc.customer_plans.retain(|p| p.id != input.plan.id);
         doc.customer_plans.push(input.plan);
-        rental_api::schedule(doc, &schedule_targets)?;
+        patch_deployed_specs(doc, DeployedPatch::Lease(std::slice::from_ref(&key)))?;
+        detach_lines(doc, &detached)?;
         Ok(json!({"ok":true}))
     })?;
     Ok(Json(value))
@@ -94,17 +102,11 @@ async fn remove(State(app): State<App>, Path(id): Path<String>) -> ApiResult<Jso
             .cloned()
             .collect();
         let prefix = format!("member:{}:", plan.id);
-        for line in &mut doc.lines {
-            if member_lines.iter().any(|lid| lid == &line.id) {
-                line.enabled = false;
-            }
-        }
         doc.customer_plans.retain(|p| p.id != id);
         doc.rentals.remove(&key);
+        doc.customer_ledgers.retain(|k, _| k != &key && !k.starts_with(&prefix));
         doc.customer_query_tokens.retain(|k, _| k != &key && !k.starts_with(&prefix));
-        if !member_lines.is_empty() {
-            rental_api::schedule(doc, &member_lines)?;
-        }
+        detach_lines(doc, &member_lines)?;
         Ok(())
     })?;
     Ok(Json(json!({"ok":true})))
@@ -142,7 +144,7 @@ mod tests {
             doc.customer_plans.push(plan);
             store.save().unwrap();
         }
-        let _ = remove(State(app.clone()), Path(plan_id)).await.unwrap();
+        assert_eq!(remove(State(app.clone()), Path(plan_id)).await.unwrap().0["ok"], true);
         let store = app.store.lock().unwrap();
         assert!(store.doc.customer_plans.is_empty());
         assert!(!store.doc.lines[0].enabled, "删除已到期套餐必须停用其关联线路，防止退化为免费自用代理");

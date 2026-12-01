@@ -171,44 +171,48 @@ fn local_conditions(doc: &mut Document, policy: &Policy) {
             }
         }
     }
-    for line in doc.lines.clone() {
-        if let Some(rental) = doc.rentals.get(&line.id).cloned() {
-            if rental.expires_at > 0 {
-                for days in &policy.expiry_days {
-                    if rental.expires_at.saturating_sub(at) <= u64::from(*days) * 86400 {
-                        doc.monitoring.milestone(
-                            format!("expiry:{}:{}:{days}", line.id, rental.expires_at),
-                            format!("{}：租期到期提醒（{days} 天档）", line.name),
-                            at,
-                        );
-                    }
-                }
+    let leases = doc.lines.iter().map(|l| (l.id.clone(), &l.name))
+        .chain(doc.customer_plans.iter().map(|p| (p.key(), &p.name)));
+    for (key, name) in leases {
+        let Some(rental) = doc.rentals.get(&key) else { continue };
+        let expiry = rental.expires_at;
+        if expiry == 0 || at.saturating_sub(expiry) > 7 * 86400 { continue; }
+        for days in &policy.expiry_days {
+            if expiry.saturating_sub(at) <= u64::from(*days) * 86400 {
+                doc.monitoring.milestone(format!("expiry:{key}:{expiry}:{days}"),
+                    format!("{name}：租期到期提醒（{days} 天档）"), at);
             }
         }
+    }
+    let quota = |monitoring: &mut chain_panel::management::Monitoring, key: String, name: &str, used: u64, limit: f64| {
+        let ratio = used as f64 / (limit * 1073741824.0) * 100.0;
+        for threshold in &policy.quota {
+            if ratio >= f64::from(*threshold) {
+                monitoring.milestone(format!("quota:{key}:{threshold}"),
+                    format!("{name}：流量已达到 {threshold}%（当前 {ratio:.1}%）"), at);
+            }
+        }
+    };
+    for line in &doc.lines {
         if let (Some(t), Some(limit)) = (
             chain_panel::rental::safe_traffic(
                 doc.rentals.get(&line.id),
-                chain_panel::rental::traffic(doc, &line),
+                chain_panel::rental::traffic(doc, line),
                 at,
             ),
             line.limits.monthly_gib,
         ) {
-            let ratio = t.used() as f64 / (limit * 1073741824.0) * 100.0;
-            for threshold in &policy.quota {
-                if ratio >= f64::from(*threshold) {
-                    doc.monitoring.milestone(
-                        format!(
-                            "quota:{}:{}:{}:{threshold}",
-                            line.id, t.epoch, t.cycle_start
-                        ),
-                        format!(
-                            "{}：流量已达到 {threshold}%（当前 {:.1}%）",
-                            line.name, ratio
-                        ),
-                        at,
-                    );
-                }
-            }
+            quota(&mut doc.monitoring, format!("{}:{}:{}", line.id, t.epoch, t.cycle_start), &line.name, t.used(), limit);
+        }
+    }
+    for plan in &doc.customer_plans {
+        let key = plan.key();
+        if let Some(ledger) = doc.customer_ledgers.get(&key)
+            && let Some(rental) = doc.rentals.get(&key)
+            && ledger.cycle == chain_panel::rental::cycle(rental.started_at, at).0
+        {
+            let used = ledger.allocations.values().fold(0u64, |sum, a| sum.saturating_add(a.used));
+            quota(&mut doc.monitoring, format!("{key}:{}", ledger.cycle), &plan.name, used, plan.monthly_gib);
         }
     }
 }
@@ -464,7 +468,7 @@ async fn check(
     };
     let key = format!("probe:{source}:{}", line.id);
     // Diagnose sustained local failures using the applied outbound, without restarting the live proxy.
-    let diagnose = local && line.kind == Kind::Vless && result["ok"] == false && {
+    let diagnose = local && result["ok"] == false && {
         let s = app.store.lock().unwrap();
         s.doc.monitoring.conditions.get(&key).is_some_and(|c| c.active || c.bad.saturating_add(1) >= p.failures)
             || p.failures == 1
@@ -611,48 +615,32 @@ pub async fn run(app: App, stop: tokio_util::sync::CancellationToken) {
             continue;
         }
         {
-            let (doc, busy) = {
-                let s = app.store.lock().unwrap();
-                (
-                    Document {
-                        fleet: s.doc.fleet.clone(),
-                        nodes: s.doc.nodes.clone(),
-                        applied_nodes: s.doc.applied_nodes.clone(),
-                        applied_lines: s.doc.applied_lines.clone(),
-                        applied_externals: s.doc.applied_externals.clone(),
-                        rentals: s.doc.rentals.clone(),
-                        customer_plans: s.doc.customer_plans.clone(),
-                        customer_ledgers: s.doc.customer_ledgers.clone(),
-                        ..Default::default()
-                    },
-                    s.doc.busy(),
-                )
-            };
             let at = now();
+            let local;
+            let remotes;
             let mut pending = vec![];
-            for remote in &doc.fleet.remotes {
-                let key = format!("panel:{}", remote.id);
-                if !running_tasks.contains_key(&key) {
-                    pending.push((*due.get(&key).unwrap_or(&0), (key, MonitorTask::Poll(remote))));
-                }
-            }
-            let local = Document {
-                nodes: doc.applied_nodes.clone(), lines: doc.applied_lines.clone(),
-                externals: doc.applied_externals.clone(), ..Default::default()
-            };
-            if p.enabled && !busy {
-                for line in local.lines.iter().filter(|l| chain_panel::rental::status(&doc, l, at) == "active") {
-                    let key = format!("local:{}", line.id);
-                    if !running_tasks.contains_key(&key) {
-                        pending.push((*due.get(&key).unwrap_or(&0), (key, MonitorTask::Probe {
-                            remote: "local", name: "本机", document: &local, line, policy: p.clone(), local: true,
-                        })));
+            {
+                let s = app.store.lock().unwrap();
+                remotes = s.doc.fleet.remotes.clone();
+                if p.enabled && !s.doc.busy() {
+                    local = s.doc.applied_view();
+                    for line in local.lines.iter().filter(|l| chain_panel::rental::status(&s.doc, l, at) == "active") {
+                        let key = format!("local:{}", line.id);
+                        if !running_tasks.contains_key(&key) {
+                            pending.push((*due.get(&key).unwrap_or(&0), (key, MonitorTask::Probe {
+                                remote: "local", name: "本机", document: &local, line, policy: p.clone(), local: true,
+                            })));
+                        }
                     }
                 }
             }
             let cached_documents = documents.lock().unwrap();
             // Remote policies apply to remote self-checks and the controller's external checks alike.
-            for remote in &doc.fleet.remotes {
+            for remote in &remotes {
+                let key = format!("panel:{}", remote.id);
+                if !running_tasks.contains_key(&key) {
+                    pending.push((*due.get(&key).unwrap_or(&0), (key, MonitorTask::Poll(remote))));
+                }
                 if !remote.error.is_empty() || at.saturating_sub(remote.seen) >= p.offline {
                     continue;
                 }
@@ -744,6 +732,38 @@ mod tests {
         assert_eq!(seen.len(), tasks.len());
         assert!(due_tasks(vec![(1100, "future")], 1099, 8).is_empty());
         assert!(due_tasks(vec![(0, "ready")], 1000, 0).is_empty(), "在途任务占满时不能超出并发上限");
+    }
+
+    #[test]
+    fn batch3_shared_plan_monitors_current_usage_and_skips_old_expirations() {
+        use chain_panel::{plans::Plan, resources::{Allocation, Ledger}};
+        let at = now();
+        let policy = Policy { expiry_days: vec![1], quota: vec![80,95,100], ..Default::default() };
+        let plan = Plan { id:"team".into(), name:"客户团队".into(), customer_id:"c".into(), monthly_gib:1.0, members:vec![] };
+        let historical = Plan { id:"old".into(), ..plan.clone() };
+        let key = plan.key();
+        let old = Rental { started_at: at-20*86400, expires_at:at-8*86400, ..Default::default() };
+        let mut doc = Document::default();
+        doc.lines.push(line());
+        doc.rentals.insert(doc.lines[0].id.clone(), old.clone());
+        doc.rentals.insert(historical.key(), old);
+        doc.customer_plans = vec![plan, historical];
+        doc.rentals.insert(key.clone(), Rental {started_at:at-100, expires_at:at+100, ..Default::default()});
+        let gib = 1u64 << 30;
+        doc.customer_ledgers.insert(key.clone(), Ledger {cycle:at-100, end:at+100,
+            allocations:BTreeMap::from([("a".into(), Allocation {used:gib/2, granted:gib/2, ..Default::default()}),
+                ("b".into(), Allocation {used:gib*4/10, granted:gib/2, ..Default::default()})]), alerted:100});
+        local_conditions(&mut doc, &policy);
+        let notices = &doc.monitoring.notices;
+        assert_eq!(notices.len(), 2);
+        assert!(notices.iter().any(|n| n.message.contains("客户团队：租期到期提醒")));
+        assert!(notices.iter().any(|n| n.message.contains("客户团队：流量已达到 80%")));
+        local_conditions(&mut doc, &policy);
+        assert_eq!(doc.monitoring.notices.len(), 2);
+        doc.customer_ledgers.get_mut(&key).unwrap().allocations.get_mut("b").unwrap().used = gib/2;
+        local_conditions(&mut doc, &policy);
+        assert_eq!(doc.monitoring.notices.len(), 4);
+        assert!(doc.monitoring.notices.last().unwrap().message.contains("100%"));
     }
 
     #[test]
@@ -874,16 +894,15 @@ mod tests {
         line.id = id();
         let node: Node = serde_json::from_value(json!({"id":"node", "name":"node", "host":"192.0.2.1",
             "token_hash":digest("test-agent"), "seen":now(), "reality":Reality::new("example.com:443".into(), "example.com".into()),
-            "report":{"running":true,"system":{"diagnostics_version":1}}})).unwrap();
+            "report":{"running":true}})).unwrap();
         std::fs::write(dir.path().join("local-agent.json"), br#"{"id":"node","token":"test-agent"}"#).unwrap();
         let doc = Document { nodes: vec![node.clone()], applied_nodes: vec![node], applied_lines: vec![line.clone()], ..Default::default() };
-        let conn = Connection::open_in_memory().unwrap();
-        conn.execute_batch("CREATE TABLE state(id INTEGER PRIMARY KEY,body TEXT NOT NULL)").unwrap();
+        let conn = open_panel_database(std::path::Path::new(":memory:")).unwrap();
         let app = App {
             traffic_uploads: Default::default(),
             diagnostics: Arc::new(diagnostics_api::Broker::default()),
-            store: Arc::new(Mutex::new(Store { conn, doc: doc.clone() })),
-            sessions: Default::default(), tickets: Default::default(), delegated_sessions: Default::default(),
+            store: Arc::new(Mutex::new(Store { conn, doc: doc.clone(), compiled: Default::default() })),
+            sessions: Default::default(), tickets: Default::default(),
             admin_hash: Default::default(), token_file: dir.path().join("token"),
             auth: Arc::new(chain_panel::security::AuthState::default()), secure_cookie: true,
             xray: dir.path().join("deliberately-missing-core"), probe_lock: Arc::new(tokio::sync::Mutex::new(())),

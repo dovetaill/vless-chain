@@ -92,7 +92,7 @@ pub async fn verify(args: &Options) -> Result<()> {
     let mut work = Workspace::new(&args.parent())?;
     work.require_space(2 * 1024 * 1024 * 1024)?;
     let project = root.join("panel");
-    super::workspace::copy_tree(&project.join("frontend"), &work.root.join("frontend"))?;
+    super::workspace::copy_tree(&project.join("frontend"), &work.root.join("frontend"), &[])?;
     work.env.insert(
         "CHAIN_WEB_ASSETS".into(),
         work.root.join("frontend/dist").display().to_string(),

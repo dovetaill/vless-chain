@@ -26,10 +26,14 @@ impl Actor {
 pub struct Session {
     pub expires: u64,
     pub actor: Actor,
+    pub delegated_by: Option<String>,
 }
 impl Session {
-    pub fn actor(&self, members: &[crate::model::OperatorMember], at: u64) -> Option<Actor> {
+    pub fn actor(&self, members: &[crate::model::OperatorMember], controller_hash: &str, at: u64) -> Option<Actor> {
         if self.expires <= at { return None; }
+        if let Some(owner) = &self.delegated_by {
+            return (!controller_hash.is_empty() && equal(owner, controller_hash)).then(|| self.actor.clone());
+        }
         if self.actor.role == Role::Admin { return Some(self.actor.clone()); }
         members.iter().find(|m| m.id == self.actor.id && m.revoked_at == 0 && m.role != Role::Admin)
             .map(|m| Actor { id: m.id.clone(), name: m.name.clone(), role: m.role })
@@ -79,6 +83,9 @@ pub fn state_for(value: serde_json::Value, actor: &Actor) -> serde_json::Value {
         return value;
     }
     let mut out = fields(&value, &["busy", "time", "version", "agent_version", "agent_seen", "cores", "core_maintenance", "local_node_id"]);
+    if actor.role == Role::Ops && let Some(message) = value["compile_error"].as_str() {
+        out["compile_error"] = json!(crate::diagnostics::redact(message));
+    }
     out["viewer"] = json!(actor);
     out["maintenance"] = json!(actor.role == Role::Ops && value["maintenance"] == true);
     out["maintenance_actions"] = if actor.role == Role::Ops { value["maintenance_actions"].clone() } else { json!([]) };
@@ -261,28 +268,27 @@ impl Challenge {
 pub struct AuthState {
     pub challenges: Mutex<HashMap<String, Challenge>>,
     pub enroll: Mutex<HashMap<String, (String, u64)>>,
-    pub failures: Mutex<HashMap<String, Vec<u64>>>,
+    failures: Mutex<HashMap<String, Vec<u64>>>,
+    reauth_failures: Mutex<HashMap<String, Vec<u64>>>,
 }
 impl AuthState {
+    fn failure_buckets(&self, bucket: &str) -> &Mutex<HashMap<String, Vec<u64>>> {
+        if bucket.starts_with("reauth:") { &self.reauth_failures } else { &self.failures }
+    }
     pub fn check_rate_limit(&self, bucket: &str) -> Result<()> {
         let at = now();
-        let mut map = self.failures.lock().unwrap();
-        map.retain(|_, list| {
-            list.retain(|t| at.saturating_sub(*t) < 60);
-            !list.is_empty()
-        });
-        if let Some(recent) = map.get(bucket) {
-            ensure!(recent.len() < 30, "验证尝试过于频繁，请一分钟后重试");
+        let mut map = self.failure_buckets(bucket).lock().unwrap();
+        if let Some(recent) = map.get_mut(bucket) {
+            recent.retain(|t| at.saturating_sub(*t) < 60);
+            if recent.len() >= 30 {
+                return Err(anyhow::anyhow!("验证尝试过于频繁，请一分钟后重试").context(axum::http::StatusCode::TOO_MANY_REQUESTS));
+            }
         }
-        ensure!(
-            map.len() < 4096 || map.contains_key(bucket),
-            "认证请求繁忙，请稍后重试"
-        );
         Ok(())
     }
     pub fn record_failure(&self, bucket: &str) {
         let at = now();
-        let mut map = self.failures.lock().unwrap();
+        let mut map = self.failure_buckets(bucket).lock().unwrap();
         if map.len() >= 4096 && !map.contains_key(bucket) {
             map.retain(|_, list| {
                 list.retain(|t| at.saturating_sub(*t) < 60);
@@ -291,7 +297,7 @@ impl AuthState {
             if map.len() >= 4096
                 && let Some(oldest) = map
                     .iter()
-                    .min_by_key(|(_, list)| list.last().copied().unwrap_or(0))
+                    .min_by_key(|(_, list)| (list.len(), list.last().copied()))
                     .map(|(k, _)| k.clone())
             {
                 map.remove(&oldest);
@@ -310,8 +316,14 @@ impl AuthState {
         pending.retain(|_, v| v.expires() > at);
         let is_reg = challenge.is_register();
         let count = pending.values().filter(|v| v.is_register() == is_reg).count();
-        let limit = if is_reg { 32 } else { 100 };
-        ensure!(count < limit, "验证请求过多，请稍后重试");
+        if is_reg && count >= 32 {
+            return Err(anyhow::anyhow!("验证请求过多，请稍后重试").context(axum::http::StatusCode::TOO_MANY_REQUESTS));
+        }
+        if !is_reg && count >= 100 {
+            let oldest = pending.iter().filter(|(_, c)| !c.is_register())
+                .min_by_key(|(_, c)| c.expires()).unwrap().0.clone();
+            pending.remove(&oldest);
+        }
         pending.insert(id, challenge);
         Ok(())
     }
@@ -368,16 +380,16 @@ mod tests {
     #[test]
     fn member_revocation_and_removal_invalidate_existing_sessions() {
         let actor = Actor { id: "member".into(), name: "财务".into(), role: Role::Finance };
-        let session = Session { actor: actor.clone(), expires: 1000 };
+        let session = Session { actor: actor.clone(), expires: 1000, delegated_by: None };
         let mut members = vec![crate::model::OperatorMember { id: actor.id.clone(), name: actor.name.clone(), role: actor.role,
             token_hash: digest("fixture-token"), created_at: 1, revoked_at: 0 }];
-        assert_eq!(session.actor(&members, 100), Some(actor));
-        assert!(session.actor(&members, 1000).is_none());
+        assert_eq!(session.actor(&members, "", 100), Some(actor));
+        assert!(session.actor(&members, "", 1000).is_none());
         members[0].revoked_at = 100;
-        assert!(session.actor(&members, 100).is_none());
-        assert!(session.actor(&[], 100).is_none());
-        let admin = Session { actor: Actor::admin(), expires: 1000 };
-        assert_eq!(admin.actor(&members, 100), Some(Actor::admin()));
+        assert!(session.actor(&members, "", 100).is_none());
+        assert!(session.actor(&[], "", 100).is_none());
+        let admin = Session { actor: Actor::admin(), expires: 1000, delegated_by: None };
+        assert_eq!(admin.actor(&members, "", 100), Some(Actor::admin()));
     }
 
     #[test]

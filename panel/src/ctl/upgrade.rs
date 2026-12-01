@@ -271,17 +271,27 @@ impl Manager {
                 && fs::read_link(self.base.join(format!("current-{role}")))
                     .is_ok_and(|p| p == Path::new("releases").join(target))
         });
-        if committed {
+        if committed && roles.iter().any(|role| before["roles"][role]["current"] != target) {
             fs::remove_file(&journal)?;
             return Ok(());
         }
+        let running = if self.live() {
+            let running: Vec<bool> = serde_json::from_value(pending["running"].clone())
+                .context("中断升级日志缺少原服务运行状态")?;
+            ensure!(running.len() == roles.len(), "中断日志的运行状态与角色数不符");
+            Some(running)
+        } else {
+            None
+        };
         let mut reloaded = false;
         for item in pending["services"].as_array().into_iter().flatten() {
             let path = Path::new(item["path"].as_str().context("中断服务路径无效")?);
             let before_text = item["before"].as_str().context("中断服务原内容缺失")?;
             let after_text = item["after"].as_str().context("中断服务目标内容缺失")?;
-            if before_text != after_text && fs::read_to_string(path)? != before_text {
-                super::ingress::write_existing(path, after_text, before_text)?;
+            if before_text != after_text {
+                if fs::read_to_string(path)? != before_text {
+                    super::ingress::write_existing(path, after_text, before_text)?;
+                }
                 reloaded = true;
             }
         }
@@ -305,6 +315,37 @@ impl Manager {
         let state_path = self.base.join(".chain-install.json");
         let mode = fs::metadata(&state_path)?.mode() & 0o777;
         atomic(&state_path, &serde_json::to_vec_pretty(&restored)?, mode)?;
+        if let Some(running) = running {
+            let mut failures = Vec::new();
+            for (role, was_running) in roles.iter().zip(running) {
+                let restore: Result<()> = async {
+                    let services = super::lifecycle::ServiceMigration::prepare(self, std::slice::from_ref(role))?;
+                    self.service("stop", role).await?;
+                    if role == "agent" {
+                        services.ingress(self, "stop").await?;
+                    }
+                    if !was_running {
+                        return Ok(());
+                    }
+                    let mut baseline = None;
+                    if role == "agent" {
+                        if restored["core_blocked"].is_null() {
+                            baseline = services.request(self)?;
+                            services.ingress(self, "start").await?;
+                        } else {
+                            self.require_proxy_block()?;
+                        }
+                    }
+                    self.service("start", role).await?;
+                    self.healthy(role.clone()).await?;
+                    services.applied(self, baseline).await
+                }.await;
+                if let Err(e) = restore {
+                    failures.push(format!("{role}：{e:#}"));
+                }
+            }
+            ensure!(failures.is_empty(), "中断升级恢复未完成，保留升级日志：{}", failures.join("；"));
+        }
         fs::remove_file(&journal)?;
         Ok(())
     }
@@ -324,7 +365,7 @@ impl Manager {
         let old = self.state()?;
         let core_pending_path = self.base.join(".core-pending.json");
         ordinary(&core_pending_path)?;
-        let core_pending_old = if core_pending_path.exists() {
+        let core_pending_old = if core_pending_path.try_exists()? {
             Some(fs::read(&core_pending_path)?)
         } else {
             None
@@ -336,6 +377,17 @@ impl Manager {
                 ..
             }
         );
+        let roles = self.roles(&old, component)?;
+        let updates_agent = roles.iter().any(|role| role == "agent");
+        let mut core_pending = if skip_xray || updates_agent {
+            core_pending_old.as_deref().map(serde_json::from_slice::<Value>)
+                .transpose().context("读取待验收内核升级记录失败")?
+        } else {
+            None
+        };
+        if skip_xray && core_pending.as_ref().is_some_and(|p| p["core"] == "xray") {
+            bail!("请先确认或拒绝待验证的 Xray 内核升级，或执行普通程序升级以保留待验证内核");
+        }
         let temporary = self.release_stage()?;
         let stage = temporary.path().join("release");
         let manifest = match input {
@@ -355,7 +407,6 @@ impl Manager {
             }
         };
         package::compatible(&manifest)?;
-        let roles = self.roles(&old, component)?;
         let mut running = Vec::new();
         for role in &roles {
             ensure!(
@@ -387,7 +438,7 @@ impl Manager {
             running.push(self.active(role).await?);
         }
         let services = super::lifecycle::ServiceMigration::prepare(self, &roles)?;
-        if roles.iter().any(|r| r == "agent") {
+        if updates_agent {
             super::cores::preserve(self, &stage, skip_xray)?;
         }
         let source = stage.as_path();
@@ -437,21 +488,18 @@ impl Manager {
                     .await
                     .with_context(|| format!("{role} 启动检查失败"))?;
                 if role == "agent" {
-                    services.applied(self, baseline)?;
+                    services.applied(self, baseline).await?;
                 }
             }
-            if roles.iter().any(|r| r == "agent") {
-                if let Some(raw) = &core_pending_old {
-                    let mut pending: Value = serde_json::from_slice(raw)?;
-                    let old_agent = &old["roles"]["agent"]["current"];
-                    if &pending["target"] == old_agent {
-                        pending["target"] = json!(id);
-                    } else if &pending["before"]["current"] == old_agent {
-                        pending["before"]["current"] = json!(id);
-                        pending["before"]["version"] = json!(manifest.version);
-                    }
-                    atomic(&core_pending_path, &serde_json::to_vec(&pending)?, 0o600)?;
+            if updates_agent && let Some(pending) = &mut core_pending {
+                let old_agent = &old["roles"]["agent"]["current"];
+                if &pending["target"] == old_agent {
+                    pending["target"] = json!(id);
+                } else if &pending["before"]["current"] == old_agent {
+                    pending["before"]["current"] = json!(id);
+                    pending["before"]["version"] = json!(manifest.version);
                 }
+                atomic(&core_pending_path, &serde_json::to_vec(pending)?, 0o600)?;
             }
             let mut state = old.clone();
             for role in &roles {
@@ -585,12 +633,14 @@ impl Manager {
         Ok(())
     }
     pub async fn active(&self, role: &str) -> Result<bool> {
+        self.service_active(&format!("chain-{role}")).await
+    }
+    pub(super) async fn service_active(&self, name: &str) -> Result<bool> {
         if !self.live() {
             return Ok(false);
         }
-        let name = format!("chain-{role}");
         let (program, args) = match self.kind() {
-            "openrc" => ("rc-service", vec![name, "status".into()]),
+            "openrc" => ("rc-service", vec![name.to_owned(), "status".into()]),
             "launchd" => (
                 "launchctl",
                 vec!["print".into(), format!("system/org.vless-chain.{name}")],
@@ -753,7 +803,11 @@ impl Manager {
     }
     pub async fn prune_before_update(&self) -> Result<()> {
         let _lock = self.lock()?;
-        if self.base.join(".update-pending.json").exists() || self.base.join(".core-pending.json").exists() {
+        self.prune_if_idle_locked().await
+    }
+    pub(super) async fn prune_if_idle_locked(&self) -> Result<()> {
+        if self.base.join(".update-pending.json").try_exists()? || self.base.join(".core-pending.json").try_exists()? {
+            eprintln!("程序或内核升级待处理，延后历史目录清理");
             return Ok(());
         }
         self.prune_locked().await
@@ -1109,6 +1163,9 @@ mod tests {
             .unwrap(),
         )
         .unwrap();
+        let err = manager.update_archive(&root.path().join("unused.tar.gz"), None, Some(root.path()), None)
+            .await.unwrap_err();
+        assert!(format!("{err:#}").contains("先确认或拒绝待验证的 Xray"), "{err:#}");
         manager
             .update_checked(UpdateSource::Directory(&source), Some("panel"), |role| async move {
                 assert_eq!(role, "panel");
@@ -1129,6 +1186,10 @@ mod tests {
         let pending: Value = serde_json::from_slice(&fs::read(&pending_path).unwrap()).unwrap();
         assert_eq!(pending["target"], state["roles"]["agent"]["current"]);
         assert_eq!(pending["before"]["current"], "prev");
+        super::super::lifecycle::finish_update(&manager).await.unwrap();
+        assert!(manager.base.join("releases/old").is_dir());
+        assert!(pending_path.is_file());
+        assert!(manager.prune().await.is_err());
     }
 
     #[cfg(target_os = "linux")]
@@ -1143,16 +1204,17 @@ mod tests {
             fs::create_dir_all(&directory).unwrap();
             fs::write(directory.join("state.json"), "{}").unwrap();
             let unit = manager.unit_path("ingress");
+            let agent_dir = root.path().join("agent data");
+            fs::write(manager.path("/etc/chain-agent/agent.env"), format!("CHAIN_AGENT_DIR=\"{}\"\n", agent_dir.display())).unwrap();
             let before = format!(
                 "# chain-ingress managed v1\n[Service]\nExecStart=\"/usr/bin/python3\" -B \"{}/current-agent/scripts/chain_ingress.py\" apply\nTimeoutStartSec=90\n",
                 manager.base.display()
             );
             fs::write(&unit, &before).unwrap();
-            fs::write(
-                manager.path("/etc/systemd/system/chain-ingress.path"),
-                "# chain-ingress managed v1\n[Path]\n",
-            )
-            .unwrap();
+            let path_unit = manager.path("/etc/systemd/system/chain-ingress.path");
+            let original_watch = format!("# chain-ingress managed v1\n[Path]\nPathChanged={}\nPathChanged=/custom\n",
+                manager.path("/var/lib/chain-agent/ingress-request.json").display());
+            fs::write(&path_unit, &original_watch).unwrap();
             let info = fs::metadata(&unit).unwrap();
             let agent = fs::read_to_string(manager.unit_path("agent")).unwrap();
             let result = manager
@@ -1168,6 +1230,7 @@ mod tests {
             );
             if fail {
                 assert!(result.is_err());
+                assert_eq!(fs::read_to_string(&path_unit).unwrap(), original_watch);
                 assert_eq!(fs::read_to_string(&unit).unwrap(), before);
                 assert_eq!(
                     fs::read_to_string(manager.unit_path("agent")).unwrap(),
@@ -1175,6 +1238,9 @@ mod tests {
                 );
             } else {
                 result.unwrap();
+                assert!(fs::read_to_string(&path_unit).unwrap().ends_with(&format!(
+                    "PathChanged={}\nPathChanged=/custom\n", agent_dir.join("ingress-request.json").display()
+                )));
                 let text = fs::read_to_string(&unit).unwrap();
                 assert!(text.contains("/current-agent/bin/chainctl\" internal-ingress-apply"));
                 assert!(text.ends_with("TimeoutStartSec=90\n"));

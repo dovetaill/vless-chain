@@ -1,5 +1,6 @@
+import { safeStorage, requestId } from "../lib/utils";
 import { useEffect, useRef, useState } from "react";
-import { ApiError, api } from "../api";
+import { ApiError, api, isAmbiguousError } from "../api";
 import type {
   Limits,
   Line,
@@ -24,8 +25,8 @@ export function orderStorageKey(lineIds: string[]) {
 
 export function clearOrderStorage(order: Pick<RentalOrder, "request_id" | "items">) {
   const key = orderStorageKey(order.items.map((item) => item.line_id));
-  if (localStorage.getItem(key) === order.request_id) {
-    localStorage.removeItem(key);
+  if (safeStorage.getItem(key) === order.request_id) {
+    safeStorage.removeItem(key);
   }
 }
 
@@ -275,10 +276,12 @@ export type BillingTarget = { id: string; name: string; rental: Rental | null };
 
 export function RenewalDialog({
   lines,
+  state,
   close,
   saved,
 }: {
   lines: BillingTarget[];
+  state: PanelState;
   close: () => void;
   saved: () => Promise<void>;
 }) {
@@ -288,23 +291,26 @@ export function RenewalDialog({
     ),
   );
   const storageKey = orderStorageKey(lines.map((line) => line.id));
-  const [term, setTerm] = useState<Term>(available[0]?.id || "monthly");
+  const [selectedTerm, setTerm] = useState<Term>();
+  const term = available.find((item) => item.id === selectedTerm)?.id ?? available[0]?.id;
+  useEffect(() => { setTerm(term); }, [term]);
   const [pendingId, setPendingId] = useState(
-    () => localStorage.getItem(storageKey) || "",
+    () => safeStorage.getItem(storageKey) || "",
   );
   const [order, setOrder] = useState<RentalOrder | null>(null);
   const [notice, setNotice] = useState("");
   const [missing, setMissing] = useState(false);
 
-  async function restore(requestId: string) {
+  async function restore(requestId: string, signal?: AbortSignal) {
     setMissing(false);
     try {
       const found = await api<RentalOrder>(
-        `/rentals/orders/by-request/${encodeURIComponent(requestId)}`,
+        `/rentals/orders/by-request/${encodeURIComponent(requestId)}`, "GET", undefined, signal,
       );
+      if (signal?.aborted) return;
       if (found.cancelled_at > 0) {
-        if (localStorage.getItem(storageKey) === requestId)
-          localStorage.removeItem(storageKey);
+        if (safeStorage.getItem(storageKey) === requestId)
+          safeStorage.removeItem(storageKey);
         setPendingId("");
         setNotice("");
         return;
@@ -312,58 +318,50 @@ export function RenewalDialog({
       setOrder(found);
       setNotice("");
     } catch (error) {
+      if (signal?.aborted) return;
       setNotice(errorText(error));
-      setMissing(error instanceof ApiError && error.status === 404);
+      setMissing(error instanceof ApiError && !error.unreadable && error.status === 404);
     }
   }
 
   useEffect(() => {
-    const requestId = localStorage.getItem(storageKey) || "";
+    const requestId = safeStorage.getItem(storageKey) || "";
+    setOrder(null);
     setPendingId(requestId);
+    setNotice("");
+    setMissing(false);
     if (!requestId) return;
-    let alive = true;
-    void api<RentalOrder>(
-      `/rentals/orders/by-request/${encodeURIComponent(requestId)}`,
-    )
-      .then((found) => {
-        if (!alive) return;
-        if (found.cancelled_at > 0) {
-          if (localStorage.getItem(storageKey) === requestId)
-            localStorage.removeItem(storageKey);
-          setPendingId("");
-          return;
-        }
-        setOrder(found);
-      })
-      .catch((error) => {
-        if (alive) {
-          setNotice(errorText(error));
-          setMissing(error instanceof ApiError && error.status === 404);
-        }
-      });
-    return () => {
-      alive = false;
-    };
+    const controller = new AbortController();
+    void restore(requestId, controller.signal);
+    return () => controller.abort();
   }, [storageKey]);
 
-  const clear = () => {
-    const targetId = order?.request_id || pendingId;
-    if (targetId && localStorage.getItem(storageKey) === targetId) {
-      localStorage.removeItem(storageKey);
+  const clear = (targetId = pendingId) => {
+    if (targetId && safeStorage.getItem(storageKey) === targetId) {
+      safeStorage.removeItem(storageKey);
     }
     setPendingId("");
     setNotice("");
     setMissing(false);
   };
 
-  if (order)
+  const targets = new Set(lines.map((line) => line.id));
+  const recovered = order && (order.confirmed_at || order.cancelled_at
+    ? order : state.rental_orders?.find((item) => item.id === order.id) ?? order);
+  const outstanding = state.rental_orders?.find((item) =>
+    item.id !== recovered?.id && !item.confirmed_at && !item.cancelled_at &&
+    item.items.some(({ line_id }) => targets.has(line_id)),
+  );
+  const currentOrder = recovered && !recovered.confirmed_at && !recovered.cancelled_at
+    ? recovered : outstanding ?? recovered;
+  if (currentOrder)
     return (
       <OrderDialog
-        order={order}
+        order={currentOrder}
         expectedLines={lines}
         close={close}
         saved={async () => {
-          clear();
+          clear(currentOrder.request_id);
           await saved();
         }}
       />
@@ -381,7 +379,7 @@ export function RenewalDialog({
       submit={!pendingId && available.length ? "保存待收款订单" : undefined}
       close={close}
       action={async (data) => {
-        const previous = localStorage.getItem(storageKey);
+        const previous = safeStorage.getItem(storageKey);
         if (previous) {
           setPendingId(previous);
           await restore(previous);
@@ -401,26 +399,18 @@ export function RenewalDialog({
           amounts,
           note: field(data, "note"),
         };
-        const requestId = billingRequestId();
-        localStorage.setItem(storageKey, requestId);
-        setPendingId(requestId);
+        const id = requestId();
+        safeStorage.setItem(storageKey, id);
+        setPendingId(id);
         try {
           setOrder(
             await api<RentalOrder>("/rentals/orders", "POST", {
               ...payload,
-              request_id: requestId,
+              request_id: id,
             }),
           );
         } catch (error) {
-          if (
-            error instanceof ApiError &&
-            error.status >= 400 &&
-            error.status < 500
-          ) {
-            if (localStorage.getItem(storageKey) === requestId)
-              localStorage.removeItem(storageKey);
-            setPendingId("");
-          }
+          if (!isAmbiguousError(error)) clear(id);
           throw error;
         }
         await saved();
@@ -467,7 +457,7 @@ export function RenewalDialog({
             )}
           </div>
         </div>
-      ) : !available.length ? (
+      ) : !term ? (
         <p
           role="alert"
           className="rounded-lg border border-amber-500/30 bg-amber-500/10 p-3.5 text-xs text-foreground"
@@ -496,7 +486,7 @@ export function RenewalDialog({
           <div className="space-y-2.5">
             {lines.map((line) => (
               <div
-                key={`${line.id}:${term}`}
+                key={`${line.id}:${term}:${line.rental?.prices[term]}`}
                 className="grid gap-3 rounded-xl border border-border bg-muted/20 p-3.5 sm:grid-cols-[1fr_160px]"
               >
                 <div>
@@ -545,12 +535,6 @@ export function RenewalDialog({
   );
 }
 
-function billingRequestId() {
-  return Array.from(crypto.getRandomValues(new Uint8Array(16)), (byte) =>
-    byte.toString(16).padStart(2, "0"),
-  ).join("");
-}
-
 export function OrderDialog({
   order,
   expectedLines,
@@ -573,10 +557,15 @@ export function OrderDialog({
       wide
       title="核对开通 / 续费订单"
       description={`订单 ${order.id}`}
-      submit={complete ? undefined : "确认已实际收款并下发权益"}
+      submit={complete ? "已核对，关闭订单" : "确认已实际收款并下发权益"}
+      secondarySubmit={complete ? undefined : { name: "cancel", label: "取消订单", formNoValidate: true }}
       close={close}
-      action={async () => {
-        await api(`/rentals/orders/${order.id}/confirm`, "POST", {});
+      action={async (data) => {
+        if (!complete) {
+          const operation = data.has("cancel") ? "cancel" : "confirm";
+          await api(`/rentals/orders/${encodeURIComponent(order.id)}/${operation}`, "POST", {});
+        }
+        clearOrderStorage(order);
         await saved();
         close();
       }}
@@ -660,16 +649,6 @@ export function OrderDialog({
         </label>
       )}
 
-      {complete && (
-        <Button
-          type="button"
-          variant="outline"
-          onClick={() => void saved().then(close)}
-        >
-          已核对，关闭订单
-        </Button>
-      )}
-
       <div className="text-[11px] text-muted-foreground">
         创建人 {order.created_by?.name || "未记录"} · 确认人{" "}
         {order.confirmed_by?.name || "未记录"}
@@ -709,7 +688,7 @@ export function PaymentAdjustmentDialog({
     record?: PaymentAdjustment;
     missing?: boolean;
   } | null>(() => {
-    const requestId = localStorage.getItem(storageKey);
+    const requestId = safeStorage.getItem(storageKey);
     return requestId ? { id: requestId } : null;
   });
   const [notice, setNotice] = useState("");
@@ -728,14 +707,14 @@ export function PaymentAdjustmentDialog({
     } catch (error) {
       setRecovery({
         id: requestId,
-        missing: error instanceof ApiError && error.status === 404,
+        missing: error instanceof ApiError && !error.unreadable && error.status === 404,
       });
       setNotice(errorText(error));
     }
   }
 
   useEffect(() => {
-    const requestId = localStorage.getItem(storageKey);
+    const requestId = safeStorage.getItem(storageKey);
     if (!requestId) {
       setRecovery(null);
       return;
@@ -752,7 +731,7 @@ export function PaymentAdjustmentDialog({
         if (alive) {
           setRecovery({
             id: requestId,
-            missing: error instanceof ApiError && error.status === 404,
+            missing: error instanceof ApiError && !error.unreadable && error.status === 404,
           });
           setNotice(errorText(error));
         }
@@ -763,8 +742,8 @@ export function PaymentAdjustmentDialog({
   }, [storageKey]);
 
   const clear = () => {
-    if (localStorage.getItem(storageKey) === (recovery?.id ?? request.current?.id))
-      localStorage.removeItem(storageKey);
+    if (safeStorage.getItem(storageKey) === (recovery?.id ?? request.current?.id))
+      safeStorage.removeItem(storageKey);
     setRecovery(null);
     setNotice("");
     request.current = null;
@@ -785,17 +764,17 @@ export function PaymentAdjustmentDialog({
       close={close}
       action={async (data) => {
         if (!request.current) {
-          const previous = localStorage.getItem(storageKey);
+          const previous = safeStorage.getItem(storageKey);
           if (previous) {
             await recover(previous);
             return;
           }
           const amount = parseMoney(field(data, "amount"));
           if (amount == null) throw new Error("请填写金额。");
-          const requestId = billingRequestId();
-          localStorage.setItem(storageKey, requestId);
+          const id = requestId();
+          safeStorage.setItem(storageKey, id);
           request.current = {
-            id: requestId,
+            id,
             payload: {
               payment_id: payment.id,
               kind,
@@ -815,16 +794,11 @@ export function PaymentAdjustmentDialog({
             request_id: request.current.id,
           });
         } catch (error) {
-          if (
-            error instanceof ApiError &&
-            error.status >= 400 &&
-            error.status < 500
-          )
-            clear();
+          if (!isAmbiguousError(error)) clear();
           throw error;
         }
-        clear();
         await saved();
+        clear();
         close();
       }}
     >
@@ -853,8 +827,10 @@ export function PaymentAdjustmentDialog({
                 size="sm"
                 variant="outline"
                 onClick={() => {
-                  clear();
-                  void saved().then(close);
+                  void saved().then(() => {
+                    clear();
+                    close();
+                  }).catch((e) => setNotice(errorText(e)));
                 }}
               >
                 已核对原操作，关闭

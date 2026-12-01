@@ -355,3 +355,14 @@ fn rejects_unsafe_names_and_foreign_write_links() {
     symlink(&foreign, root.path().join("config")).unwrap();
     assert!(private_dir(&root.path().join("config")).is_err());
 }
+
+
+#[test]
+fn batch5_doh_checks_exact_txt_and_resolver_status() -> anyhow::Result<()> {
+    let matches = |body| serde_json::from_value::<super::DnsResponse>(body)?.contains_txt("answer");
+    assert!(matches(serde_json::json!({"Status":0,"Answer":[{"type":16,"data":"\"answer\""}]}))?);
+    assert!(!matches(serde_json::json!({"Status":0,"Answer":[{"type":5,"data":"answer"},{"type":16,"data":"answer-other"}]}))?);
+    assert!(!matches(serde_json::json!({"Status":3}))?);
+    assert!(matches(serde_json::json!({"Status":2})).is_err());
+    Ok(())
+}

@@ -107,6 +107,8 @@ Chain Panel 帮你在自己的服务器上创建代理、组合出网路径，�
 
 面板域名与代理域名按各自用途配置；创建 REALITY 代理不要求你持有代理域名，面板安装必须使用域名和 HTTPS 443。
 
+Linux 上升级 Xray 或 Mihomo 时，预检使用 Agent 的非 root 身份和 seccomp。支持 Landlock ABI 1+ 的内核还会按 ABI 限制可写路径。内核缺少 Landlock 或容器禁止查询其 ABI 时，预检继续使用非特权身份和 seccomp。
+
 ### 2. 运行安装向导
 
 ```bash

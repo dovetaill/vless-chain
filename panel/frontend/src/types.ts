@@ -120,6 +120,10 @@ export interface Operator {
   name: string;
   role: "admin" | "ops" | "finance" | "viewer";
 }
+export interface SecurityAudit {
+  sessions: { id: string; name: string; role: Operator["role"]; expires_at: number; current: boolean; delegated: boolean }[];
+  events: { id: string; at: number; actor: Operator; method: string; path: string; target: string | null; response_status: number | null }[];
+}
 export interface RentalOrder {
   id: string;
   request_id: string;
@@ -169,6 +173,7 @@ export interface CustomerPlan {
   name: string;
   customer_id: string;
   monthly_gib: number;
+  allocations: { node_id: string; node_name: string; granted: number; used: number; reserved: number }[];
   members: { id: string; name: string; line_ids: string[]; monthly_gib: number | null; usage: { used: number; reserved: number }; query_link_exists?: boolean }[];
   usage: { used: number; reserved: number };
   rental: Rental | null;
@@ -240,6 +245,8 @@ export interface PanelState {
     line_ids: string[];
     created: number;
     policy?: SubscriptionPolicy;
+    active_client_count?: number;
+    total_client_count?: number;
     clients?: SubscriptionClient[];
     rejected?: SubscriptionRejection[];
   }[];

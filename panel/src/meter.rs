@@ -1,5 +1,5 @@
 //! Authenticated, per-line SOCKS bridge between the ingress core and its existing egress route.
-use crate::gateway::{Lane, TcpActivity, relay_tcp};
+use crate::gateway::{Lane, TcpActivity, read_socks_address, relay_tcp};
 use anyhow::{Result, ensure};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -19,17 +19,26 @@ use tokio_util::sync::CancellationToken;
 #[derive(Clone, Serialize, Deserialize, PartialEq, Debug)]
 pub struct Spec {
     pub port: u16,
+    #[serde(default)]
+    pub probe_port: Option<u16>,
     pub backend: u16,
     pub password: String,
 }
 
+enum MeterPath {
+    Verified,
+    Probe(Option<(IpAddr, tokio::time::Instant)>),
+}
+
 pub async fn serve(
     spec: Spec,
+    port: u16,
+    probe: bool,
     user: String,
     lane: Arc<Lane>,
     cancel: CancellationToken,
 ) -> Result<JoinHandle<()>> {
-    let listener = TcpListener::bind(("127.0.0.1", spec.port)).await?;
+    let listener = TcpListener::bind(("127.0.0.1", port)).await?;
     let address = listener.local_addr()?;
     let mut listener = crate::gateway::Listener::new(listener, address, lane.book.clone(), format!("{} meter {address}", lane.id));
     Ok(tokio::spawn(async move {
@@ -43,12 +52,15 @@ pub async fn serve(
                     if children.len() >= lane.transport_limit() || !lane.available() { continue }
                     let Some(slot) = lane.book.proxy_capacity.acquire_meter(&lane.id) else { continue };
                     let (spec, user, lane) = (spec.clone(), user.clone(), lane.clone());
+                    let path = if probe || (lane.probe_backend.is_none() && lane.ip_limit().is_some()) {
+                        MeterPath::Probe(lane.probe_lease())
+                    } else { MeterPath::Verified };
                     children.spawn(async move {
                         let _slot = slot;
                         let stopped = lane.cancellation();
                         tokio::select! {
                             _ = stopped.cancelled() => {},
-                            _ = connection(stream, &spec, &user, lane) => {},
+                            _ = connection(stream, &spec, &user, lane, path) => {},
                         }
                     });
                 }
@@ -68,26 +80,7 @@ enum Session {
     },
 }
 
-async fn address(stream: &mut TcpStream, kind: u8) -> Result<Vec<u8>> {
-    let mut bytes = vec![];
-    let count = match kind {
-        1 => 4,
-        4 => 16,
-        3 => {
-            let n = stream.read_u8().await?;
-            ensure!(n > 0, "SOCKS 域名为空");
-            bytes.push(n);
-            n as usize
-        }
-        _ => anyhow::bail!("SOCKS 地址类型无效"),
-    };
-    let mut tail = vec![0; count + 2];
-    stream.read_exact(&mut tail).await?;
-    bytes.extend(tail);
-    Ok(bytes)
-}
-
-async fn handshake(client: &mut TcpStream, spec: &Spec, user: &str, lane: &Lane, policy: &crate::rules::CompiledPolicy) -> Result<Session> {
+async fn handshake(client: &mut TcpStream, spec: &Spec, user: &str, lane: &Lane, path: MeterPath) -> Result<Session> {
     let mut greeting = [0; 2];
     client.read_exact(&mut greeting).await?;
     ensure!(greeting[0] == 5 && greeting[1] > 0, "SOCKS 版本无效");
@@ -116,13 +109,18 @@ async fn handshake(client: &mut TcpStream, spec: &Spec, user: &str, lane: &Lane,
         request[0] == 5 && request[2] == 0 && matches!(request[1], 1 | 3),
         "SOCKS 请求无效"
     );
-    let mut destination = address(client, request[3]).await?;
-    if let Err(e) = lane.admit_metered_client() {
+    let mut destination = read_socks_address(client, request[3]).await?;
+    let admission = match path {
+        MeterPath::Verified => lane.admit_verified_meter(),
+        MeterPath::Probe(lease) => lane.admit_probe_meter(lease),
+    };
+    if let Err(e) = admission {
         client.write_all(&[5, 2, 0, 1, 0, 0, 0, 0, 0, 0]).await?;
         return Err(e.into());
     }
+    let policy = lane.access_policy();
     if request[1] == 1 {
-        match policy.destination(request[3], &destination, false).await {
+        match policy.destination(request[3], &destination, false, !lane.chained_egress).await {
             Ok((kind,bytes)) => { request[3]=kind; destination=bytes; },
             Err(e) => { client.write_all(&[5,2,0,1,0,0,0,0,0,0]).await?; return Err(e); }
         }
@@ -148,7 +146,7 @@ async fn handshake(client: &mut TcpStream, spec: &Spec, user: &str, lane: &Lane,
     let mut reply = [0; 4];
     backend.read_exact(&mut reply).await?;
     ensure!(reply[0] == 5 && reply[2] == 0, "出站桥响应无效");
-    let bound = address(&mut backend, reply[3]).await?;
+    let bound = read_socks_address(&mut backend, reply[3]).await?;
     if reply[1] != 0 || request[1] == 1 {
         client.write_all(&reply).await?;
         client.write_all(&bound).await?;
@@ -212,28 +210,27 @@ const UDP_BATCH_HEADROOM: usize = 131_072;
 async fn encode_uplink_datagram(
     raw: &[u8],
     policy: &crate::rules::CompiledPolicy,
-) -> Option<(usize, Vec<u8>)> {
-    let size = payload_size(raw).ok()?;
+    resolve_locally: bool,
+) -> Result<(usize, Vec<u8>)> {
+    let size = payload_size(raw)?;
     let address_end = raw.len() - size;
     let (kind, destination) = policy
-        .destination(raw[3], &raw[4..address_end], true)
-        .await
-        .ok()?;
+        .destination(raw[3], &raw[4..address_end], true, resolve_locally)
+        .await?;
     let mut packet = Vec::with_capacity(4 + destination.len() + size);
     packet.extend_from_slice(&[0, 0, 0, kind]);
     packet.extend_from_slice(&destination);
     packet.extend_from_slice(&raw[address_end..]);
-    Some((size, packet))
+    Ok((size, packet))
 }
 
-async fn connection(mut client: TcpStream, spec: &Spec, user: &str, lane: Arc<Lane>) -> Result<()> {
+async fn connection(mut client: TcpStream, spec: &Spec, user: &str, lane: Arc<Lane>, path: MeterPath) -> Result<()> {
     client.set_nodelay(true)?;
     let _admission = lane.admit()?;
-    let policy = lane.access_policy();
     let session =
-        tokio::time::timeout(Duration::from_secs(15), handshake(&mut client, spec, user, &lane, &policy)).await??;
+        tokio::time::timeout(Duration::from_secs(15), handshake(&mut client, spec, user, &lane, path)).await??;
     match session {
-        Session::Tcp(backend) => relay_tcp(client, backend, lane).await?,
+        Session::Tcp(backend) => relay_tcp(client.into_split(), backend.into_split(), lane).await?,
         Session::Udp {
             mut control,
             socket,
@@ -253,7 +250,6 @@ async fn connection(mut client: TcpStream, spec: &Spec, user: &str, lane: Arc<La
                 let peer = peer.clone();
                 let lane = lane.clone();
                 let activity = &activity;
-                let policy = &policy;
                 async move {
                     let mut input = vec![0u8; 65536];
                     let mut batch: Vec<Vec<u8>> = Vec::with_capacity(MAX_UDP_BATCH_PACKETS);
@@ -269,8 +265,9 @@ async fn connection(mut client: TcpStream, spec: &Spec, user: &str, lane: Arc<La
                             }
                             *locked = Some(source);
                         }
-                        let Some((mut total_size, first_packet)) =
-                            encode_uplink_datagram(&input[..n], policy).await
+                        let policy = lane.access_policy();
+                        let Ok((mut total_size, first_packet)) =
+                            encode_uplink_datagram(&input[..n], &policy, !lane.chained_egress).await
                         else {
                             continue;
                         };
@@ -286,8 +283,8 @@ async fn connection(mut client: TcpStream, spec: &Spec, user: &str, lane: Arc<La
                                 if next_source != source {
                                     continue;
                                 }
-                                if let Some((sz, pkt)) =
-                                    encode_uplink_datagram(&input[..m], policy).await
+                                if let Ok((sz, pkt)) =
+                                    encode_uplink_datagram(&input[..m], &policy, !lane.chained_egress).await
                                 {
                                     total_size += sz;
                                     batch.push(pkt);
@@ -417,11 +414,13 @@ mod tests {
                 client,
                 &Spec {
                     port: addr.port(),
+                    probe_port: None,
                     backend: 1,
                     password: "correct".into(),
                 },
                 "test",
                 server_lane,
+                MeterPath::Verified,
             )
             .await
         });
@@ -506,18 +505,20 @@ mod tests {
                     client,
                     &Spec {
                         port: addr.port(),
+                        probe_port: None,
                         backend: backend_port,
                         password: "secret".into(),
                     },
                     "test",
                     server_lane,
+                    MeterPath::Verified,
                 )
                 .await
             });
             let mut client = TcpStream::connect(addr).await.unwrap();
             login(&mut client).await;
             client
-                .write_all(&[5, command, 0, 1, 127, 0, 0, 1, 0, 53])
+                .write_all(&[5, command, 0, 1, 1, 1, 1, 1, 0, 53])
                 .await
                 .unwrap();
             let mut reply = [0; 10];
@@ -544,7 +545,7 @@ mod tests {
                     ))
                     .await
                     .unwrap();
-                let packet = b"\x00\x00\x00\x01\x7f\x00\x00\x01\x00\x35ping";
+                let packet = b"\x00\x00\x00\x01\x01\x01\x01\x01\x00\x35ping";
                 socket.send(packet).await.unwrap();
                 let mut output = [0; 64];
                 let n = tokio::time::timeout(Duration::from_secs(2), socket.recv(&mut output))

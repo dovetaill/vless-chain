@@ -22,7 +22,7 @@ use std::{
     collections::BTreeMap,
     io::BufReader,
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{Arc, atomic::{AtomicBool, Ordering}},
     time::Duration,
 };
 use tokio::{
@@ -51,7 +51,7 @@ pub fn tls_config(cert: &str, key: &str) -> Result<Arc<rustls::ServerConfig>> {
     .with_safe_default_protocol_versions()?
     .with_no_client_auth()
     .with_cert_resolver(Arc::new(rustls::sign::SingleCertAndKey::from(cert)));
-    cfg.alpn_protocols = vec![b"http/1.1".to_vec()];
+    cfg.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
     Ok(Arc::new(cfg))
 }
 
@@ -69,7 +69,10 @@ fn certificate(tls: &Tls, dir: &Path) -> Result<(String, String)> {
 
 pub fn load_tls(tls: &Tls, dir: &Path) -> Result<Arc<rustls::ServerConfig>> {
     let (cert, key) = certificate(tls, dir)?;
-    tls_config(&cert, &key)
+    let mut config = tls_config(&cert, &key)?;
+    // The gateway forwards decrypted proxy bytes straight to the core.
+    Arc::make_mut(&mut config).alpn_protocols.retain(|p| p == b"http/1.1");
+    Ok(config)
 }
 
 pub fn certificate_expiry(specs: &[Spec], dir: &Path) -> serde_json::Value {
@@ -125,11 +128,13 @@ async fn challenge(path: &str, dir: &Path) -> Option<Response> {
 }
 
 /// Obtain certificates before switching the running configuration. Never kill a port owner.
-pub async fn prepare(specs: &[Spec], dir: &Path) -> Result<()> {
-    for spec in specs.iter().filter(|s| s.tls.mode == "auto") {
-        ensure_certificate(&spec.tls, dir, false, core_certificate(spec))
+pub async fn prepare(specs: &[Spec], dir: &Path, core_cert_updated: &AtomicBool) -> Result<()> {
+    for (tls, core) in auto_certificates(specs).into_values() {
+        if ensure_certificate(&tls, dir, false, core)
             .await
-            .with_context(|| format!("域名 {} 的证书准备失败", spec.tls.domain))?;
+            .with_context(|| format!("域名 {} 的证书准备失败", tls.domain))? {
+            core_cert_updated.store(true, Ordering::Release);
+        }
     }
     Ok(())
 }
@@ -141,30 +146,39 @@ fn core_certificate(spec: &Spec) -> bool {
     )
 }
 
+fn auto_certificates(specs: &[Spec]) -> BTreeMap<String, (Tls, bool)> {
+    let mut domains = BTreeMap::new();
+    for spec in specs.iter().filter(|s| s.tls.mode == "auto") {
+        let (_, core) = domains.entry(spec.tls.domain.clone()).or_insert_with(|| (spec.tls.clone(), false));
+        *core |= core_certificate(spec);
+    }
+    domains
+}
+
 pub(crate) fn core_cert_dir(dir: &Path, name: &str) -> PathBuf {
     dir.join("tls-live").join(name)
 }
 
-fn use_certificate(tls: &Tls, dir: &Path, core: bool) -> Result<()> {
+pub(crate) fn relative_cert_link(dir: &Path, domain: &std::ffi::OsStr, target: &Path) -> Result<PathBuf> {
+    let relative = target.strip_prefix(dir).or_else(|_| target.strip_prefix(".."))
+        .context("证书运行链接指向其他目录")?;
+    ensure!(
+        ["acme/config/live", "acme/config/rust/live"].iter()
+            .any(|base| Path::new(base).join(domain) == relative),
+        "证书运行链接指向其他目录"
+    );
+    Ok(Path::new("..").join(relative))
+}
+
+fn use_certificate(tls: &Tls, dir: &Path, core: bool) -> Result<bool> {
     load_tls(tls, dir)?;
     if core {
         // Both native renewals and imported Certbot certificates can switch generations.
-        let config = dir.canonicalize()?.join("acme/config");
-        let source = crate::acme::paths(&config, &tls.domain);
-        let link = core_cert_dir(dir, &tls.domain);
-        if let Ok(previous) = std::fs::read_link(&link) {
-            ensure!(
-                [
-                    config.join("live").join(&tls.domain),
-                    config.join("rust/live").join(&tls.domain)
-                ]
-                .contains(&previous),
-                "证书运行链接指向其他目录"
-            );
-            if previous == source {
-                return Ok(());
-            }
-        }
+        let dir = dir.canonicalize()?;
+        let domain = std::ffi::OsStr::new(&tls.domain);
+        let source = crate::acme::paths(&dir.join("acme/config"), &tls.domain);
+        let target = Path::new("..").join(source.strip_prefix(&dir)?);
+        let link = core_cert_dir(&dir, &tls.domain);
         let parent = link.parent().unwrap();
         std::fs::create_dir_all(parent)?;
         ensure!(
@@ -172,19 +186,26 @@ fn use_certificate(tls: &Tls, dir: &Path, core: bool) -> Result<()> {
             "证书运行目录包含链接"
         );
         match std::fs::symlink_metadata(&link) {
-            Ok(meta) => ensure!(meta.is_symlink(), "证书运行路径已有其他文件"),
+            Ok(meta) => {
+                ensure!(meta.is_symlink(), "证书运行路径已有其他文件");
+                let previous = std::fs::read_link(&link)?;
+                if previous == target {
+                    return Ok(false);
+                }
+                relative_cert_link(&dir, domain, &previous)?;
+            }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
             Err(e) => return Err(e.into()),
         }
         let temp = tempfile::tempdir_in(parent)?;
         let next = temp.path().join("next");
-        std::os::unix::fs::symlink(source, &next)?;
+        std::os::unix::fs::symlink(target, &next)?;
         std::fs::rename(next, link)?;
     }
-    Ok(())
+    Ok(core)
 }
 
-async fn ensure_certificate(tls: &Tls, dir: &Path, renew: bool, core: bool) -> Result<()> {
+async fn ensure_certificate(tls: &Tls, dir: &Path, renew: bool, core: bool) -> Result<bool> {
     let config = dir.join("acme/config");
     let usable = || -> bool {
         match crate::acme::remaining(&config, &tls.domain, &tls.domain) {
@@ -202,13 +223,13 @@ async fn ensure_certificate(tls: &Tls, dir: &Path, renew: bool, core: bool) -> R
     // Renewal and a concurrent publish may need the same HTTP challenge port and certificate.
     static ISSUING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
     let _guard = ISSUING.lock().await;
-    if !usable() {
+    let issued = if !usable() {
         let shared = std::env::var_os("CHAIN_ACME_WEBROOT").map(PathBuf::from);
         let webroot = shared.clone().unwrap_or_else(|| dir.join("acme/web"));
         std::fs::create_dir_all(&webroot)?;
         let issue = crate::acme::obtain(&config, &tls.domain, &tls.domain, &webroot);
         if shared.is_some() {
-            issue.await?;
+            issue.await?
         } else {
             let listener = TcpListener::bind("0.0.0.0:80")
                 .await
@@ -221,20 +242,22 @@ async fn ensure_certificate(tls: &Tls, dir: &Path, renew: bool, core: bool) -> R
                 }))
                 .with_state(dir.to_path_buf());
             tokio::select! {
-                result = issue => { result?; }
+                result = issue => result?,
                 result = axum::serve(listener, app).into_future() => {
                     result?;
                     anyhow::bail!("证书验证监听提前退出");
                 }
             }
         }
-    }
-    use_certificate(tls, dir, core)
+    } else { false };
+    let switched = use_certificate(tls, dir, core)?;
+    Ok(core && (issued || switched))
 }
 
 #[derive(Clone)]
 struct FallbackSite {
     upgrades: TaskTracker,
+    websocket_slots: Arc<tokio::sync::Semaphore>,
     spec: Spec,
     lane: Arc<Lane>,
     dir: PathBuf,
@@ -270,7 +293,15 @@ fn clean_headers(headers: &mut axum::http::HeaderMap, upgrade: bool) {
     }
 }
 
+fn parent_segment(path: &str) -> bool {
+    let decoded = percent_encoding::percent_decode_str(path).collect::<Vec<_>>();
+    decoded.split(|c| matches!(c, b'/' | b'\\')).any(|segment| segment == b"..")
+}
+
 async fn fallback_proxy(State(state): State<FallbackSite>, mut req: Request) -> Response {
+    if parent_segment(req.uri().path()) {
+        return (StatusCode::BAD_REQUEST, "回落路径不能包含上级目录").into_response();
+    }
     if let Some(r) = challenge(req.uri().path(), &state.dir).await {
         return r;
     }
@@ -293,6 +324,14 @@ async fn fallback_proxy(State(state): State<FallbackSite>, mut req: Request) -> 
     if state.spec.fallback_target == "builtin" {
         return axum::response::Html("<!doctype html><html lang=\"zh-CN\"><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width, initial-scale=1\"><title>欢迎访问</title><style>body{max-width:46rem;margin:12vh auto;padding:24px;font:18px/1.8 system-ui;color:#334155;background:#f8fafc}h1{color:#0f172a}</style><h1>欢迎访问</h1><p>网站已上线，更多内容正在准备中。</p></html>").into_response();
     }
+    let websocket = req.headers().get("upgrade")
+        .is_some_and(|h| h.as_bytes().eq_ignore_ascii_case(b"websocket"));
+    let upgrade = if websocket {
+        let Ok(slot) = state.websocket_slots.clone().try_acquire_owned() else {
+            return (StatusCode::TOO_MANY_REQUESTS, "回落 WebSocket 并发已满").into_response();
+        };
+        Some((hyper::upgrade::on(&mut req), slot))
+    } else { None };
     let result = async {
         let mut upstream = url::Url::parse(&state.spec.fallback_target)?;
         let path = format!(
@@ -302,48 +341,42 @@ async fn fallback_proxy(State(state): State<FallbackSite>, mut req: Request) -> 
         );
         upstream.set_path(&path);
         upstream.set_query(req.uri().query());
-        let websocket = req
-            .headers()
-            .get("upgrade")
-            .is_some_and(|h| h.as_bytes().eq_ignore_ascii_case(b"websocket"));
-        let upgrade = if websocket {
-            Some(hyper::upgrade::on(&mut req))
-        } else {
-            None
-        };
         let method = req.method().clone();
         let mut headers = req.headers().clone();
         clean_headers(&mut headers, websocket);
         headers.remove("host");
         headers.remove("forwarded");
         headers.remove("x-forwarded-for");
+        headers.remove("x-real-ip");
         if !hostname.is_empty() {
             headers.insert("x-forwarded-host", HeaderValue::from_str(&hostname)?);
         }
         headers.insert("x-forwarded-proto", HeaderValue::from_static("https"));
-        let response = state
+        let response = tokio::time::timeout(Duration::from_secs(30), state
             .client
             .request(method, upstream)
             .headers(headers)
             .body(reqwest::Body::wrap_stream(req.into_body().into_data_stream()))
-            .send()
-            .await?;
+            .send()).await.context("回落后端响应头超时")??;
         let status = response.status();
         let mut headers = response.headers().clone();
         clean_headers(&mut headers, status == StatusCode::SWITCHING_PROTOCOLS);
         let body = if status == StatusCode::SWITCHING_PROTOCOLS {
-            let incoming = upgrade.context("后端返回了未请求的协议升级")?;
+            let (incoming, slot) = upgrade.context("后端返回了未请求的协议升级")?;
             let cancel = state.cancel.clone();
             state.upgrades.spawn(async move {
+                let _slot = slot;
                 let transfer = async {
-                    let (a, mut b) = tokio::try_join!(
+                    let (a, b) = tokio::time::timeout(Duration::from_secs(30), async { tokio::try_join!(
                         async { Ok::<_, anyhow::Error>(incoming.await?) },
                         async { Ok::<_, anyhow::Error>(response.upgrade().await?) }
-                    )?;
-                    tokio::io::copy_bidirectional(&mut TokioIo::new(a), &mut b).await?;
+                    ) }).await.context("回落 WebSocket 升级超时")??;
+                    crate::gateway::copy_tcp(TokioIo::new(a), b).await?;
                     Ok::<(), anyhow::Error>(())
                 };
-                tokio::select! { _ = cancel.cancelled() => {}, _ = transfer => {} }
+                tokio::select! { _ = cancel.cancelled() => {}, result = transfer => {
+                    if let Err(e) = result { eprintln!("回落 WebSocket 已关闭: {e:#}"); }
+                } }
             });
             Body::empty()
         } else {
@@ -366,6 +399,7 @@ pub async fn serve(
     lanes: &BTreeMap<String, Arc<Lane>>,
     dir: &Path,
     cancel: CancellationToken,
+    core_cert_updated: Arc<AtomicBool>,
 ) -> Result<Vec<JoinHandle<()>>> {
     // Bind all fallback listeners before spawning so a conflict never leaves a half-created server.
     let mut listeners = vec![];
@@ -382,7 +416,7 @@ pub async fn serve(
     let client = reqwest::Client::builder()
         .no_proxy()
         .redirect(reqwest::redirect::Policy::none())
-        .connect_timeout(Duration::from_secs(10))
+        .connect_timeout(Duration::from_secs(5))
         .build()?;
     let needs_challenge = specs.iter().any(|s| s.tls.mode == "auto");
     let has_fallbacks = !listeners.is_empty();
@@ -399,6 +433,7 @@ pub async fn serve(
         );
         let state = FallbackSite {
             upgrades: upgrades.clone(),
+            websocket_slots: Arc::new(tokio::sync::Semaphore::new(1024)),
             spec,
             lane,
             dir: dir.into(),
@@ -437,11 +472,7 @@ pub async fn serve(
         }));
     }
     if needs_challenge {
-        let mut domains = BTreeMap::new();
-        for spec in specs.iter().filter(|s| s.tls.mode == "auto") {
-            let (_, core) = domains.entry(spec.tls.domain.clone()).or_insert((spec.tls.clone(), false));
-            *core |= core_certificate(spec);
-        }
+        let domains = auto_certificates(specs);
         let dir = dir.to_path_buf();
         tasks.push(tokio::spawn(async move {
             loop {
@@ -450,7 +481,11 @@ pub async fn serve(
                     tokio::select! {
                         _ = cancel.cancelled() => return,
                         result = ensure_certificate(tls, &dir, true, *core) => {
-                            if let Err(e) = result { errors.push(format!("{domain}: {e:#}")); }
+                            match result {
+                                Ok(true) => core_cert_updated.store(true, Ordering::Release),
+                                Ok(false) => {},
+                                Err(e) => errors.push(format!("{domain}: {e:#}")),
+                            }
                         }
                     }
                 }
@@ -468,7 +503,7 @@ pub async fn serve(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use openssl::{
         asn1::{Asn1Integer, Asn1Time},
@@ -479,7 +514,7 @@ mod tests {
         x509::{X509, X509NameBuilder, extension::SubjectAlternativeName},
     };
 
-    fn install_pair(dir: &Path, domain: &str, days: u32) -> Vec<u8> {
+    pub(crate) fn install_pair(dir: &Path, domain: &str, days: u32) -> Vec<u8> {
         let key = PKey::from_rsa(Rsa::generate(2048).unwrap()).unwrap();
         let mut dn = X509NameBuilder::new().unwrap();
         dn.append_entry_by_text("CN", domain).unwrap();
@@ -525,15 +560,28 @@ mod tests {
         let native = dir.path().join("acme/config/rust/live").join(domain);
         let cert = core_cert_dir(dir.path(), domain).join("fullchain.pem");
         let old = install_pair(&legacy, domain, 15);
-        ensure_certificate(&tls, dir.path(), false, true)
-            .await
-            .unwrap();
+        assert!(ensure_certificate(&tls, dir.path(), false, true).await.unwrap());
+        assert!(!ensure_certificate(&tls, dir.path(), false, true).await.unwrap());
         assert_eq!(std::fs::read(&cert).unwrap(), old);
+        let link = core_cert_dir(dir.path(), domain);
+        assert_eq!(std::fs::read_link(&link).unwrap(), Path::new("../acme/config/live").join(domain));
+        std::fs::remove_file(&link).unwrap();
+        std::os::unix::fs::symlink(&legacy, &link).unwrap();
+        use_certificate(&tls, dir.path(), true).unwrap();
+        assert_eq!(std::fs::read_link(&link).unwrap(), Path::new("../acme/config/live").join(domain));
         let renewed = install_pair(&native, domain, 90);
-        ensure_certificate(&tls, dir.path(), true, true)
-            .await
-            .unwrap();
+        assert!(ensure_certificate(&tls, dir.path(), true, true).await.unwrap());
+        assert!(!ensure_certificate(&tls, dir.path(), true, true).await.unwrap());
         assert_eq!(std::fs::read(&cert).unwrap(), renewed);
+        assert_eq!(std::fs::read_link(&link).unwrap(), Path::new("../acme/config/rust/live").join(domain));
         assert_eq!(std::fs::read(legacy.join("fullchain.pem")).unwrap(), old);
+    }
+
+    #[test]
+    fn fallback_paths_reject_parent_segments_before_url_normalization() {
+        for path in ["/../private", "/a/.%2E/file", "/a%2f%2e%2e%5cprivate"] {
+            assert!(parent_segment(path));
+        }
+        assert!(!parent_segment("/a/file..txt"));
     }
 }

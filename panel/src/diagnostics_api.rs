@@ -122,12 +122,7 @@ impl Broker {
 #[derive(Deserialize)]
 struct Reply { #[serde(default)] id: String, #[serde(default)] result: Value }
 async fn exchange(State(app): State<App>, Path(id): Path<String>, headers: HeaderMap, Json(reply): Json<Reply>) -> ApiResult<Json<Value>> {
-    let token = headers.get("authorization").and_then(|v| v.to_str().ok()).and_then(|v| v.strip_prefix("Bearer ")).unwrap_or("");
-    {
-        let s = app.store.lock().unwrap();
-        let n = s.doc.nodes.iter().find(|n| n.id == id).ok_or_else(|| error(StatusCode::UNAUTHORIZED,"节点身份无效"))?;
-        if !equal(&digest(token), &n.token_hash) { return Err(error(StatusCode::UNAUTHORIZED,"节点身份无效")); }
-    }
+    reporting_node(&app.store.lock().unwrap().doc, &id, &headers)?;
     Ok(Json(app.diagnostics.exchange(&id, reply)?))
 }
 

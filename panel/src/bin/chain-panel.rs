@@ -8,19 +8,17 @@ use axum::{
     routing::{delete, get, post},
 };
 use chain_panel::{compiler::*, model::*, runtime::*};
-use chain_panel::security::{Actor, Role, Session};
+use chain_panel::security::{Actor, Role, Session, digest, equal};
 use chain_panel::traffic_sync::{self, Heartbeat, Incoming, Page};
-use rusqlite::Connection;
+use rusqlite::{Connection, OptionalExtension};
 use serde::Deserialize;
 use serde_json::{Value, json};
-use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
     path::PathBuf,
     sync::{Arc, Mutex},
     time::Duration,
 };
-use subtle::ConstantTimeEq;
 
 macro_rules! ensure {
     ($condition:expr $(,)?) => {
@@ -57,20 +55,127 @@ mod sharing_api;
 struct Store {
     conn: Connection,
     doc: Document,
+    compiled: std::cell::OnceCell<Result<BTreeMap<String, Value>, String>>,
 }
 fn open_panel_database(path: &std::path::Path) -> Result<Connection> {
     let conn = Connection::open(path)?;
     conn.execute_batch(
         "PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA busy_timeout=5000;
          CREATE TABLE IF NOT EXISTS state(id INTEGER PRIMARY KEY,body TEXT NOT NULL);
+         CREATE TABLE IF NOT EXISTS subscription_runtime(id TEXT PRIMARY KEY,body TEXT NOT NULL);
+         CREATE TABLE IF NOT EXISTS resource_ledgers(customer INTEGER NOT NULL,pool_id TEXT NOT NULL,body TEXT NOT NULL,PRIMARY KEY(customer,pool_id));
+         CREATE TABLE IF NOT EXISTS operator_audit_log(seq INTEGER PRIMARY KEY AUTOINCREMENT,body TEXT NOT NULL);
          DROP TRIGGER IF EXISTS state_preserve_operations_insert;
          DROP TRIGGER IF EXISTS state_preserve_operations_update;",
     )?;
     Ok(conn)
 }
+fn write_subscription_runtime(conn: &Connection, sub: &Subscription) -> Result<()> {
+    conn.execute("INSERT INTO subscription_runtime(id,body) VALUES(?1,?2) ON CONFLICT(id) DO UPDATE SET body=excluded.body WHERE body<>excluded.body",
+        (&sub.id, json!({"clients":sub.clients,"rejected":sub.rejected}).to_string()))?;
+    Ok(())
+}
+fn write_ledger(conn: &Connection, customer: bool, id: &str, ledger: &chain_panel::resources::Ledger) -> Result<()> {
+    conn.execute("INSERT INTO resource_ledgers(customer,pool_id,body) VALUES(?1,?2,?3) ON CONFLICT(customer,pool_id) DO UPDATE SET body=excluded.body WHERE body<>excluded.body",
+        (customer, id, serde_json::to_string(ledger)?))?;
+    Ok(())
+}
+fn write_state(conn: &Connection, doc: &mut Document) -> Result<()> {
+    let runtime: Vec<_> = doc.subscriptions.iter_mut().map(|s| (std::mem::take(&mut s.clients), std::mem::take(&mut s.rejected))).collect();
+    let ledgers = std::mem::take(&mut doc.resources.ledgers);
+    let customer_ledgers = std::mem::take(&mut doc.customer_ledgers);
+    let audit = std::mem::take(&mut doc.operator_audit);
+    let body = serde_json::to_string(doc);
+    for (sub, (clients, rejected)) in doc.subscriptions.iter_mut().zip(runtime) {
+        (sub.clients, sub.rejected) = (clients, rejected);
+    }
+    (doc.resources.ledgers, doc.customer_ledgers, doc.operator_audit) = (ledgers, customer_ledgers, audit);
+    conn.execute("INSERT INTO state(id,body) VALUES(1,?1) ON CONFLICT(id) DO UPDATE SET body=excluded.body", [body?])?;
+    Ok(())
+}
+fn insert_operator_audit(conn: &Connection, audit: &OperatorAudit) -> Result<()> {
+    conn.execute("INSERT INTO operator_audit_log(body) VALUES(?1)", [serde_json::to_string(audit)?])?;
+    Ok(())
+}
+fn load_document(conn: &Connection) -> Result<Document> {
+    let tx = conn.unchecked_transaction()?;
+    let body: Option<String> = tx.query_row("SELECT body FROM state WHERE id=1", [], |r| r.get(0)).optional()?;
+    let mut doc: Document = body.map(|body| serde_json::from_str(&body)).transpose()?.unwrap_or_default();
+    let subscriptions = doc.subscriptions.iter().any(|s| !s.clients.is_empty() || !s.rejected.is_empty());
+    let ledgers = !doc.resources.ledgers.is_empty() || !doc.customer_ledgers.is_empty();
+    if subscriptions && !tx.query_row("SELECT EXISTS(SELECT 1 FROM subscription_runtime)", [], |r| r.get::<_, bool>(0))? {
+        for sub in &doc.subscriptions { write_subscription_runtime(&tx, sub)?; }
+    }
+    if ledgers && !tx.query_row("SELECT EXISTS(SELECT 1 FROM resource_ledgers)", [], |r| r.get::<_, bool>(0))? {
+        for (customer, entries) in [(false, &doc.resources.ledgers), (true, &doc.customer_ledgers)] {
+            for (key, ledger) in entries { write_ledger(&tx, customer, key, ledger)?; }
+        }
+    }
+    if !doc.operator_audit.is_empty() && !tx.query_row("SELECT EXISTS(SELECT 1 FROM operator_audit_log)", [], |r| r.get::<_, bool>(0))? {
+        for audit in &doc.operator_audit[doc.operator_audit.len().saturating_sub(MAX_OPERATOR_AUDIT)..] {
+            insert_operator_audit(&tx, audit)?;
+        }
+    }
+    if subscriptions || ledgers || !doc.operator_audit.is_empty() { write_state(&tx, &mut doc)?; }
+    {
+        #[derive(Deserialize)]
+        struct SubscriptionRuntime { clients: Vec<SubscriptionClient>, rejected: Vec<SubscriptionRejection> }
+        let mut stmt = tx.prepare("SELECT body FROM subscription_runtime WHERE id=?1")?;
+        for sub in &mut doc.subscriptions {
+            sub.clients.clear();
+            sub.rejected.clear();
+            if let Some(body) = stmt.query_row([&sub.id], |r| r.get::<_, String>(0)).optional()? {
+                let runtime: SubscriptionRuntime = serde_json::from_str(&body)?;
+                sub.clients = runtime.clients;
+                sub.rejected = runtime.rejected;
+                let old_clients = sub.clients.clone();
+                delivery_api::normalize_bindings(sub);
+                if sub.clients != old_clients { write_subscription_runtime(&tx, sub)?; }
+            }
+        }
+        doc.resources.ledgers.clear();
+        doc.customer_ledgers.clear();
+        let mut stmt = tx.prepare("SELECT customer,pool_id,body FROM resource_ledgers")?;
+        let mut rows = stmt.query([])?;
+        while let Some(row) = rows.next()? {
+            let entries = if row.get::<_, bool>(0)? { &mut doc.customer_ledgers } else { &mut doc.resources.ledgers };
+            entries.insert(row.get(1)?, serde_json::from_str(&row.get::<_, String>(2)?)?);
+        }
+        doc.operator_audit.clear();
+        let mut stmt = tx.prepare("SELECT body FROM operator_audit_log ORDER BY seq")?;
+        let mut rows = stmt.query([])?;
+        while let Some(row) = rows.next()? {
+            doc.operator_audit.push(serde_json::from_str(&row.get::<_, String>(0)?)?);
+        }
+    }
+    tx.commit()?;
+    Ok(doc)
+}
 impl Store {
-    fn save(&self) -> Result<()> {
-        self.conn.execute("INSERT INTO state(id,body) VALUES(1,?1) ON CONFLICT(id) DO UPDATE SET body=excluded.body",[serde_json::to_string(&self.doc)?])?;
+    fn save(&mut self) -> Result<()> {
+        Self::save_document(&self.conn, &mut self.doc)?;
+        self.compiled.take();
+        Ok(())
+    }
+    fn save_document(conn: &Connection, doc: &mut Document) -> Result<()> {
+        let tx = conn.unchecked_transaction()?;
+        write_state(&tx, doc)?;
+        let ids: Vec<_> = doc.subscriptions.iter().map(|s| &s.id).collect();
+        tx.execute("DELETE FROM subscription_runtime WHERE id NOT IN (SELECT value FROM json_each(?1))", [serde_json::to_string(&ids)?])?;
+        for sub in &doc.subscriptions { write_subscription_runtime(&tx, sub)?; }
+        for (customer, entries) in [(false, &doc.resources.ledgers), (true, &doc.customer_ledgers)] {
+            let keys: Vec<_> = entries.keys().collect();
+            tx.execute("DELETE FROM resource_ledgers WHERE customer=?1 AND pool_id NOT IN (SELECT value FROM json_each(?2))",
+                (customer, serde_json::to_string(&keys)?))?;
+            for (key, ledger) in entries { write_ledger(&tx, customer, key, ledger)?; }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+    fn commit(&mut self, mut doc: Document) -> Result<()> {
+        Self::save_document(&self.conn, &mut doc).context(StatusCode::INTERNAL_SERVER_ERROR)?;
+        self.doc = doc;
+        self.compiled.take();
         Ok(())
     }
 }
@@ -81,7 +186,6 @@ struct App {
     store: Arc<Mutex<Store>>,
     sessions: Arc<Mutex<HashMap<String, Session>>>,
     tickets: Arc<Mutex<HashMap<String, (u64, String)>>>,
-    delegated_sessions: Arc<Mutex<BTreeSet<String>>>,
     admin_hash: Arc<Mutex<String>>,
     token_file: PathBuf,
     auth: Arc<chain_panel::security::AuthState>,
@@ -92,12 +196,6 @@ struct App {
     local_agent: Arc<tokio::sync::Mutex<chain_panel::local_agent::LocalAgent>>,
     local_url: String,
 }
-fn digest(s: &str) -> String {
-    hex::encode(Sha256::digest(s.as_bytes()))
-}
-fn equal(a: &str, b: &str) -> bool {
-    a.as_bytes().ct_eq(b.as_bytes()).into()
-}
 #[derive(Debug)]
 struct ApiError(StatusCode, String);
 impl IntoResponse for ApiError {
@@ -107,7 +205,12 @@ impl IntoResponse for ApiError {
 }
 impl From<anyhow::Error> for ApiError {
     fn from(e: anyhow::Error) -> Self {
-        Self(StatusCode::BAD_REQUEST, format!("{e:#}"))
+        Self::from_error(e, StatusCode::BAD_REQUEST)
+    }
+}
+impl ApiError {
+    fn from_error(e: anyhow::Error, default: StatusCode) -> Self {
+        Self(e.downcast_ref::<StatusCode>().copied().unwrap_or(default), format!("{e:#}"))
     }
 }
 macro_rules! api_from {($($t:ty),* $(,)?)=>{$(impl From<$t> for ApiError {fn from(e:$t)->Self {anyhow::Error::from(e).into()}})*};}
@@ -123,23 +226,18 @@ fn error(status: StatusCode, s: &str) -> ApiError {
 }
 
 fn client_ip(headers: &HeaderMap, peer: Option<std::net::IpAddr>) -> std::net::IpAddr {
-    let peer = peer.unwrap_or(std::net::Ipv4Addr::UNSPECIFIED.into());
-    if peer.is_loopback() {
-        headers
-            .get("x-real-ip")
-            .and_then(|v| v.to_str().ok())
-            .and_then(|v| v.trim().parse().ok())
-            .or_else(|| {
-                headers
-                    .get("x-forwarded-for")
-                    .and_then(|v| v.to_str().ok())
-                    .and_then(|v| v.split(',').next())
-                    .and_then(|v| v.trim().parse().ok())
-            })
-            .unwrap_or(peer)
+    let peer = peer.unwrap_or(std::net::Ipv4Addr::UNSPECIFIED.into()).to_canonical();
+    let source = if peer.is_loopback() {
+        let forwarded = match headers.get("x-real-ip") {
+            Some(value) => value.to_str().ok(),
+            None => headers.get_all("x-forwarded-for").iter().last()
+                .and_then(|v| v.to_str().ok()).and_then(|v| v.rsplit(',').next()),
+        };
+        forwarded.and_then(|v| v.trim().parse().ok()).unwrap_or(peer)
     } else {
         peer
-    }
+    };
+    chain_panel::rules::normalize_client_ip(source)
 }
 
 fn client_ip_from_request(request: &Request) -> std::net::IpAddr {
@@ -188,12 +286,6 @@ async fn guard(State(app): State<App>, mut request: Request, next: Next) -> Resp
     let path = request.uri().path().to_string();
     let mut audit = None;
     let agent = path.starts_with("/api/agent/");
-    if path == "/api/federation/login" {
-        let session = app.sessions.lock().unwrap().get(&digest(&cookie(request.headers()))).cloned();
-        if session.and_then(|s| s.actor(&app.store.lock().unwrap().doc.operator_members, now())).is_some_and(|a| a.role != Role::Admin) {
-            return error(StatusCode::FORBIDDEN, "运营成员不能兑换管理员免密登录票据").into_response();
-        }
-    }
     if path.starts_with("/api/") && !agent {
         if request.method() != axum::http::Method::GET {
             if request
@@ -212,7 +304,7 @@ async fn guard(State(app): State<App>, mut request: Request, next: Next) -> Resp
                 let loopback = request
                     .extensions()
                     .get::<axum::extract::ConnectInfo<std::net::SocketAddr>>()
-                    .is_some_and(|c| c.0.ip().is_loopback());
+                    .is_some_and(|c| c.0.ip().to_canonical().is_loopback());
                 if !origin_matches(origin, request.headers(), loopback) {
                     return error(StatusCode::FORBIDDEN, "请求来源与控制台不匹配").into_response();
                 }
@@ -239,7 +331,10 @@ async fn guard(State(app): State<App>, mut request: Request, next: Next) -> Resp
             let token = cookie(request.headers());
             let hash = digest(&token);
             let session = app.sessions.lock().unwrap().get(&hash).cloned();
-            let session_actor = session.and_then(|session| session.actor(&app.store.lock().unwrap().doc.operator_members, now()));
+            let session_actor = session.and_then(|session| {
+                let store = app.store.lock().unwrap();
+                session.actor(&store.doc.operator_members, &store.doc.fleet.controller_hash, now())
+            });
             let interactive = session_actor.is_some();
             let actor = session_actor.or_else(|| machine_ok.then(|| Actor { id: "controller".into(), name: "已授权总控".into(), role: Role::Admin }));
             let Some(actor) = actor else {
@@ -258,14 +353,22 @@ async fn guard(State(app): State<App>, mut request: Request, next: Next) -> Resp
     }
     let mut response = next.run(request).await;
     if let Some((actor, method, path, slot)) = audit {
-        record_operator_audit(
+        if let Err(e) = record_operator_audit(
             &app,
             actor,
             method,
             path,
             slot.0.lock().unwrap().clone(),
             response.status().as_u16(),
-        );
+        ) {
+            let message = format!("请求已处理（HTTP {}），保存操作审计失败: {e:#}", response.status().as_u16());
+            eprintln!("{message}");
+            if let Err(log_error) = chain_panel::diagnostics::append(&app.token_file.parent().unwrap().join("diagnostics.log"), &message) {
+                eprintln!("写入审计诊断日志失败: {log_error:#}");
+            }
+            // The action has already run and its response may contain a one-time credential.
+            response.headers_mut().insert("x-chain-audit-error", HeaderValue::from_static("Failed to persist operator audit"));
+        }
     }
     response.headers_mut().insert(
         "x-content-type-options",
@@ -293,9 +396,9 @@ fn record_operator_audit(
     path: String,
     target: Option<String>,
     status: u16,
-) {
+) -> Result<()> {
     let mut store = app.store.lock().unwrap();
-    store.doc.operator_audit.push(OperatorAudit {
+    let audit = OperatorAudit {
         id: id(),
         at: now(),
         actor,
@@ -303,20 +406,17 @@ fn record_operator_audit(
         path,
         target,
         response_status: Some(status),
-    });
+    };
+    let tx = store.conn.transaction()?;
+    insert_operator_audit(&tx, &audit)?;
+    tx.execute("DELETE FROM operator_audit_log WHERE seq <= (SELECT seq FROM operator_audit_log ORDER BY seq DESC LIMIT 1 OFFSET ?1)", [MAX_OPERATOR_AUDIT])?;
+    tx.commit()?;
+    store.doc.operator_audit.push(audit);
     let excess = store.doc.operator_audit.len().saturating_sub(MAX_OPERATOR_AUDIT);
     if excess > 0 {
         store.doc.operator_audit.drain(..excess);
     }
-    if let Err(e) = store.save() {
-        eprintln!("记录操作审计失败: {e}");
-        if let Some(dir) = app.token_file.parent() {
-            let _ = chain_panel::diagnostics::append(
-                &dir.join("diagnostics.log"),
-                &format!("记录操作审计失败: {e}"),
-            );
-        }
-    }
+    Ok(())
 }
 fn cookie(headers: &HeaderMap) -> String {
     headers
@@ -347,56 +447,49 @@ async fn login(
         let member = app.store.lock().unwrap().doc.operator_members.iter()
             .find(|m| m.revoked_at == 0 && m.role != Role::Admin && equal(&hash, &m.token_hash))
             .map(|m| Actor { id: m.id.clone(), name: m.name.clone(), role: m.role });
-        if let Some(actor) = member { return Ok(member_session_response(&app, actor, false)); }
+        if let Some(actor) = member { return member_session_response(&app, actor, None); }
         app.auth.record_failure(&bucket);
         tokio::time::sleep(Duration::from_millis(400)).await;
         return Err(error(StatusCode::UNAUTHORIZED, "管理令牌不正确"));
     }
     {
         let mut store = app.store.lock().unwrap();
-        if chain_panel::security::second_factor(&mut store.doc.security, &input.code).is_err() {
+        let mut next = store.doc.clone();
+        if chain_panel::security::second_factor(&mut next.security, &input.code).is_err() {
             drop(store);
             app.auth.record_failure(&bucket);
             return Err(error(StatusCode::UNAUTHORIZED, "动态验证码或恢复码不正确"));
         }
-        store.save()?;
+        store.commit(next)?;
     }
-    Ok(session_response(&app))
+    member_session_response(&app, Actor::admin(), None)
 }
-fn session_response(app: &App) -> Response {
-    session_response_as(app, false)
-}
-fn session_response_as(app: &App, delegated: bool) -> Response {
-    let actor = if delegated { Actor { id: "controller".into(), name: "总控委托管理员".into(), role: Role::Admin } } else { Actor::admin() };
-    member_session_response(app, actor, delegated)
-}
-fn member_session_response(app: &App, actor: Actor, delegated: bool) -> Response {
+fn member_session_response(app: &App, actor: Actor, delegated_by: Option<String>) -> ApiResult<Response> {
     let token = secret();
+    let secure = app.secure_cookie || delegated_by.is_some();
     {
         let mut sessions = app.sessions.lock().unwrap();
         sessions.retain(|_, session| session.expires > now());
-        if sessions.len() >= 100
-            && let Some(oldest) = sessions
-                .iter()
+        if sessions.len() >= 100 {
+            let oldest = sessions.iter()
+                .filter(|(_, s)| actor.role == Role::Admin || s.actor.role != Role::Admin)
                 .min_by_key(|(_, s)| s.expires)
                 .map(|(k, _)| k.clone())
-        {
+                .context("成员会话已满，请稍后重试").context(StatusCode::TOO_MANY_REQUESTS)?;
             sessions.remove(&oldest);
-            app.delegated_sessions.lock().unwrap().remove(&oldest);
         }
-        sessions.insert(digest(&token), Session { expires: now() + 28800, actor });
-        if delegated { app.delegated_sessions.lock().unwrap().insert(digest(&token)); }
+        sessions.insert(digest(&token), Session { expires: now() + 28800, actor, delegated_by });
     }
     let mut response = Json(json!({"ok":true})).into_response();
     response.headers_mut().insert(
         "set-cookie",
         HeaderValue::from_str(&format!(
             "chain_session={token}; Path=/; HttpOnly; SameSite=Strict; Max-Age=28800{}",
-            if app.secure_cookie || delegated { "; Secure" } else { "" }
+            if secure { "; Secure" } else { "" }
         ))
         .unwrap(),
     );
-    response
+    Ok(response)
 }
 async fn logout(State(app): State<App>, headers: HeaderMap) -> Response {
     app.sessions
@@ -418,20 +511,16 @@ fn edit<T>(app: &App, f: impl FnOnce(&mut Document) -> Result<T>) -> ApiResult<T
             "正在发布或恢复配置，请等待完成",
         ));
     }
-    let previous = store.doc.clone();
-    match f(&mut store.doc).and_then(|v| {
-        store.save()?;
-        Ok(v)
-    }) {
-        Ok(v) => Ok(v),
-        Err(e) => {
-            store.doc = previous;
-            Err(e.into())
-        }
-    }
+    let mut next = store.doc.clone();
+    let result = f(&mut next)?;
+    store.commit(next)?;
+    Ok(result)
 }
-fn snapshot(doc: &Document) -> Value {
-    let configs = compile(doc).ok();
+fn snapshot(store: &Store) -> Value {
+    let doc = &store.doc;
+    let compiled = store.compiled.get_or_init(|| compile(doc).map_err(|e| format!("{e:#}")));
+    let configs = compiled.as_ref().ok();
+    let at = now();
     let nodes:Vec<Value>=doc.nodes.iter().map(|n|json!({"id":n.id,"name":n.name,"host":n.host,"target":n.reality.target,"server_name":n.reality.server_name,
         "seen":n.seen,"online":now().saturating_sub(n.seen)<15,"report":n.report,"desired_revision":n.desired.as_ref().map(|d|&d.revision)})).collect();
     let lines: Vec<Value> = doc
@@ -471,7 +560,8 @@ fn snapshot(doc: &Document) -> Value {
         .subscriptions
         .iter()
         .map(|s| json!({"id":s.id,"name":s.name,"line_ids":s.line_ids,"created":s.created,
-            "policy":s.policy,"clients":&s.clients[..s.clients.len().min(32)],"rejected":s.rejected}))
+            "policy":s.policy,"clients":s.clients,"rejected":s.rejected,
+            "active_client_count":s.clients.iter().filter(|c| delivery_api::active_client(c, at)).count(),"total_client_count":s.clients.len()}))
         .collect();
     let legacy: Vec<_> = doc.legacy_configs.iter().chain(doc.applied_legacy_configs.iter().filter(|p| !doc.legacy_configs.iter().any(|draft| draft.id == p.id))).map(|p| json!({"id":p.id,"node_id":p.node_id,"name":p.name,"enabled":p.enabled,
         "pending_delete":!doc.legacy_configs.iter().any(|draft| draft.id == p.id),
@@ -479,10 +569,12 @@ fn snapshot(doc: &Document) -> Value {
         "published":doc.applied_legacy_configs.contains(p) && doc.nodes.iter().find(|n| n.id == p.node_id).is_some_and(|n|
             n.report.applied && n.desired.as_ref().is_some_and(|d| d.revision == n.report.revision
                 && configs.as_ref().and_then(|c| c.get(&p.node_id)) == Some(&d.config)))})).collect();
-    json!({"nodes":nodes,"externals":doc.externals,"lines":lines,"legacy_configs":legacy,"pending_imports":doc.pending_imports,"jobs":jobs,"checks":doc.checks,"busy":doc.busy(),"time":now(),"subscriptions":subscriptions,"security":security_api::summary(&doc.security),"alerts":delivery_api::alerts(doc),"customers":doc.customers,"customer_plans":chain_panel::plans::view(doc,now()),"payments":doc.payments,"rental_orders":doc.rental_orders,"payment_adjustments":doc.payment_adjustments,"renewal_contact":doc.renewal_contact,"resources":doc.resources.resources})
+    let mut value = json!({"nodes":nodes,"externals":doc.externals,"lines":lines,"legacy_configs":legacy,"pending_imports":doc.pending_imports,"jobs":jobs,"checks":doc.checks,"busy":doc.busy(),"time":at,"subscriptions":subscriptions,"security":security_api::summary(&doc.security),"alerts":delivery_api::alerts(doc),"customers":doc.customers,"customer_plans":chain_panel::plans::view(doc,at),"payments":doc.payments,"rental_orders":doc.rental_orders,"payment_adjustments":doc.payment_adjustments,"renewal_contact":doc.renewal_contact,"resources":doc.resources.resources});
+    if let Err(error) = compiled { value["compile_error"] = json!(error); }
+    value
 }
 async fn state(State(app): State<App>) -> Json<Value> {
-    let mut value = snapshot(&app.store.lock().unwrap().doc);
+    let mut value = snapshot(&app.store.lock().unwrap());
     let id = chain_panel::local_agent::node_id(app.token_file.parent().unwrap());
     value["local_node_id"] = json!(id.filter(|id| {
         value["nodes"]
@@ -506,8 +598,7 @@ async fn state(State(app): State<App>) -> Json<Value> {
         .map(|manifest| json!({"xray":manifest["xray"],"mihomo":manifest["mihomo"],
             "xray_channel":manifest["xray_channel"],"xray_prerelease":manifest["xray_prerelease"]}))
         .unwrap_or(Value::Null);
-    value["maintenance"] = json!(cfg!(target_os = "linux")
-        && std::path::Path::new("/run/chain-maintenance/control.sock").exists());
+    value["maintenance"] = json!(cfg!(target_os = "linux") && fleet_api::maintenance_installed());
     value["maintenance_actions"] = if value["maintenance"] == true {
         json!(["upgrade", "upgrade-xray-latest", "restart-all", "restart-panel", "restart-agent", "network-tune"])
     } else { json!([]) };
@@ -846,8 +937,6 @@ struct LineInput {
     kind: Kind,
     hops: Vec<HopInput>,
     #[serde(default)]
-    external_id: Option<String>,
-    #[serde(default)]
     chain: Vec<String>,
     #[serde(default = "yes")]
     enabled: bool,
@@ -954,18 +1043,12 @@ fn put_line(d: &mut Document, input: LineInput) -> Result<Line> {
         if access.method.is_empty() { access.method = old.method.clone(); }
     }
     chain_panel::access::fill_credentials(&mut access);
-    let mut chain = input.chain;
-    if chain.is_empty()
-        && let Some(ext) = input.external_id.filter(|s| !s.is_empty())
-    {
-        chain.push(format!("external:{ext}"));
-    }
     let line = Line {
         id: line_id.clone(),
         name: input.name,
         kind: input.kind,
         hops,
-        chain,
+        chain: input.chain,
         enabled: input.enabled,
         access,
         limits: input
@@ -1182,6 +1265,10 @@ async fn publish(State(app): State<App>, Extension(actor): Extension<Actor>) -> 
         let configs = compile(d)?;
         let affected = changed(d, &configs);
         for node in d.nodes.iter().filter(|n| affected.contains(&n.id)) {
+            if configs[&node.id]["_chain"].as_array().is_some_and(|lines| lines.iter()
+                .any(|line| !line["access_policy"]["policy"]["max_client_ips"].is_null())) {
+                sharing_api::require_client_ip_limit(node)?;
+            }
             if node.seen > 0
                 && configs[&node.id]["_chain"]
                     .as_array()
@@ -1264,25 +1351,41 @@ async fn publish(State(app): State<App>, Extension(actor): Extension<Actor>) -> 
 }
 fn log_event(app: &App, id: &str, message: String) {
     let mut s = app.store.lock().unwrap();
-    if let Some(j) = s.doc.jobs.iter_mut().find(|j| j.id == id) {
-        j.events.push(Event { at: now(), message });
-    }
+    let Some(index) = s.doc.jobs.iter().position(|j| j.id == id) else { return };
+    s.doc.jobs[index].events.push(Event { at: now(), message });
     if let Err(e) = s.save() {
-        eprintln!("记录发布事件失败: {e}");
-        let _ = chain_panel::diagnostics::append(&app.token_file.parent().unwrap().join("diagnostics.log"), &format!("记录发布事件失败: {e}"));
+        s.doc.jobs[index].events.pop();
+        publish_storage_error(app, &mut s.doc.jobs[index], format!("记录发布事件失败: {e:#}"));
     }
+}
+fn publish_storage_error(app: &App, job: &mut Job, message: String) {
+    eprintln!("{message}");
+    if let Err(e) = chain_panel::diagnostics::append(&app.token_file.parent().unwrap().join("diagnostics.log"), &message) {
+        eprintln!("写入发布诊断日志失败: {e:#}");
+    }
+    job.events.push(Event { at: now(), message });
+}
+fn finish_job(job: &mut Job, outcome: &str, message: String) {
+    job.state = outcome.into();
+    if outcome != "degraded" { job.before.clear(); }
+    job.target.clear();
+    job.lines.clear();
+    job.nodes.clear();
+    job.externals.clear();
+    job.legacy_configs.clear();
+    job.events.push(Event { at: now(), message });
 }
 async fn push(app: &App, node_id: &str, desired: Desired) -> Result<()> {
     {
         let mut s = app.store.lock().unwrap();
-        let node = s
-            .doc
+        let mut next = s.doc.clone();
+        let node = next
             .nodes
             .iter_mut()
             .find(|n| n.id == node_id)
             .context("节点已删除")?;
         node.desired = Some(desired.clone());
-        s.save()?;
+        s.commit(next)?;
     }
     let deadline = tokio::time::Instant::now() + Duration::from_secs(app.apply_timeout);
     loop {
@@ -1335,10 +1438,13 @@ async fn run_publish(app: App, job: Job, recovery: bool) {
         log_event(&app, &job.id, format!("发布未完成: {reason}；开始恢复"));
         {
             let mut s = app.store.lock().unwrap();
-            if let Some(j) = s.doc.jobs.iter_mut().find(|j| j.id == job.id) {
-                j.state = "rolling_back".into();
+            if let Some(index) = s.doc.jobs.iter().position(|j| j.id == job.id) {
+                let mut next = s.doc.clone();
+                next.jobs[index].state = "rolling_back".into();
+                if let Err(e) = s.commit(next) {
+                    publish_storage_error(&app, &mut s.doc.jobs[index], format!("保存恢复进度失败: {e:#}"));
+                }
             }
-            let _ = s.save();
         }
         let mut restored = true;
         for node in attempted.iter().rev() {
@@ -1367,27 +1473,20 @@ async fn run_publish(app: App, job: Job, recovery: bool) {
         "applied"
     };
     let mut s = app.store.lock().unwrap();
+    let mut next = s.doc.clone();
     if outcome == "applied" {
-        s.doc.applied_lines = job.lines;
-        s.doc.applied_nodes = job.nodes;
-        s.doc.applied_externals = job.externals;
-        s.doc.applied_legacy_configs = job.legacy_configs;
-        s.doc.checks.clear();
+        next.applied_lines = job.lines;
+        next.applied_nodes = job.nodes;
+        next.applied_externals = job.externals;
+        next.applied_legacy_configs = job.legacy_configs;
+        next.checks.clear();
     }
-    if let Some(j) = s.doc.jobs.iter_mut().find(|j| j.id == job.id) {
-        j.state = outcome.into();
-        j.events.push(Event {
-            at: now(),
-            message: if outcome == "applied" {
-                "配置已应用；请继续执行整链诊断".into()
-            } else {
-                format!("发布结果: {outcome}")
-            },
-        });
-    }
-    if let Err(e) = s.save() {
-        eprintln!("保存发布结果失败: {e}");
-        let _ = chain_panel::diagnostics::append(&app.token_file.parent().unwrap().join("diagnostics.log"), &format!("保存发布结果失败: {e}"));
+    if let Some(index) = next.jobs.iter().position(|j| j.id == job.id) {
+        let message = if outcome == "applied" { "配置已应用；请继续执行整链诊断".into() } else { format!("发布结果: {outcome}") };
+        finish_job(&mut next.jobs[index], outcome, message);
+        if let Err(e) = s.commit(next) {
+            publish_storage_error(&app, &mut s.doc.jobs[index], format!("保存发布结果失败: {e:#}"));
+        }
     }
 }
 fn reporting_node(doc: &Document, id: &str, headers: &HeaderMap) -> ApiResult<usize> {
@@ -1474,7 +1573,9 @@ fn record_report(app: &App, id: String, headers: HeaderMap, mut report: Report, 
     let n = &mut s.doc.nodes[node];
     report.error = report.error.chars().take(2000).collect();
     report.revision = report.revision.chars().take(180).collect();
-    let mut persist = if let Some(session) = session {
+    let compile_changed = report.revision != n.report.revision || report.applied != n.report.applied || report.running != n.report.running
+        || ["listening_ports", "ephemeral_port_range"].iter().any(|key| report.system.get(*key) != n.report.system.get(*key));
+    let persist = if let Some(session) = session {
         if !report.traffic.is_empty() { return Err(error(StatusCode::BAD_REQUEST, "请通过流量分页上报统计")); }
         let mut uploads = app.traffic_uploads.lock().unwrap();
         let slot = uploads.entry(id).or_insert_with(|| Incoming::new(session));
@@ -1490,7 +1591,8 @@ fn record_report(app: &App, id: String, headers: HeaderMap, mut report: Report, 
     n.report = report;
     n.seen = now();
     let desired = n.desired.clone();
-    if let Some(job) = s.doc.jobs.last().filter(|j| j.state == "degraded").cloned() {
+    if compile_changed { s.compiled.take(); }
+    if let Some(job) = s.doc.jobs.last().filter(|j| j.state == "degraded") {
         let restored = job.before.iter().all(|(id, old)| {
             s.doc
                 .nodes
@@ -1510,13 +1612,13 @@ fn record_report(app: &App, id: String, headers: HeaderMap, mut report: Report, 
                 .unwrap_or(false)
         });
         if restored {
-            let j = s.doc.jobs.last_mut().unwrap();
-            j.state = "rolled_back".into();
-            j.events.push(Event {
-                at: now(),
-                message: "离线节点已重新连接，全部恢复配置均已确认".into(),
-            });
-            persist = true;
+            let mut next = s.doc.clone();
+            finish_job(next.jobs.last_mut().unwrap(), "rolled_back", "离线节点已重新连接，全部恢复配置均已确认".into());
+            if let Err(e) = s.commit(next) {
+                publish_storage_error(app, s.doc.jobs.last_mut().unwrap(), format!("保存发布结果失败: {e:#}"));
+                return Err(e.into());
+            }
+            return Ok(Json(desired));
         }
     }
     // Heartbeats stay in memory; only version/result changes require a database write.
@@ -1539,13 +1641,7 @@ async fn diagnose(
         if s.doc.busy() {
             return Err(error(StatusCode::CONFLICT, "发布期间不能进行诊断"));
         }
-        Document {
-            nodes: s.doc.applied_nodes.clone(),
-            lines: s.doc.applied_lines.clone(),
-            externals: s.doc.applied_externals.clone(),
-            legacy_configs: s.doc.applied_legacy_configs.clone(),
-            ..Default::default()
-        }
+        s.doc.applied_view()
     };
     let line = doc
         .lines
@@ -1606,6 +1702,151 @@ async fn web_asset(uri: Uri) -> Response {
 #[cfg(test)]
 mod web_tests {
     use super::*;
+
+    #[test]
+    fn client_ip_uses_the_same_prefix_for_trusted_headers_and_direct_peers() {
+        let mut headers = HeaderMap::new();
+        headers.insert("x-real-ip", "2606:4700:a:b::1111".parse().unwrap());
+        let forwarded = client_ip(&headers, Some("::ffff:127.0.0.1".parse().unwrap()));
+        let direct = client_ip(&HeaderMap::new(), Some("2606:4700:a:b::2222".parse().unwrap()));
+        assert_eq!(forwarded, direct);
+        assert_eq!(direct.to_string(), "2606:4700:a:b::");
+        assert_eq!(client_ip(&headers, Some("::ffff:1.1.1.1".parse().unwrap())).to_string(), "1.1.1.1");
+        headers.remove("x-real-ip");
+        headers.append("x-forwarded-for", "192.0.2.3".parse().unwrap());
+        headers.append("x-forwarded-for", "192.0.2.4, 2606:4700:a:b::3333".parse().unwrap());
+        assert_eq!(client_ip(&headers, Some("::ffff:127.0.0.1".parse().unwrap())), direct);
+    }
+
+    #[test]
+    fn batch3_legacy_database_migrates_atomically_and_audit_writes_only_its_table() {
+        use chain_panel::resources::{Ledger, Resource};
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("panel.db");
+        let mut old = Document::default();
+        let at = now();
+        old.subscriptions.push(serde_json::from_value(json!({"id":"s","token_hash":"token","name":"订阅","created":at,"line_ids":[],
+            "clients":[{"key":"hwid:h","ip":"192.0.2.1","user_agent":"app","last_seen":at,"first_seen":at,"pulls":7}],
+            "rejected":[{"at":at,"ip":"192.0.2.2","user_agent":"x","reason":"denied"}]})).unwrap());
+        let key = "plan:test";
+        old.customer_plans.push(chain_panel::plans::Plan { id:"test".into(), name:"套餐".into(), customer_id:"c".into(), monthly_gib:1.0, members:vec![] });
+        old.resources.resources.push(Resource { id:key.into(), ..Default::default() });
+        old.resources.ledgers.insert(key.into(), Ledger {cycle:10, ..Default::default()});
+        old.customer_ledgers.insert(key.into(), Ledger {cycle:20, ..Default::default()});
+        for i in 0..=MAX_OPERATOR_AUDIT {
+            old.operator_audit.push(OperatorAudit { id:i.to_string(), at, actor:Actor::admin(), method:"POST".into(),
+                path:"/api/preview".into(), target:None, response_status:Some(200) });
+        }
+        let body = serde_json::to_string(&old).unwrap();
+        {
+            let legacy = Connection::open(&path).unwrap();
+            legacy.execute_batch("CREATE TABLE state(id INTEGER PRIMARY KEY,body TEXT NOT NULL)").unwrap();
+            legacy.execute("INSERT INTO state VALUES(1,?1)", [&body]).unwrap();
+        }
+        let conn = open_panel_database(&path).unwrap();
+        conn.execute_batch("CREATE TRIGGER fail_migration BEFORE INSERT ON resource_ledgers BEGIN SELECT RAISE(ABORT,'migration failed'); END").unwrap();
+        assert!(load_document(&conn).is_err());
+        assert_eq!(conn.query_row("SELECT body FROM state", [], |r| r.get::<_,String>(0)).unwrap(), body);
+        assert_eq!(conn.query_row("SELECT count(*) FROM subscription_runtime", [], |r| r.get::<_,usize>(0)).unwrap(), 0);
+        conn.execute_batch("DROP TRIGGER fail_migration").unwrap();
+        let doc = load_document(&conn).unwrap();
+        assert_eq!(doc.subscriptions, old.subscriptions);
+        assert_eq!((doc.resources.ledgers[key].cycle, doc.customer_ledgers[key].cycle), (10,20));
+        assert_eq!((doc.operator_audit.len(), doc.operator_audit[0].id.as_str()), (MAX_OPERATOR_AUDIT,"1"));
+        let main: Document = serde_json::from_str(&conn.query_row("SELECT body FROM state", [], |r| r.get::<_,String>(0)).unwrap()).unwrap();
+        assert!(main.operator_audit.is_empty() && main.customer_ledgers.is_empty() && main.resources.ledgers.is_empty());
+        assert!(main.subscriptions[0].clients.is_empty() && main.subscriptions[0].rejected.is_empty());
+        conn.execute_batch("CREATE TRIGGER protect_config BEFORE UPDATE ON state BEGIN SELECT RAISE(ABORT,'audit rewrote config'); END").unwrap();
+        let app = fleet_api::tests::app(dir.path());
+        *app.store.lock().unwrap() = Store {conn, doc, compiled:Default::default()};
+        let audit = || record_operator_audit(&app, Actor::admin(), "POST".into(), "/api/preview".into(), None, 200);
+        audit().unwrap();
+        app.store.lock().unwrap().conn.execute_batch("CREATE TRIGGER fail_trim BEFORE DELETE ON operator_audit_log BEGIN SELECT RAISE(ABORT,'trim failed'); END").unwrap();
+        assert!(audit().is_err());
+        let mut store = app.store.lock().unwrap();
+        let restored = load_document(&store.conn).unwrap();
+        assert_eq!(restored.operator_audit[0].id, "2");
+        assert_eq!(restored.operator_audit.len(), MAX_OPERATOR_AUDIT);
+        assert_eq!(serde_json::to_value(&restored).unwrap(), serde_json::to_value(&store.doc).unwrap());
+        let backup = dir.path().join("backup.db");
+        store.conn.execute("VACUUM INTO ?1", [backup.to_str().unwrap()]).unwrap();
+        assert_eq!(serde_json::to_value(load_document(&Connection::open(backup).unwrap()).unwrap()).unwrap(), serde_json::to_value(restored).unwrap());
+        store.conn.execute_batch("DROP TRIGGER protect_config").unwrap();
+        store.doc.subscriptions.clear();
+        store.doc.customer_plans.clear();
+        store.doc.resources.resources.clear();
+        store.doc.customer_ledgers.clear();
+        store.doc.resources.ledgers.clear();
+        store.save().unwrap();
+        assert_eq!(store.conn.query_row("SELECT (SELECT count(*) FROM subscription_runtime)+(SELECT count(*) FROM resource_ledgers)", [], |r| r.get::<_,usize>(0)).unwrap(), 0);
+    }
+
+    #[tokio::test]
+    async fn batch3_publish_commit_failure_keeps_applied_snapshot_and_recovery_data() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = fleet_api::tests::app(dir.path());
+        let mut doc = rental_public::tests::document();
+        let old = doc.applied_lines.clone();
+        doc.lines[0].name = "new".into();
+        let job = Job { id:id(), actor:None, state:"publishing".into(), started:now(), events:vec![], order:vec![],
+            before:BTreeMap::from([("server".into(),None)]), target:BTreeMap::from([("server".into(),Desired {revision:"new".into(),config:json!({})})]),
+            lines:doc.lines.clone(), nodes:doc.nodes.clone(), externals:vec![], legacy_configs:vec![] };
+        doc.jobs.push(job.clone());
+        {
+            let mut store = app.store.lock().unwrap();
+            store.commit(doc).unwrap();
+            store.conn.execute_batch("PRAGMA query_only=ON").unwrap();
+        }
+        run_publish(app.clone(), job.clone(), false).await;
+        {
+            let store = app.store.lock().unwrap();
+            assert_eq!(store.doc.applied_lines, old);
+            assert_eq!(store.doc.jobs[0].state, "publishing");
+            assert!(!store.doc.jobs[0].before.is_empty() && !store.doc.jobs[0].target.is_empty());
+            assert!(store.doc.jobs[0].events.last().unwrap().message.contains("保存发布结果失败"));
+            assert_eq!(load_document(&store.conn).unwrap().applied_lines, old);
+            store.conn.execute_batch("PRAGMA query_only=OFF").unwrap();
+        }
+        run_publish(app.clone(), job.clone(), false).await;
+        let store = app.store.lock().unwrap();
+        let saved = load_document(&store.conn).unwrap();
+        assert_eq!(saved.applied_lines, job.lines);
+        let done = &saved.jobs[0];
+        assert_eq!(done.state, "applied");
+        assert!(done.before.is_empty() && done.target.is_empty() && done.lines.is_empty() && done.nodes.is_empty());
+        let mut recovered = job;
+        finish_job(&mut recovered, "degraded", "等待恢复".into());
+        assert!(!recovered.before.is_empty() && recovered.target.is_empty());
+        finish_job(&mut recovered, "rolled_back", "已恢复".into());
+        assert!(recovered.before.is_empty());
+    }
+
+    #[test]
+    fn batch3_state_reuses_compilation_and_invalidates_on_draft_or_port_changes() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = fleet_api::tests::app(dir.path());
+        let node = rental_public::tests::document().nodes.remove(0);
+        edit(&app, |doc| { doc.nodes.push(node); Ok(()) }).unwrap();
+        {
+            let store = app.store.lock().unwrap();
+            assert!(snapshot(&store).get("compile_error").is_none());
+            assert!(store.compiled.get().unwrap().is_ok());
+        }
+        edit(&app, |doc| {doc.nodes[0].report.system = json!({"listening_ports":"invalid"}); Ok(())}).unwrap();
+        {
+            let store = app.store.lock().unwrap();
+            assert!(store.compiled.get().is_none());
+            assert!(snapshot(&store)["compile_error"].as_str().unwrap().contains("监听端口"));
+        }
+        let mut headers = HeaderMap::new();
+        headers.insert("authorization", "Bearer fixture".parse().unwrap());
+        app.store.lock().unwrap().doc.nodes[0].token_hash = digest("fixture");
+        let response = record_report(&app, "server".into(), headers, Report { system: json!({"listening_ports":[]}), ..Default::default() }, Some(uuid::Uuid::new_v4())).unwrap();
+        assert!(response.0.is_none());
+        let store = app.store.lock().unwrap();
+        assert!(store.compiled.get().is_none());
+        assert!(snapshot(&store).get("compile_error").is_none());
+    }
 
     #[test]
     fn reality_default_port_and_publication_cannot_silently_fall_back() {
@@ -1740,18 +1981,21 @@ mod web_tests {
             config: json!({"inbounds":[{"port":12345,"protocol":"shadowsocks","settings":{"password":"must-stay-private"}}],
                 "outbounds":[{"protocol":"freedom"}]}),
         };
-        let mut doc = Document {
+        let doc = Document {
             nodes: vec![node],
             legacy_configs: vec![profile.clone()],
             ..Default::default()
         };
+        let mut store = Store { conn: Connection::open_in_memory().unwrap(), doc, compiled: Default::default() };
+        let doc = &store.doc;
         let configs = compile(&doc).unwrap();
         assert!(changed(&doc, &configs).contains(&profile.node_id));
-        let summary = snapshot(&doc);
+        let summary = snapshot(&store);
         assert!(!summary.to_string().contains("must-stay-private"));
         assert_eq!(summary["legacy_configs"][0]["published"], false);
-        doc.applied_legacy_configs = vec![profile];
-        assert_eq!(snapshot(&doc)["legacy_configs"][0]["published"], false);
+        store.doc.applied_legacy_configs = vec![profile];
+        assert_eq!(snapshot(&store)["legacy_configs"][0]["published"], false);
+        let doc = &mut store.doc;
         doc.nodes[0].desired = Some(Desired {
             revision: "applied".into(),
             config: configs[&doc.nodes[0].id].clone(),
@@ -1759,19 +2003,21 @@ mod web_tests {
         doc.nodes[0].report.revision = "applied".into();
         doc.nodes[0].report.applied = true;
         doc.nodes[0].report.running = true;
-        assert_eq!(snapshot(&doc)["legacy_configs"][0]["published"], true);
-        assert_eq!(publication_preview(&doc).unwrap()["affected_legacy_configs"], json!([]));
-        doc.legacy_configs[0].config["inbounds"][0]["port"] = json!(12346);
-        assert_eq!(publication_preview(&doc).unwrap()["affected_legacy_configs"], json!(["imported"]));
-        doc.legacy_configs.clear();
-        assert!(changed(&doc, &compile(&doc).unwrap()).contains(&doc.nodes[0].id));
-        let summary = snapshot(&doc);
+        store.compiled.take();
+        assert_eq!(snapshot(&store)["legacy_configs"][0]["published"], true);
+        assert_eq!(publication_preview(&store.doc).unwrap()["affected_legacy_configs"], json!([]));
+        store.doc.legacy_configs[0].config["inbounds"][0]["port"] = json!(12346);
+        assert_eq!(publication_preview(&store.doc).unwrap()["affected_legacy_configs"], json!(["imported"]));
+        store.doc.legacy_configs.clear();
+        store.compiled.take();
+        assert!(changed(&store.doc, &compile(&store.doc).unwrap()).contains(&store.doc.nodes[0].id));
+        let summary = snapshot(&store);
         assert_eq!(summary["legacy_configs"][0]["pending_delete"], true);
         assert_eq!(summary["legacy_configs"][0]["published"], false);
         assert!(!summary.to_string().contains("must-stay-private"));
-        assert_eq!(publication_preview(&doc).unwrap()["affected_legacy_configs"], json!(["imported"]));
-        doc.applied_legacy_configs.clear();
-        assert_eq!(snapshot(&doc)["legacy_configs"], json!([]));
+        assert_eq!(publication_preview(&store.doc).unwrap()["affected_legacy_configs"], json!(["imported"]));
+        store.doc.applied_legacy_configs.clear();
+        assert_eq!(snapshot(&store)["legacy_configs"], json!([]));
     }
 
     #[tokio::test]
@@ -1824,21 +2070,14 @@ async fn run() -> Result<()> {
     let token = std::fs::read_to_string(&token_file)?;
     ensure!(token.trim().len() >= 32, "管理令牌至少需要 32 个字符");
     let conn = open_panel_database(&dir.join("panel.db"))?;
-    let mut doc: Document = match conn.query_row("SELECT body FROM state WHERE id=1", [], |r| {
-        r.get::<_, String>(0)
-    }) {
-        Ok(v) => serde_json::from_str(&v)?,
-        Err(rusqlite::Error::QueryReturnedNoRows) => Document::default(),
-        Err(e) => return Err(e.into()),
-    };
+    let mut doc = load_document(&conn)?;
     chain_panel::rules::seed_presets(&mut doc.rule_sources);
     let app = App {
         traffic_uploads: Default::default(),
         diagnostics: Arc::new(diagnostics_api::Broker::default()),
-        store: Arc::new(Mutex::new(Store { conn, doc })),
+        store: Arc::new(Mutex::new(Store { conn, doc, compiled: Default::default() })),
         sessions: Arc::new(Mutex::new(HashMap::new())),
         tickets: Arc::new(Mutex::new(HashMap::new())),
-        delegated_sessions: Arc::new(Mutex::new(BTreeSet::new())),
         admin_hash: Arc::new(Mutex::new(digest(token.trim()))),
         token_file: token_file.clone(),
         auth: Arc::new(chain_panel::security::AuthState::default()),
@@ -1906,6 +2145,7 @@ async fn run() -> Result<()> {
         .route("/api/security/members", get(security_api::members).post(security_api::create_member))
         .route("/api/security/members/{id}/revoke", post(security_api::revoke_member))
         .route("/api/security/audit", get(security_api::audit))
+        .route("/api/security/sessions/{id}", delete(security_api::kick_session))
         .route("/api/customers", post(rental_api::save_customer))
         .route("/api/customers/{id}", delete(rental_api::delete_customer))
         .route("/api/rentals/renew", post(rental_api::renew))
@@ -1950,7 +2190,9 @@ async fn run() -> Result<()> {
         .route("/api/lines/{id}/probe", post(diagnose))
         .route("/api/lines/{id}/export", get(delivery_api::export))
         .route("/api/subscriptions", post(delivery_api::subscribe))
-        .route("/api/subscriptions/{id}", post(delivery_api::update_subscription).delete(delivery_api::revoke))
+        .route("/api/subscriptions/{id}", post(delivery_api::update_subscription).put(delivery_api::update_subscription).delete(delivery_api::revoke))
+        .route("/api/subscriptions/{id}/unbind-client", post(delivery_api::unbind_client))
+        .route("/api/subscriptions/{id}/rotate", post(delivery_api::rotate_subscription))
         .route("/api/subscriptions/{id}/reset", post(delivery_api::reset_subscription_clients))
         .route("/subscription/{token}", get(delivery_api::subscription))
         .route("/api/preview", post(preview))
@@ -2022,7 +2264,7 @@ fn flush_traffic_if_dirty(app: &App) {
     if !app.traffic_uploads.lock().unwrap().values().any(|u| u.dirty) {
         return;
     }
-    let s = app.store.lock().unwrap();
+    let mut s = app.store.lock().unwrap();
     let mut uploads = app.traffic_uploads.lock().unwrap();
     if !uploads.values().any(|u| u.dirty) {
         return;

@@ -677,6 +677,13 @@ pub fn fixture_xray(args: &Options) -> Result<()> {
                 outbound["settings"]["finalRules"].as_array_mut().context("规则无效")?.insert(0,json!({"action":"allow","network":"tcp,udp","ip":["127.0.0.1"],"port":ports}));
             }
         }
+        if let Some(rules) = value["routing"]["rules"].as_array_mut() {
+            for rule in rules.iter_mut().filter(|r| r["outboundTag"] == "blocked") {
+                if let Some(ips) = rule["ip"].as_array_mut() {
+                    ips.retain(|ip| ip.as_str() != Some("127.0.0.0/8"));
+                }
+            }
+        }
         if let Some(cert) = std::env::var_os("SSL_CERT_FILE") {
             ensure!(
                 Path::new(&cert).canonicalize()?.starts_with(&root),

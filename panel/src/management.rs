@@ -299,8 +299,9 @@ pub fn machine_route(method: &str, path: &str) -> bool {
         ("GET" | "POST", ["api", "resources" | "rules"]) => true,
         ("POST", ["api", "resources", "groups" | "candidates"]) => true,
         ("POST", ["api", "externals", "batch"]) => true,
-        ("DELETE", ["api", "resources", id]) => uuid::Uuid::parse_str(id).is_ok(),
+        ("DELETE", ["api", "resources" | "rules", id]) => uuid::Uuid::parse_str(id).is_ok(),
         ("GET" | "POST", ["api", "access", id]) => uuid::Uuid::parse_str(id).is_ok(),
+        ("POST", ["api", "access", id, "reset"]) => uuid::Uuid::parse_str(id).is_ok(),
         ("POST", ["api", "rules", id, "update" | "apply"]) => {
             uuid::Uuid::parse_str(id).is_ok() || crate::rules::presets().iter().any(|s| s.id == *id)
         }
@@ -366,14 +367,18 @@ mod tests {
             ("POST", "/api/resources/groups".into()), ("POST", "/api/resources/candidates".into()),
             ("DELETE", format!("/api/resources/{id}")), ("POST", "/api/externals/batch".into()),
             ("GET", "/api/rules".into()), ("POST", "/api/rules".into()),
+            ("DELETE", format!("/api/rules/{id}")),
             ("POST", format!("/api/rules/{id}/update")),
             ("POST", "/api/rules/preset-netflix/apply".into()),
             ("POST", "/api/rules/ai-openai/update".into()),
             ("GET", format!("/api/access/{id}")), ("POST", format!("/api/access/{id}")),
+            ("POST", format!("/api/access/{id}/reset")),
         ] { assert!(machine_route(method, &path), "{method} {path}"); }
         for (method, path) in [
             ("DELETE", "/api/resources/groups".into()), ("GET", "/api/access/invalid".into()),
+            ("POST", "/api/access/invalid/reset".into()), ("GET", format!("/api/access/{id}/reset")),
             ("POST", "/api/rules/unknown/apply".into()), ("POST", format!("/api/rules/{id}/delete")),
+            ("DELETE", "/api/rules/preset-netflix".into()), ("DELETE", "/api/rules/unknown".into()),
             ("POST", format!("/api/agent/{id}/resources")), ("POST", "/api/security/token".into()),
         ] { assert!(!machine_route(method, &path), "{method} {path}"); }
     }

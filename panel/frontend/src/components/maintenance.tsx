@@ -1,17 +1,13 @@
+import { safeStorage, requestId } from "../lib/utils";
 import { useCallback, useEffect, useState } from "react";
 import { ArrowUpCircle, CheckCircle2, Monitor, Moon, RefreshCw, SlidersHorizontal, Sun } from "lucide-react";
-import { api, ApiError } from "../api";
+import { api, ApiError, isAmbiguousError } from "../api";
 import type { PanelState } from "../types";
 import { usePreferences, workspaceModes, type ThemeSetting, type WorkspaceMode } from "../lib/preferences";
 import { Button } from "./ui/button";
 import { Card, CardContent, CardHeader, CardHeading, CardTitle, CardToolbar } from "./ui/card";
 import { InfoTip, Modal, Status, errorText, stamp } from "./shared";
-import {
-  coreDecisionId,
-  forgetFailedDecision,
-  requestId,
-  statuses,
-} from "./fleet-state";
+import { coreDecisionId, forgetFailedDecision, statuses } from "./fleet-state";
 import {
   NetworkTuning,
   type NetworkRequest,
@@ -39,14 +35,17 @@ type Task = {
 };
 
 const storageKey = "chain-maintenance-task";
+export const activeMaintenanceKey = "chain-local-maintenance-task";
 
 export function Maintenance({ state }: { state: PanelState }) {
   const { theme, setTheme, mode, setMode } = usePreferences();
   const [release, setRelease] = useState<Release>();
+  const [manualVersion, setManualVersion] = useState("");
+  const [paused, setPaused] = useState(false);
   const [checking, setChecking] = useState(false);
   const [error, setError] = useState("");
   const [connection, setConnection] = useState("");
-  const [taskId, setTaskId] = useState(() => localStorage.getItem(storageKey));
+  const [taskId, setTaskId] = useState(() => safeStorage.getItem(activeMaintenanceKey) || safeStorage.getItem(storageKey));
   const [task, setTask] = useState<Task>();
   const [submitting, setSubmitting] = useState(false);
   const [coreOpen, setCoreOpen] = useState(false);
@@ -63,11 +62,15 @@ export function Maintenance({ state }: { state: PanelState }) {
     rollback_safe?: boolean;
   }>();
 
-  const busy =
-    submitting ||
-    (!!taskId &&
-      (!task ||
-        ["queued", "running"].includes(task.state)));
+  const inProgress = !!taskId && (!task || ["submitting", "checking", "queued", "running"].includes(task.state));
+  const busy = submitting || (inProgress && !paused);
+  const needsQuery = inProgress || task?.state === "awaiting_verification";
+  useEffect(() => {
+    if (!taskId || !task) return;
+    if (needsQuery) safeStorage.setItem(activeMaintenanceKey, taskId);
+    else if (safeStorage.getItem(activeMaintenanceKey) === taskId) safeStorage.removeItem(activeMaintenanceKey);
+  }, [taskId, task, needsQuery]);
+
   const awaitingCore =
     task?.state === "awaiting_verification" ||
     Boolean(state.core_maintenance?.pending);
@@ -83,7 +86,7 @@ export function Maintenance({ state }: { state: PanelState }) {
       return;
     setTask(undefined);
     setTaskId(pending);
-    localStorage.setItem(storageKey, pending);
+    safeStorage.setItem(storageKey, pending);
   }, [state.core_maintenance?.pending, submitting, taskId, task]);
 
   const fetchRelease = useCallback(async () => {
@@ -104,64 +107,66 @@ export function Maintenance({ state }: { state: PanelState }) {
   }, [fetchRelease]);
 
   useEffect(() => {
-    if (
-      submitting ||
-      !taskId ||
-      (task &&
-        !["queued", "running", "awaiting_verification"].includes(task.state))
-    )
-      return;
-    let stopped = false;
+    if (submitting || paused || !taskId || !needsQuery) return;
+    const controller = new AbortController();
     let timer: ReturnType<typeof setTimeout>;
+    let failures = 0;
+    const deadline = Date.now() + 600_000;
     const poll = async () => {
       try {
         const result = await api<Task>(
-          `/federation/task?id=${encodeURIComponent(taskId)}`,
+          `/federation/task?id=${encodeURIComponent(taskId)}`, "GET", undefined,
+          AbortSignal.any([controller.signal, AbortSignal.timeout(15_000)]),
         );
-        if (stopped) return;
+        if (controller.signal.aborted) return;
+        if (result.state === "not_found") throw new Error("未找到原任务记录");
+        failures = 0;
         forgetFailedDecision(result);
         setConnection("");
-        setTask(
-          result.state === "not_found"
-            ? {
-                id: taskId,
-                state: "unknown",
-                error: "未找到原任务记录，请核对当前版本和服务状态后再操作。",
-              }
-            : result,
-        );
+        setTask(result);
+        if (!["queued", "running", "awaiting_verification"].includes(result.state)) return;
       } catch (e) {
-        if (!stopped)
-          setConnection(`暂时无法查询，恢复连接后继续查询原任务：${errorText(e)}`);
+        if (controller.signal.aborted) return;
+        failures++;
+        setConnection(`暂时无法查询，恢复连接后继续查询原任务：${errorText(e)}`);
       }
-      if (!stopped) timer = setTimeout(() => void poll(), 3000);
+      if (failures >= 40 || Date.now() >= deadline) {
+        setPaused(true);
+        setConnection((last) => `自动查询已暂停，可继续查询原任务。${last}`);
+        return;
+      }
+      timer = setTimeout(poll, 3000);
     };
     void poll();
     return () => {
-      stopped = true;
+      controller.abort();
       clearTimeout(timer);
     };
-  }, [taskId, task?.state, submitting]);
+  }, [taskId, needsQuery, submitting, paused]);
 
   async function submit(request: NonNullable<typeof confirm> | NetworkRequest) {
-    localStorage.setItem(storageKey, request.id);
+    safeStorage.setItem(storageKey, request.id);
+    safeStorage.setItem(activeMaintenanceKey, request.id);
+    setPaused(false);
+    setConnection("");
     setSubmitting(true);
-    setTask({ ...request, state: "queued" });
+    setTask({ ...request, state: "submitting" });
     setTaskId(request.id);
     setConfirm(undefined);
     setNetworkOpen(false);
     setCoreOpen(false);
+    setCoreChoice(initialCoreChoice);
     setError("");
     try {
-      const result = await api<Task>("/federation/task", "POST", request);
-      forgetFailedDecision(result);
-      localStorage.setItem(storageKey, result.id);
+      const result = await api<Task>("/federation/task", "POST", request, AbortSignal.timeout(30_000));
+      forgetFailedDecision(result, "task_id" in request ? request.task_id : undefined);
+      safeStorage.setItem(storageKey, result.id);
       setTaskId(result.id);
       setTask(result);
     } catch (e) {
       if (
         e instanceof ApiError &&
-        e.status === 409 &&
+        !isAmbiguousError(e) && e.status === 409 &&
         "task_id" in request &&
         request.task_id
       ) {
@@ -170,24 +175,27 @@ export function Maintenance({ state }: { state: PanelState }) {
             `/federation/task?id=${encodeURIComponent(request.task_id)}`,
           );
           if (original.state !== "not_found") {
-            localStorage.setItem(storageKey, original.id);
+            safeStorage.setItem(storageKey, original.id);
+            safeStorage.setItem(activeMaintenanceKey, original.id);
             setTaskId(original.id);
             setTask(original);
             setConnection("");
             return;
           }
-        } catch {
-          localStorage.setItem(storageKey, request.task_id);
+        } catch (lookupError) {
+          safeStorage.setItem(storageKey, request.task_id);
+          safeStorage.setItem(activeMaintenanceKey, request.task_id);
           setTaskId(request.task_id);
           setTask(undefined);
-          setConnection("提交结果尚未确认，正在查询原任务；不会重复执行。");
+          setConnection(`提交结果尚未确认，正在查询原任务：${errorText(lookupError)}`);
           return;
         }
       }
-      if (e instanceof ApiError && e.status >= 400 && e.status < 500) {
+      if (!isAmbiguousError(e)) {
         setTask({ ...request, state: "failed", error: errorText(e) });
       } else {
-        setConnection("提交结果尚未确认，正在查询原任务；不会重复执行。");
+        setTask({ ...request, state: "checking" });
+        setConnection(`提交结果尚未确认，正在查询原任务；不会重复执行。${errorText(e)}`);
       }
     } finally {
       setSubmitting(false);
@@ -195,10 +203,9 @@ export function Maintenance({ state }: { state: PanelState }) {
   }
 
   const supported = !!state.maintenance;
-  const upToDate =
-    !!release &&
-    state.version === release.version &&
-    (!state.local_node_id || state.agent_version === release.version);
+  const targetVersion = manualVersion.trim() || release?.version;
+  const upToDate = !!targetVersion && state.version === targetVersion &&
+    state.agent_version === targetVersion && state.nodes.some((n) => n.id === state.local_node_id && n.online);
   const historicalUpgrade = !!task && upgradeVersionReached(task, state);
   const TaskContainer = historicalUpgrade ? "details" : "div";
 
@@ -249,19 +256,19 @@ export function Maintenance({ state }: { state: PanelState }) {
                     ? "正在检查更新…"
                     : upToDate
                       ? "已是最新正式版"
-                      : release
-                        ? `可升级至 v${release.version}`
+                      : targetVersion
+                        ? `可升级至 v${targetVersion}`
                         : "暂时无法检查更新"}
                 </p>
               </div>
             </div>
             <Button
-              disabled={!supported || !release || checking || busy || upToDate}
+              disabled={!supported || !targetVersion || busy || upToDate}
               onClick={() =>
                 void submit({
                   id: requestId(),
                   action: "upgrade",
-                  version: release!.version,
+                  version: targetVersion,
                 })
               }
             >
@@ -270,6 +277,15 @@ export function Maintenance({ state }: { state: PanelState }) {
                 : "升级并重启"}
             </Button>
           </div>
+
+          <details className="details">
+            <summary>手动指定发行版本号</summary>
+            <label className="field mt-3">
+              <span>目标发行版本号</span>
+              <input className="select" value={manualVersion} placeholder="例如 0.2.84"
+                onChange={(e) => setManualVersion(e.target.value.replace(/^v/, ""))} />
+            </label>
+          </details>
 
           <dl
             aria-label="本机组件版本"
@@ -385,6 +401,15 @@ export function Maintenance({ state }: { state: PanelState }) {
             </p>
           )}
 
+          {!task && taskId && <p role="status" className="rounded-xl border border-border p-4 text-xs">
+            {paused ? "维护任务待核对" : "正在核对维护任务"} · {taskId}
+          </p>}
+          {paused && taskId && (
+            <div className="flex flex-wrap items-center gap-2 text-xs">
+              <span>任务 ID: {taskId}</span>
+              <Button variant="outline" size="sm" onClick={() => setPaused(false)}>继续查询</Button>
+            </div>
+          )}
           {task && (
             <TaskContainer
               role={historicalUpgrade ? undefined : "status"}
@@ -416,7 +441,7 @@ export function Maintenance({ state }: { state: PanelState }) {
                       onClick={() => {
                         setTask(undefined);
                         setTaskId(state.core_maintenance!.pending!);
-                        localStorage.setItem(
+                        safeStorage.setItem(
                           storageKey,
                           state.core_maintenance!.pending!,
                         );
@@ -553,7 +578,7 @@ export function Maintenance({ state }: { state: PanelState }) {
           {coreOpen && (
             <Modal
               title="更新本机代理内核"
-              close={() => setCoreOpen(false)}
+              close={() => { setCoreOpen(false); setCoreChoice(initialCoreChoice); }}
               submit={
                 !busy && coreChoice.version.trim()
                   ? `更新 ${coreChoice.core} ${coreChoice.version.trim()}`

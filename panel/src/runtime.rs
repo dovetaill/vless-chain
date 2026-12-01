@@ -429,7 +429,7 @@ impl ManagedXray {
         if let Some(saved) = x.saved_config()? { x.apply(&saved).await?; }
         Ok(x)
     }
-    pub fn running(&mut self) -> bool {
+    pub fn primary_running(&mut self) -> bool {
         for child in &mut self.legacy {
             if !matches!(child.as_mut().map(|c| c.try_wait()), Some(Ok(None))) {
                 return false;
@@ -438,22 +438,6 @@ impl ManagedXray {
         if self.gateway.as_ref().is_some_and(|g| !g.running()) {
             eprintln!("Runtime stopped: Gateway listener or policy task finished");
             return false;
-        }
-        if let Some(child) = &mut self.mihomo {
-            match child.try_wait() {
-                Ok(None) => {}
-                Ok(Some(status)) => {
-                    eprintln!("Runtime stopped: Mihomo exited with {status}");
-                    return false;
-                }
-                Err(error) => {
-                    eprintln!(
-                        "Runtime stopped: Mihomo status error={error} errno={:?}",
-                        error.raw_os_error()
-                    );
-                    return false;
-                }
-            }
         }
         let Some(child) = &mut self.child else {
             return false;
@@ -473,26 +457,36 @@ impl ManagedXray {
             }
         }
     }
+    fn cores_running(&mut self, needs_mihomo: bool) -> bool {
+        self.primary_running() && match &mut self.mihomo {
+            None => !needs_mihomo,
+            Some(child) => match child.try_wait() {
+                Ok(None) => true,
+                result => { eprintln!("Mihomo 已退出或无法读取进程状态: {result:?}"); false }
+            }
+        }
+    }
+    pub fn running(&mut self) -> bool {
+        self.cores_running(self.active.as_ref().is_some_and(|d| d.config.get("_mihomo").is_some()))
+    }
     fn xray_config(&self, config: &Value, specs: &[crate::gateway::Spec]) -> Result<Value> {
         let mut value = crate::gateway::xray_config(config);
         for spec in specs {
-            if matches!(spec.protocol, Protocol::Vless | Protocol::Hysteria2)
-                && spec.tls.mode == "auto"
-            {
+            if spec.protocol == Protocol::Vless && spec.tls.mode == "auto" {
                 let live = crate::website::core_cert_dir(&self.dir, &spec.tls.domain);
-                let inbound = value["inbounds"]
-                    .as_array_mut()
-                    .context("缺少入站配置")?
-                    .iter_mut()
-                    .find(|inbound| inbound["tag"] == format!("line-{}-in", spec.id))
-                    .context("TLS 入口配置不存在")?;
-                if spec.protocol == Protocol::Hysteria2 && inbound["protocol"] == "socks" {
-                    continue;
+                let main = format!("line-{}-in", spec.id);
+                let probe = format!("line-{}-probe-in", spec.id);
+                let mut found = false;
+                for inbound in value["inbounds"].as_array_mut().context("缺少入站配置")?.iter_mut()
+                    .filter(|i| i["tag"] == main || i["tag"] == probe) {
+                    found |= inbound["tag"] == main;
+                    inbound["streamSettings"]["tlsSettings"]["certificates"] = json!([{
+                        "certificateFile":live.join("fullchain.pem"),
+                        "keyFile":live.join("privkey.pem"),
+                        "ocspStapling":3600
+                    }]);
                 }
-                inbound["streamSettings"]["tlsSettings"]["certificates"] = json!([{
-                    "certificateFile":live.join("fullchain.pem"),
-                    "keyFile":live.join("privkey.pem")
-                }]);
+                ensure!(found, "TLS 入口配置不存在");
             }
         }
         Ok(value)
@@ -504,28 +498,44 @@ impl ManagedXray {
         for spec in specs.iter().filter(|s| {
             matches!(s.protocol, Protocol::Tuic | Protocol::Hysteria2) && s.tls.mode == "auto"
         }) {
-            // An upgrade may first restore a saved Xray Hysteria listener before the next publish.
-            if spec.protocol == Protocol::Hysteria2
-                && config["inbounds"].as_array().is_some_and(|inbounds| {
-                    inbounds.iter().any(|inbound| {
-                        inbound["tag"] == format!("line-{}-in", spec.id)
-                            && inbound["protocol"] == "hysteria"
-                    })
-                })
-            {
-                continue;
-            }
             let live = crate::website::core_cert_dir(&self.dir, &spec.tls.domain);
-            let listener = value["listeners"]
-                .as_array_mut()
-                .context("缺少 QUIC 入口")?
-                .iter_mut()
-                .find(|l| l["name"] == format!("line-{}-in", spec.id))
-                .context("缺少 QUIC 入口")?;
-            listener["certificate"] = json!(live.join("fullchain.pem"));
-            listener["private-key"] = json!(live.join("privkey.pem"));
+            let main = format!("line-{}-in", spec.id);
+            let probe = format!("line-{}-probe-in", spec.id);
+            let mut found = false;
+            for listener in value["listeners"].as_array_mut().context("缺少 QUIC 入口")?.iter_mut()
+                .filter(|l| l["name"] == main || l["name"] == probe) {
+                found |= listener["name"] == main;
+                listener["certificate"] = json!(live.join("fullchain.pem"));
+                listener["private-key"] = json!(live.join("privkey.pem"));
+            }
+            ensure!(found, "缺少 QUIC 入口");
         }
         Ok(Some(value))
+    }
+    pub async fn reload_core_certificate(&mut self) -> Result<()> {
+        use std::sync::atomic::Ordering;
+        if !self.traffic.core_cert_updated.swap(false, Ordering::AcqRel) {
+            return Ok(());
+        }
+        let result = async {
+            let Some(active) = &self.active else { return Ok(()) };
+            if active.config.get("_mihomo").is_none() { return Ok(()); }
+            let specs = crate::gateway::specs(&active.config)?;
+            let value = self.mihomo_config(&active.config, &specs)?.context("活动配置缺少 Mihomo")?;
+            let dir = self.dir.join("mihomo");
+            let candidate = tempfile::NamedTempFile::new_in(&dir)?;
+            std::fs::write(candidate.path(), serde_json::to_vec_pretty(&value)?)?;
+            validate_mihomo(&self.binary, candidate.path(), &dir).await?;
+            let path = dir.join("config.json");
+            candidate.as_file().sync_all()?;
+            candidate.persist(&path)?;
+            stop(&mut self.mihomo).await;
+            let child = self.mihomo.insert(spawn_core(
+                mihomo_command(&self.binary, &path, &dir), &dir.join("mihomo.log"), &value)?);
+            Self::wait_mihomo(child, &active.config).await
+        }.await;
+        if result.is_err() { self.traffic.core_cert_updated.store(true, Ordering::Release); }
+        result
     }
     async fn start_config(&mut self, config: &Value, specs: Vec<crate::gateway::Spec>) -> Result<()> {
         let path = self.dir.join("xray.json");
@@ -547,6 +557,7 @@ impl ManagedXray {
             self.legacy
                 .push(Some(spawn_core(command, &dir.join("xray.log"), &legacy_cfg)?));
         }
+        self.traffic.core_cert_updated.store(false, std::sync::atomic::Ordering::Release);
         if let Some(value) = self.mihomo_config(config, &specs)? {
             let dir = self.dir.join("mihomo");
             std::fs::create_dir_all(&dir)?;
@@ -558,26 +569,49 @@ impl ManagedXray {
                 &value,
             )?);
         }
-        // shortcut: Xray 26.3.27 samples REALITY targets for 5s; replace with a core readiness signal when available.
-        let reality = !self.legacy.is_empty()
-            || config["inbounds"].as_array().is_some_and(|inbounds| {
-                inbounds
-                    .iter()
-                    .any(|inbound| inbound["streamSettings"]["security"] == "reality")
-            });
-        tokio::time::sleep(if reality {
+        let inbounds = std::iter::once(&xray_cfg).chain(profiles.iter().map(|p| &p.config))
+            .flat_map(|cfg| cfg["inbounds"].as_array().into_iter().flatten());
+        let reality = inbounds.clone().any(|i| i["streamSettings"]["security"] == "reality");
+        let loopback = inbounds.filter_map(|i| {
+            let ip: std::net::IpAddr = i["listen"].as_str()?.parse().ok()?;
+            let port = u16::try_from(i["port"].as_u64()?).ok()?;
+            ip.is_loopback().then_some(std::net::SocketAddr::new(ip, port))
+        }).next();
+        // REALITY may spend five seconds sampling its target before exiting with an error.
+        let deadline = tokio::time::Instant::now() + if reality {
             Duration::from_secs(6)
         } else {
             Duration::from_millis(450)
-        })
-        .await;
-        if !self.running() {
-            let mut names = vec!["xray.log".to_owned(), "mihomo/mihomo.log".to_owned()];
+        };
+        let alive = loop {
+            if !self.cores_running(config.get("_mihomo").is_some()) {
+                break false;
+            }
+            let now = tokio::time::Instant::now();
+            if now >= deadline {
+                break true;
+            }
+            let next = deadline.min(now + Duration::from_millis(150));
+            if !reality && let Some(addr) = loopback
+                && matches!(tokio::time::timeout_at(next, TcpStream::connect(addr)).await, Ok(Ok(_)))
+            {
+                break self.cores_running(config.get("_mihomo").is_some());
+            }
+            tokio::time::sleep_until(next).await;
+        };
+        if !alive {
+            let mut names = vec!["xray.log".to_owned()];
+            if self.mihomo.is_some() {
+                names.push("mihomo/mihomo.log".into());
+            }
             names.extend(profiles.iter().map(|p| format!("legacy-{}/xray.log", p.id)));
             let logs: Vec<_> = names
                 .iter()
-                .filter_map(|name| {
-                    let log = std::fs::read_to_string(self.dir.join(name)).ok()?;
+                .map(|name| {
+                    let log = match std::fs::read_to_string(self.dir.join(name)) {
+                        Ok(log) => log,
+                        Err(e) => return format!("{name}: 读取失败：{e}"),
+                    };
                     let tail: String = log
                         .chars()
                         .rev()
@@ -586,22 +620,13 @@ impl ManagedXray {
                         .chars()
                         .rev()
                         .collect();
-                    Some(format!("{name}: {tail}"))
+                    format!("{name}: {tail}")
                 })
                 .collect();
             bail!("代理内核启动失败：{}", logs.join("\n"));
         }
-        if self.mihomo.is_some() {
-            let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
-            loop {
-                let child = self.mihomo.as_mut().unwrap();
-                ensure!(child.try_wait()?.is_none(), "Mihomo 在监听就绪前退出");
-                match Self::mihomo_listeners(child, config).await {
-                    Ok(()) => break,
-                    Err(error) if tokio::time::Instant::now() >= deadline => return Err(error),
-                    Err(_) => tokio::time::sleep(Duration::from_millis(100)).await,
-                }
-            }
+        if let Some(child) = self.mihomo.as_mut() {
+            Self::wait_mihomo(child, config).await?;
         }
         self.gateway = Some(
             crate::gateway::Gateway::start(
@@ -613,6 +638,17 @@ impl ManagedXray {
         );
         self.apply_ingress(config).await?;
         Ok(())
+    }
+    async fn wait_mihomo(child: &mut Child, config: &Value) -> Result<()> {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            ensure!(child.try_wait()?.is_none(), "Mihomo 在监听就绪前退出");
+            match Self::mihomo_listeners(child, config).await {
+                Ok(()) => return Ok(()),
+                Err(error) if tokio::time::Instant::now() >= deadline => return Err(error),
+                Err(_) => tokio::time::sleep(Duration::from_millis(100)).await,
+            }
+        }
     }
     async fn mihomo_listeners(child: &Child, config: &Value) -> Result<()> {
         let listeners = config["_mihomo"]["listeners"]
@@ -726,7 +762,7 @@ impl ManagedXray {
             ) && s.tls.mode == "auto"
         });
         if native_tls {
-            crate::website::prepare(&specs, &self.dir).await?;
+            crate::website::prepare(&specs, &self.dir, &self.traffic.core_cert_updated).await?;
         }
         let candidate = self.dir.join("candidate.json");
         atomic_write(
@@ -746,7 +782,7 @@ impl ManagedXray {
             result?;
         }
         if !native_tls {
-            crate::website::prepare(&specs, &self.dir).await?;
+            crate::website::prepare(&specs, &self.dir, &self.traffic.core_cert_updated).await?;
         }
         let old = self.active.clone();
         let old_specs = old
@@ -1060,6 +1096,67 @@ mod tests {
     use super::*;
 
     #[tokio::test]
+    async fn certificate_reload_retries_the_sidecar_and_preserves_the_primary_pid() -> Result<()> {
+        use std::sync::atomic::Ordering;
+        if std::env::var_os("CHAIN_MIHOMO_BIN").is_some() {
+            let status = Command::new(std::env::current_exe()?)
+                .args(["--exact", "runtime::tests::certificate_reload_retries_the_sidecar_and_preserves_the_primary_pid"])
+                .env_remove("CHAIN_MIHOMO_BIN").status().await?;
+            ensure!(status.success(), "隔离的证书重载用例失败");
+            return Ok(());
+        }
+        let root = tempfile::tempdir()?;
+        let bin = root.path().join("bin");
+        let dir = root.path().join("mihomo");
+        std::fs::create_dir(&bin)?;
+        std::fs::create_dir(&dir)?;
+        let stub = bin.join("mihomo");
+        std::fs::write(&stub, "#!/bin/sh\nif [ \"$5\" = -t ]; then test ! -e \"$4/fail-check\"; exit $?; fi\nexec sleep 60\n")?;
+        std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o700))?;
+        let mut managed = ManagedXray::new(bin.join("xray"), root.path().into())?;
+        let sleeper = || {
+            let mut cmd = Command::new("sleep");
+            cmd.arg("60").kill_on_drop(true);
+            spawn_owned(cmd)
+        };
+        managed.child = Some(sleeper()?);
+        managed.mihomo = Some(sleeper()?);
+        managed.active = Some(Desired { revision: "live".into(), config: json!({"_mihomo":{"listeners":[]}}) });
+        let main = managed.child.as_ref().unwrap().id();
+        let old = managed.mihomo.as_ref().unwrap().id();
+        let result = async {
+            managed.reload_core_certificate().await?;
+            ensure!(managed.mihomo.as_ref().unwrap().id() == old, "无续期时不应重启");
+            managed.traffic.core_cert_updated.store(true, Ordering::Release);
+            std::fs::write(dir.join("fail-check"), b"")?;
+            ensure!(managed.reload_core_certificate().await.is_err() && managed.running(), "预检失败须保留旧进程");
+            ensure!(managed.mihomo.as_ref().unwrap().id() == old, "预检期间侧车发生替换");
+            std::fs::remove_file(dir.join("fail-check"))?;
+            managed.reload_core_certificate().await?;
+            ensure!(managed.mihomo.as_ref().unwrap().id() != old && managed.running(), "重试未接管侧车");
+            ensure!(managed.child.as_ref().unwrap().id() == main, "证书续期中断了 Xray");
+            Ok::<_, anyhow::Error>(())
+        }.await;
+        managed.close().await?;
+        result
+    }
+
+    #[tokio::test]
+    async fn reality_startup_reports_a_crashed_child_before_the_sampling_window() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let binary = dir.path().join("fixture-xray");
+        std::fs::write(&binary, "#!/bin/sh\necho 'sample target failed' >&2\nexit 1\n")?;
+        std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o700))?;
+        let mut managed = ManagedXray::new(binary, dir.path().into())?;
+        let config = json!({"inbounds":[{"streamSettings":{"security":"reality"}}]});
+        let result = tokio::time::timeout(Duration::from_secs(3), managed.start_config(&config, vec![])).await;
+        managed.close().await?;
+        let error = result?.unwrap_err();
+        assert!(format!("{error:#}").contains("sample target failed"), "{error:#}");
+        Ok(())
+    }
+
+    #[tokio::test]
     #[ignore = "requires CHAIN_TEST_XRAY and isolated loopback ports"]
     async fn core_verification_uses_real_socks_udp_and_rejects_wrong_dns_answers() -> Result<()> {
         let binary = PathBuf::from(std::env::var("CHAIN_TEST_XRAY")?);
@@ -1365,7 +1462,7 @@ mod tests {
     }
 
     #[test]
-    fn automatic_hysteria_certificates_follow_saved_or_new_core_config() {
+    fn automatic_certificates_follow_the_core_terminating_tls() {
         let dir = tempfile::tempdir().unwrap();
         let runtime = ManagedXray {
             binary: "xray".into(),
@@ -1378,27 +1475,14 @@ mod tests {
             gateway: None,
         };
         let mut config = json!({
-            "inbounds":[{"tag":"line-test-in","protocol":"hysteria","streamSettings":{"security":"tls"}}],
+            "inbounds":[{"tag":"line-test-in","protocol":"socks"}],
             "_chain":[{"id":"test","port":20000,"backend":50000,"meter":{"port":20001,"backend":50001,"password":"test-secret"},"kind":"vless","protocol":"hysteria2","network":"udp","limits":{},"tls":{"mode":"auto","domain":"cert.example.com"}}],
-            "_mihomo":{"listeners":[],"proxies":[]}
+            "_mihomo":{"listeners":[{"name":"line-test-in","type":"hysteria2"},
+                {"name":"line-test-probe-in","type":"hysteria2"}],"proxies":[]}
         });
-        let specs = crate::gateway::specs(&config).unwrap();
         let cert = dir
             .path()
             .join("tls-live/cert.example.com/fullchain.pem");
-        let legacy = runtime.xray_config(&config, &specs).unwrap();
-        assert_eq!(
-            legacy["inbounds"][0]["streamSettings"]["tlsSettings"]["certificates"][0]["certificateFile"],
-            json!(cert)
-        );
-        assert!(
-            runtime.mihomo_config(&config, &specs).unwrap().unwrap()["listeners"]
-                .as_array()
-                .unwrap()
-                .is_empty()
-        );
-        config["inbounds"][0] = json!({"tag":"line-test-in","protocol":"socks"});
-        config["_mihomo"]["listeners"] = json!([{"name":"line-test-in","type":"hysteria2"}]);
         let specs = crate::gateway::specs(&config).unwrap();
         let current = runtime.xray_config(&config, &specs).unwrap();
         assert!(current["inbounds"][0].get("streamSettings").is_none());
@@ -1406,6 +1490,19 @@ mod tests {
             runtime.mihomo_config(&config, &specs).unwrap().unwrap()["listeners"][0]["certificate"],
             json!(cert)
         );
+        assert_eq!(
+            runtime.mihomo_config(&config, &specs).unwrap().unwrap()["listeners"][1]["certificate"],
+            json!(cert)
+        );
+        config["_chain"][0]["protocol"] = json!("vless");
+        config["inbounds"] = json!([{"tag":"line-test-in"},{"tag":"line-test-probe-in"}]);
+        let specs = crate::gateway::specs(&config).unwrap();
+        let native = runtime.xray_config(&config, &specs).unwrap();
+        for inbound in native["inbounds"].as_array().unwrap() {
+            let pair = &inbound["streamSettings"]["tlsSettings"]["certificates"][0];
+            assert_eq!(pair["certificateFile"], json!(cert));
+            assert_eq!(pair["ocspStapling"], 3600);
+        }
     }
 }
 

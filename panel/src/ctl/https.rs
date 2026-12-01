@@ -184,10 +184,29 @@ pub(crate) async fn check_http_challenge(
     }
     Ok(())
 }
+pub const CLOUDFLARE_FILE: &str = "/etc/chain-panel/cloudflare.ini";
+
+fn panel_credentials(manager: &Manager, supplied: Option<&std::path::Path>) -> Result<Option<std::path::PathBuf>> {
+    if let Some(path) = supplied { return Ok(Some(path.to_owned())); }
+    let path = manager.path(CLOUDFLARE_FILE);
+    ordinary(&path)?;
+    Ok(path.try_exists()?.then_some(path))
+}
+
+async fn obtain_panel(manager: &Manager, domain: &str, credentials: Option<&std::path::Path>) -> Result<bool> {
+    let config = manager.path("/etc/letsencrypt");
+    let name = format!("chain-panel-{domain}");
+    match credentials {
+        Some(path) => crate::acme::obtain_dns(&config, &name, domain, path).await,
+        None => crate::acme::obtain(&config, &name, domain, &manager.path("/var/lib/chain-acme")).await,
+    }
+}
+
 pub async fn activate(
     manager: &Manager,
     name: &str,
     port: u16,
+    supplied: Option<&std::path::Path>,
 ) -> Result<Option<String>> {
     let domain = nginx::domain(name)?;
     ensure!(manager.live(), "离线安装树不申请证书或操作 Nginx");
@@ -220,11 +239,14 @@ pub async fn activate(
         None
     };
     let webroot = manager.path("/var/lib/chain-acme");
-    ordinary(&webroot)?;
-    crate::acme::challenge_directory(&webroot.join(".well-known/acme-challenge"))?;
+    let credentials = panel_credentials(manager, supplied)?;
     let reusable = existing_certificate(manager, &domain);
+    if !reusable && credentials.is_some() {
+        obtain_panel(manager, &domain, credentials.as_deref()).await?;
+    }
     let result: Result<()> = async {
-        if !reusable {
+        if !reusable && credentials.is_none() {
+            crate::acme::challenge_directory(&webroot.join(".well-known/acme-challenge"))?;
             nginx::replace_owned(
                 &path,
                 previous.as_deref(),
@@ -244,13 +266,7 @@ pub async fn activate(
             .await;
             fs::remove_file(challenge)?;
             checked?;
-            crate::acme::obtain(
-                &manager.path("/etc/letsencrypt"),
-                &format!("chain-panel-{domain}"),
-                &domain,
-                &webroot,
-            )
-            .await?;
+            obtain_panel(manager, &domain, None).await?;
         }
         let original_site = site(manager, &domain, port, true);
         let mut final_site = original_site.clone();
@@ -356,17 +372,49 @@ pub async fn renewal(manager: &Manager, domain: &str) -> Result<()> {
     Ok(())
 }
 
+fn served_leaf<S: std::io::Read + std::io::Write + std::fmt::Debug>(domain: &str, socket: S) -> Result<Vec<u8>> {
+    use openssl::ssl::{Ssl, SslContext, SslMethod};
+    // Compare the exact SNI-selected leaf DER without sending an HTTP request.
+    let context = SslContext::builder(SslMethod::tls_client())?.build();
+    let mut ssl = Ssl::new(&context)?;
+    ssl.set_hostname(domain)?;
+    let stream = ssl.connect(socket).map_err(|e| anyhow::anyhow!("本机 Nginx TLS 握手失败（{domain}）: {e}"))?;
+    Ok(stream.ssl().peer_certificate().context("本机 Nginx 未提供叶证书")?.to_der()?)
+}
+
+async fn nginx_leaf(domain: &str) -> Result<Vec<u8>> {
+    let domain = domain.to_owned();
+    tokio::task::spawn_blocking(move || -> Result<_> {
+        let timeout = Duration::from_secs(2);
+        let socket = std::net::TcpStream::connect_timeout(&([127, 0, 0, 1], 443).into(), timeout)?;
+        socket.set_read_timeout(Some(timeout))?;
+        socket.set_write_timeout(Some(timeout))?;
+        served_leaf(&domain, socket)
+    }).await?
+}
+
+pub(super) async fn await_served_leaf(domain: &str, expected: &[u8]) -> Result<()> {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        let result = nginx_leaf(domain).await.and_then(|leaf| {
+            ensure!(leaf == expected, "本机 Nginx 仍在提供旧证书");
+            Ok(())
+        });
+        if result.is_ok() { break; }
+        if tokio::time::Instant::now() >= deadline {
+            return result.context("Nginx 重载后证书未生效，磁盘证书已保留");
+        }
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+    Ok(())
+}
+
 pub async fn renew_once(manager: &Manager, domain: &str) -> Result<()> {
     let domain = nginx::domain(domain)?;
     let config = manager.path("/etc/letsencrypt");
     let name = format!("chain-panel-{domain}");
-    let changed = crate::acme::obtain(
-        &config,
-        &name,
-        &domain,
-        &manager.path("/var/lib/chain-acme"),
-    )
-    .await?;
+    let credentials = panel_credentials(manager, None)?;
+    let changed = obtain_panel(manager, &domain, credentials.as_deref()).await?;
     let path = nginx::site_directory(&nginx::main_path(manager))?.join("chain-panel.conf");
     let before = fs::read_to_string(&path)?;
     ensure!(before.starts_with(OWNER), "续期站点归属不匹配");
@@ -383,15 +431,25 @@ pub async fn renew_once(manager: &Manager, domain: &str) -> Result<()> {
         text
     };
     let after = replace(&before);
+    let expected = if manager.live() {
+        Some(openssl::x509::X509::from_pem(&fs::read(new.join("fullchain.pem"))?)?.to_der()?)
+    } else { None };
+    let reload = changed || after != before || match &expected {
+        Some(leaf) => nginx_leaf(&domain).await.map_or(true, |served| served != *leaf),
+        None => false,
+    };
     if after != before {
         nginx::replace_owned(&path, Some(&before), &after, OWNER)?;
     }
-    if changed || after != before {
+    if reload {
         if let Err(error) = nginx::reload(manager).await {
             if after != before {
                 nginx::replace_owned(&path, Some(&after), &before, OWNER)?;
             }
             return Err(error.context("证书已保留，Nginx 重载失败，原站点配置已保留"));
+        }
+        if let Some(expected) = expected {
+            await_served_leaf(&domain, &expected).await?;
         }
     }
     let ingress = manager.path("/var/lib/chain-ingress/state.json");
@@ -503,7 +561,8 @@ mod tests {
         let certificates = manager.path("/etc/letsencrypt/rust/live/chain-panel-panel.test");
         fs::create_dir_all(&certificates)?;
         let certificate = certificates.join("fullchain.pem");
-        atomic(&certificate, &cert.build().to_pem()?, 0o600)?;
+        let leaf = cert.build();
+        atomic(&certificate, &leaf.to_pem()?, 0o600)?;
         atomic(
             &certificates.join("privkey.pem"),
             &key.private_key_to_pem_pkcs8()?,
@@ -544,6 +603,27 @@ mod tests {
         renew_once(&manager, "panel.test").await?;
         assert_eq!(fs::read_to_string(&site)?, current);
         assert!(!manager.path("/etc/letsencrypt/rust/account.json").exists());
+        // Exercise the live SNI/leaf exchange against a TLS server entirely in memory.
+        #[derive(Debug)]
+        struct TlsPeer(rustls::ServerConnection);
+        impl std::io::Read for TlsPeer {
+            fn read(&mut self, mut buf: &mut [u8]) -> std::io::Result<usize> {
+                self.0.write_tls(&mut buf)
+            }
+        }
+        impl std::io::Write for TlsPeer {
+            fn write(&mut self, mut buf: &[u8]) -> std::io::Result<usize> {
+                let n = self.0.read_tls(&mut buf)?;
+                self.0.process_new_packets().map_err(std::io::Error::other)?;
+                Ok(n)
+            }
+            fn flush(&mut self) -> std::io::Result<()> { Ok(()) }
+        }
+        let tls = crate::website::tls_config(&fs::read_to_string(&certificate)?,
+            &fs::read_to_string(certificates.join("privkey.pem"))?)?;
+        let mut peer = TlsPeer(rustls::ServerConnection::new(tls)?);
+        assert_eq!(served_leaf("panel.test", &mut peer)?, leaf.to_der()?);
+        assert_eq!(peer.0.server_name(), Some("panel.test"));
         Ok(())
     }
 }

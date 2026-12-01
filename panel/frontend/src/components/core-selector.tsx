@@ -50,8 +50,9 @@ export function CoreSelector({
         setReleases(result);
         const { value: choice, onChange: change } = current.current;
         const latest = result.versions.find((r) => !r.prerelease);
-        if (!choice.version && latest)
-          change({ ...choice, version: latest.version });
+        if (!choice.version && latest) change({ ...choice, version: latest.version });
+        else if (!choice.prerelease && result.versions.some((r) => r.version === choice.version && r.prerelease))
+          change({ ...choice, prerelease: true });
       })
       .catch((e) => {
         if (!stopped) setError(errorText(e));
@@ -136,12 +137,11 @@ export function CoreSelector({
             <Input
               placeholder="例如 26.10.21"
               value={value.version}
-              onChange={(e) =>
-                onChange({
-                  ...value,
-                  version: e.target.value.replace(/^v/, ""),
-                })
-              }
+              onChange={(e) => {
+                const version = e.target.value.replace(/^v/, "");
+                const known = releases?.versions.find((r) => r.version === version);
+                onChange({ ...value, version, prerelease: known?.prerelease ?? version.includes("-") });
+              }}
             />
           </label>
           <div className="space-y-2.5">
@@ -150,7 +150,12 @@ export function CoreSelector({
                 type="checkbox"
                 checked={value.prerelease}
                 onChange={(e) =>
-                  onChange({ ...value, prerelease: e.target.checked })
+                  onChange({
+                    ...value,
+                    prerelease: e.target.checked,
+                    version: !e.target.checked && (releases?.versions.find((r) => r.version === value.version)?.prerelease ?? value.version.includes("-"))
+                      ? "" : value.version,
+                  })
                 }
               />
               <span>显示并允许选择预发布（Pre-release）版本</span>

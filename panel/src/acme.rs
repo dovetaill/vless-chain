@@ -23,6 +23,7 @@ use std::{
     time::Duration,
 };
 mod cloudflare;
+pub use cloudflare::token as cloudflare_token;
 #[cfg(test)]
 #[path = "acme_tests.rs"]
 mod tests;
@@ -240,33 +241,61 @@ pub async fn obtain_dns(
     .context("DNS 证书申请超时")?
 }
 
-async fn wait_dns_propagation(record_host: &str, expected: &str) {
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
-    let mut dig_available = true;
-    while tokio::time::Instant::now() < deadline {
-        if dig_available {
-            let mut cmd = tokio::process::Command::new("dig");
-            cmd.args(["+time=2", "+tries=1", "+short", "TXT", record_host, "@1.1.1.1"])
-                .kill_on_drop(true);
-            match tokio::time::timeout(Duration::from_secs(3), cmd.output()).await {
-                Ok(Ok(output)) if output.status.success() => {
-                    let stdout = String::from_utf8_lossy(&output.stdout);
-                    if stdout.contains(expected) {
-                        tokio::time::sleep(Duration::from_secs(2)).await;
-                        return;
-                    }
-                }
-                Ok(Err(e)) if e.kind() == std::io::ErrorKind::NotFound => {
-                    dig_available = false;
-                }
-                _ => {}
-            }
-        } else {
-            tokio::time::sleep(Duration::from_secs(15)).await;
-            return;
-        }
-        tokio::time::sleep(Duration::from_secs(4)).await;
+#[derive(serde::Deserialize)]
+struct DnsAnswer {
+    #[serde(rename = "type")]
+    kind: u16,
+    data: String,
+}
+
+#[derive(serde::Deserialize)]
+struct DnsResponse {
+    #[serde(rename = "Status")]
+    status: u32,
+    #[serde(default, rename = "Answer")]
+    answers: Vec<DnsAnswer>,
+}
+
+impl DnsResponse {
+    fn contains_txt(&self, expected: &str) -> Result<bool> {
+        ensure!(matches!(self.status, 0 | 3), "DNS 状态码 {}", self.status);
+        Ok(self.status == 0 && self.answers.iter().any(|a| a.kind == 16 &&
+            (a.data == expected || a.data.strip_prefix('"').and_then(|v| v.strip_suffix('"')) == Some(expected))))
     }
+}
+
+async fn doh_txt(client: &reqwest::Client, resolver: &str, host: &str, expected: &str) -> Result<bool> {
+    let dns: DnsResponse = client.get(resolver).query(&[("name", host), ("type", "TXT")])
+        .header("Accept", "application/dns-json").send().await?.error_for_status()?.json().await?;
+    dns.contains_txt(expected).with_context(|| resolver.to_owned())
+}
+
+async fn wait_dns_propagation(record_host: &str, expected: &str) -> Result<()> {
+    let dig = crate::ctl::platform::executable("dig");
+    let http = reqwest::Client::builder().https_only(true).timeout(Duration::from_secs(4)).build()?;
+    tokio::time::timeout(Duration::from_secs(60), async {
+        loop {
+            let present = if let Some(dig) = &dig {
+                let output = tokio::process::Command::new(dig)
+                    .args(["+time=2", "+tries=1", "+short", "TXT", record_host, "@1.1.1.1"])
+                    .kill_on_drop(true).output().await?;
+                ensure!(output.status.success(), "dig 查询失败：{}", String::from_utf8_lossy(&output.stderr));
+                String::from_utf8(output.stdout)?.lines().any(|s| s.trim_matches('"') == expected)
+            } else {
+                let (cf, google) = tokio::join!(
+                    doh_txt(&http, "https://cloudflare-dns.com/dns-query", record_host, expected),
+                    doh_txt(&http, "https://dns.google/resolve", record_host, expected)
+                );
+                match (cf, google) {
+                    (Ok(true), _) | (_, Ok(true)) => true,
+                    (Err(cf), Err(google)) => anyhow::bail!("DoH 查询失败：Cloudflare {cf:#}，Google {google:#}"),
+                    _ => false,
+                }
+            };
+            if present { return Ok(()); }
+            tokio::time::sleep(Duration::from_secs(4)).await;
+        }
+    }).await.with_context(|| format!("等待 {record_host} TXT 传播超时"))?
 }
 
 async fn issue_with(
@@ -362,7 +391,7 @@ async fn issue_with(
                 let bare = domain.strip_prefix("*.").unwrap_or(domain);
                 let txt = challenge.key_authorization().dns_value();
                 dns.create(bare, &txt).await?;
-                wait_dns_propagation(&format!("_acme-challenge.{bare}"), &txt).await;
+                wait_dns_propagation(&format!("_acme-challenge.{bare}"), &txt).await?;
                 challenge.set_ready().await?;
                 continue;
             }

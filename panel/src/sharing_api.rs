@@ -8,8 +8,10 @@ pub fn routes(router: Router<App>) -> Router<App> {
         .route("/api/resources/groups", post(groups))
         .route("/api/resources/candidates", post(candidates))
         .route("/api/rules", get(rule_view).post(save_source))
+        .route("/api/rules/{id}", delete(remove_source))
         .route("/api/rules/{id}/{action}", post(rule_action))
         .route("/api/access/{id}", get(access_view).post(save_access))
+        .route("/api/access/{id}/reset", post(reset_client_ips))
         .route("/api/agent/{id}/resources", post(grant))
 }
 async fn view(State(app): State<App>) -> Json<Value> {
@@ -28,47 +30,6 @@ async fn view(State(app): State<App>) -> Json<Value> {
         }
     }
     Json(json!(state))
-}
-fn schedule(doc: &mut Document) -> Result<()> {
-    let active = Document {
-        lines: doc.applied_lines.clone(),
-        externals: doc.applied_externals.clone(),
-        resources: resources::State {
-            resources: doc.resources.resources.clone(),
-            ledgers: BTreeMap::new(),
-        },
-        customer_plans: doc.customer_plans.clone(),
-        rule_sources: doc.rule_sources.clone(),
-        access_policies: doc.access_policies.clone(),
-        ..Default::default()
-    };
-    let mut updates = Vec::new();
-    for (idx, node) in doc.nodes.iter().enumerate() {
-        let Some(desired) = node.desired.as_ref() else {
-            continue;
-        };
-        let Some(specs) = desired.config["_chain"].as_array() else {
-            continue;
-        };
-        let mut next = specs.clone();
-        for spec in &mut next {
-            let Some(line) = active.lines.iter().find(|l| spec["id"] == l.id) else {
-                continue;
-            };
-            spec["resource_ids"] = json!(resources::pools(&active, line));
-            spec["access_policy"] = json!(rules::compile(&active, &line.id)?);
-            spec["multiplier"] = json!(resources::multiplier(&active, line)?);
-        }
-        if next != *specs {
-            updates.push((idx, next));
-        }
-    }
-    for (idx, next) in updates {
-        let desired = doc.nodes[idx].desired.as_mut().unwrap();
-        desired.config["_chain"] = json!(next);
-        desired.revision = format!("sharing-{}", id());
-    }
-    Ok(())
 }
 fn validate_members(doc: &Document, r: &resources::Resource) -> Result<()> {
     ensure!(
@@ -144,7 +105,7 @@ async fn save_resource(
         }
         doc.resources.resources.retain(|old| old.id != r.id);
         doc.resources.resources.push(r.clone());
-        schedule(doc)?;
+        patch_deployed_specs(doc, DeployedPatch::Sharing)?;
         Ok(())
     })?;
     Ok(Json(json!(r)))
@@ -164,6 +125,8 @@ async fn remove_resource(
         doc.resources.resources.retain(|r| r.id != key);
         // Keep this cycle's allocations until their leases expire; deleting a group never
         // revokes bytes already issued to an offline entry.
+        let at = now();
+        doc.resources.ledgers.retain(|id, l| id != &key || l.end > at);
         Ok(())
     })?;
     Ok(Json(json!({"ok":true})))
@@ -280,7 +243,7 @@ async fn groups(State(app): State<App>, Json(input): Json<GroupInput>) -> ApiRes
                 r.members.extend(members.clone());
             }
         }
-        schedule(doc)?;
+        patch_deployed_specs(doc, DeployedPatch::Sharing)?;
         Ok(())
     })?;
     Ok(Json(json!({"ok":true})))
@@ -291,31 +254,33 @@ async fn grant(
     headers: HeaderMap,
     Json(input): Json<resources::Request>,
 ) -> ApiResult<Json<resources::Grant>> {
-    let token = headers
-        .get("authorization")
-        .and_then(|v| v.to_str().ok())
-        .and_then(|v| v.strip_prefix("Bearer "))
-        .unwrap_or("");
     let mut s = app.store.lock().unwrap();
-    if !s
-        .doc
-        .nodes
-        .iter()
-        .any(|n| n.id == node && equal(&digest(token), &n.token_hash))
-    {
-        return Err(error(StatusCode::UNAUTHORIZED, "节点身份无效"));
-    }
+    reporting_node(&s.doc, &node, &headers)?;
     Ok(Json(allocate_grant(&mut s, &node, &input, now())?))
 }
 
 fn allocate_grant(store: &mut Store, node: &str, input: &resources::Request, at: u64) -> Result<resources::Grant> {
-    let before = (store.doc.resources.clone(), store.doc.customer_ledgers.clone(), store.doc.monitoring.clone());
+    let key = &input.resource;
+    let customer = chain_panel::plans::is_budget(key);
+    let before = if customer { &store.doc.customer_ledgers } else { &store.doc.resources.ledgers }.get(key).cloned();
+    let notices = store.doc.monitoring.notices.clone();
     let result = resources::allocate(&mut store.doc, node, input, at).and_then(|grant| {
-        store.save()?;
+        let tx = store.conn.transaction()?;
+        let ledger = if customer { &store.doc.customer_ledgers[key] } else { &store.doc.resources.ledgers[key] };
+        write_ledger(&tx, customer, key, ledger)?;
+        if store.doc.monitoring.notices.last().map(|n| &n.id) != notices.last().map(|n| &n.id) {
+            write_state(&tx, &mut store.doc)?;
+        }
+        tx.commit()?;
         Ok(grant)
     });
     if result.is_err() {
-        (store.doc.resources, store.doc.customer_ledgers, store.doc.monitoring) = before;
+        let ledgers = if customer { &mut store.doc.customer_ledgers } else { &mut store.doc.resources.ledgers };
+        match before {
+            Some(ledger) => { ledgers.insert(key.clone(), ledger); }
+            None => { ledgers.remove(key); }
+        }
+        store.doc.monitoring.notices = notices;
     }
     result
 }
@@ -399,6 +364,11 @@ async fn save_source(
     })?;
     Ok(Json(json!({"id":key})))
 }
+async fn remove_source(State(app): State<App>, Path(id): Path<String>) -> ApiResult<Json<Value>> {
+    edit(&app, |doc| rules::remove_source(doc, &id))?;
+    Ok(Json(json!({"ok":true})))
+}
+
 async fn update(app: &App, key: &str) -> Result<()> {
     let url = {
         let s = app.store.lock().unwrap();
@@ -439,7 +409,7 @@ async fn update(app: &App, key: &str) -> Result<()> {
             let applied_at = s.applied_at;
             s.active = s.pending.take();
             s.applied_at = now();
-            if let Err(e) = schedule(doc) {
+            if let Err(e) = patch_deployed_specs(doc, DeployedPatch::Sharing) {
                 let s = doc.rule_sources.iter_mut().find(|s| s.id == key).unwrap();
                 s.active = active;
                 s.pending = pending;
@@ -468,7 +438,7 @@ async fn rule_action(
                 s.active = Some(s.pending.take().context("没有待应用版本")?);
                 s.applied_at = now();
                 s.error.clear();
-                schedule(doc)
+                patch_deployed_specs(doc, DeployedPatch::Sharing)
             })?;
         }
         _ => return Err(error(StatusCode::BAD_REQUEST, "操作无效")),
@@ -481,6 +451,22 @@ async fn access_view(State(app): State<App>, Path(key): Path<String>) -> Json<Va
         s.doc.access_policies.get(&key).cloned().unwrap_or_default()
     ))
 }
+pub(super) fn require_client_ip_limit(node: &Node) -> Result<()> {
+    ensure!(node.seen == 0 || now().saturating_sub(node.seen) >= 15
+        || node.report.system["client_ip_limit_version"].as_u64().is_some_and(|v| v >= 1),
+        "请先升级节点 {} 的 Agent，再启用在线 IP 限制", node.name);
+    Ok(())
+}
+
+async fn reset_client_ips(State(app): State<App>, Path(key): Path<String>) -> ApiResult<Json<Value>> {
+    let node_id = {
+        let store = app.store.lock().unwrap();
+        let line = store.doc.applied_lines.iter().find(|l| l.id == key).context("代理尚未发布")?;
+        line.hops.first().context("线路没有入口")?.node_id.clone()
+    };
+    Ok(Json(diagnostics_api::dispatch(&app, &node_id, json!({"operation":"reset-client-ips","line_id":key}), 15).await?))
+}
+
 async fn save_access(
     State(app): State<App>,
     Path(key): Path<String>,
@@ -490,9 +476,15 @@ async fn save_access(
         ensure!(
             doc.lines
                 .iter()
-                .any(|l| l.id == key && l.kind == Kind::Vless),
+                .any(|l| l.id == key),
             "代理不存在"
         );
+        if policy.max_client_ips.is_some() {
+            for line in doc.lines.iter().chain(&doc.applied_lines).filter(|l| l.id == key) {
+                let hop = line.hops.first().context("线路没有入口")?;
+                require_client_ip_limit(doc.nodes.iter().find(|n| n.id == hop.node_id).context("入口节点不存在")?)?;
+            }
+        }
         policy.domains = policy
             .domains
             .iter()
@@ -502,7 +494,7 @@ async fn save_access(
         if !doc.applied_lines.iter().any(|l| l.id == key) {
             rules::compile(doc, &key)?;
         }
-        schedule(doc)
+        patch_deployed_specs(doc, DeployedPatch::Sharing)
     })?;
     Ok(Json(json!({"ok":true})))
 }
@@ -535,6 +527,70 @@ pub async fn run(app: App, stop: tokio_util::sync::CancellationToken) {
 mod tests {
     use super::*;
 
+    #[tokio::test]
+    async fn custom_rule_source_deletion_requires_detachment_and_preserves_presets() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = fleet_api::tests::app(dir.path());
+        let Json(saved) = save_source(State(app.clone()), Json(SourceInput {
+            id: String::new(), name: "自定义".into(), url: "https://rules.example/list".into(), auto_apply: false,
+        })).await.unwrap();
+        let id = saved["id"].as_str().unwrap().to_owned();
+        {
+            let mut store = app.store.lock().unwrap();
+            store.doc.rule_sources.extend(rules::presets());
+            let line: Line = serde_json::from_value(json!({"id":"line","name":"线路","hops":[]})).unwrap();
+            store.doc.applied_lines.push(line);
+            store.doc.access_policies.entry("line".into()).or_default().sources.push(id.clone());
+            store.doc.access_policies.entry("removed".into()).or_default().sources.push(id.clone());
+        }
+        let remove = |id: &str| remove_source(State(app.clone()), Path(id.to_string()));
+        for preset in ["preset-netflix", "ai-openai"] {
+            assert!(remove(preset).await.unwrap_err().1.contains("内置预设"));
+        }
+        assert!(remove(&id).await.unwrap_err().1.contains("先解除引用"));
+        {
+            let mut store = app.store.lock().unwrap();
+            store.doc.lines = std::mem::take(&mut store.doc.applied_lines);
+        }
+        assert!(remove(&id).await.unwrap_err().1.contains("先解除引用"));
+        app.store.lock().unwrap().doc.access_policies.get_mut("line").unwrap().sources.clear();
+        assert_eq!(remove(&id).await.unwrap().0["ok"], true);
+        assert!(remove(&id).await.unwrap_err().1.contains("不存在"));
+        assert_eq!(app.store.lock().unwrap().doc.rule_sources.len(), rules::presets().len());
+        assert!(app.store.lock().unwrap().doc.access_policies["removed"].sources.is_empty());
+    }
+
+    #[tokio::test]
+    async fn client_ip_limit_save_and_publish_check_the_online_entry_agent() {
+        let tmp = tempfile::tempdir().unwrap();
+        let app = fleet_api::tests::app(tmp.path());
+        let line = {
+            let mut store = app.store.lock().unwrap();
+            let doc = &mut store.doc;
+            doc.nodes.push(Node {
+                id: "entry".into(), name: "入口节点".into(), host: "entry.example".into(),
+                reality: Reality::new("cover.example:443".into(), "cover.example".into()),
+                token_hash: String::new(), seen: now(), report: Report::default(), desired: None,
+            });
+            doc.nodes[0].report.system = json!({"gateway_version":2});
+            put_line(doc, serde_json::from_value(json!({"name":"proxy","kind":"vless",
+                "hops":[{"node_id":"entry","port":20001}],
+                "access":{"reality":{"target":"cover.example:443","server_name":"cover.example"}}})).unwrap()).unwrap()
+        };
+        let limited = rules::Policy { max_client_ips: Some(1), ..Default::default() };
+        let save = || save_access(State(app.clone()), Path(line.id.clone()), Json(limited.clone()));
+        assert!(save().await.unwrap_err().1.contains("先升级节点 入口节点"));
+        assert!(app.store.lock().unwrap().doc.access_policies.is_empty());
+        app.store.lock().unwrap().doc.nodes[0].seen = now() - 60;
+        assert!(save().await.is_ok());
+        app.store.lock().unwrap().doc.nodes[0].seen = now();
+        let actor = Actor { id:"admin".into(), name:"管理员".into(), role:Role::Admin };
+        assert!(publish(State(app.clone()), Extension(actor)).await.unwrap_err().1.contains("先升级节点 入口节点"));
+        assert!(app.store.lock().unwrap().doc.jobs.is_empty());
+        app.store.lock().unwrap().doc.nodes[0].report.system["client_ip_limit_version"] = json!(1);
+        assert!(save().await.is_ok());
+    }
+
     #[test]
     fn schedule_updates_deployed_access_policy_idempotently() {
         let mut doc = Document::default();
@@ -549,12 +605,12 @@ mod tests {
         })).unwrap());
         let limit = rules::MAX_PROXY_CONNECTIONS;
         doc.access_policies.entry("line".into()).or_default().max_connections = Some(limit);
-        schedule(&mut doc).unwrap();
+        patch_deployed_specs(&mut doc, DeployedPatch::Sharing).unwrap();
         let desired = doc.nodes[0].desired.as_ref().unwrap();
         assert_eq!(desired.config["_chain"][0]["access_policy"]["policy"]["max_connections"], limit);
         let revision = desired.revision.clone();
         assert_ne!(revision, "old");
-        schedule(&mut doc).unwrap();
+        patch_deployed_specs(&mut doc, DeployedPatch::Sharing).unwrap();
         assert_eq!(doc.nodes[0].desired.as_ref().unwrap().revision, revision);
     }
 
@@ -575,9 +631,8 @@ mod tests {
         doc.monitoring.notice("已有告警".into(), at - 1);
 
         for resource in keys {
-            let conn = Connection::open_in_memory().unwrap();
-            conn.execute_batch("CREATE TABLE state(id INTEGER PRIMARY KEY,body TEXT NOT NULL)").unwrap();
-            let mut store = Store { conn, doc: doc.clone() };
+            let conn = open_panel_database(std::path::Path::new(":memory:")).unwrap();
+            let mut store = Store { conn, doc: doc.clone(), compiled: Default::default() };
             store.save().unwrap();
             let before = serde_json::to_value(&store.doc).unwrap();
             let request: resources::Request = serde_json::from_value(json!({"resource":resource,"epoch":id(),"cycle":0,"used":0,"want":amount})).unwrap();
@@ -592,11 +647,25 @@ mod tests {
             store.save().unwrap();
             let saved: String = store.conn.query_row("SELECT body FROM state WHERE id=1", [], |row| row.get(0)).unwrap();
             assert_eq!(serde_json::from_str::<Value>(&saved).unwrap(), before, "later saves must not persist a failed grant");
+            store.conn.execute_batch("CREATE TRIGGER deny_notice BEFORE UPDATE ON state BEGIN SELECT RAISE(ABORT,'notice write failed'); END").unwrap();
+            assert!(allocate_grant(&mut store, "node", &request, at).is_err());
+            assert_eq!(serde_json::to_value(load_document(&store.conn).unwrap()).unwrap(), before);
+            assert_eq!(serde_json::to_value(&store.doc).unwrap(), before);
+            store.conn.execute_batch("DROP TRIGGER deny_notice").unwrap();
             let grant = allocate_grant(&mut store, "node", &request, at).unwrap();
             assert_eq!(grant.cap, amount);
             assert_eq!(store.doc.monitoring.notices.len(), doc.monitoring.notices.len() + 3);
             let ledgers = if chain_panel::plans::is_budget(&resource) { &store.doc.customer_ledgers } else { &store.doc.resources.ledgers };
             assert_eq!(ledgers[&resource].allocations.values().map(|a| a.granted).sum::<u64>(), amount);
+            store.conn.execute_batch("CREATE TRIGGER protect_config BEFORE UPDATE ON state BEGIN SELECT RAISE(ABORT,'ordinary grant wrote config'); END").unwrap();
+            let mut report = request;
+            report.cycle = grant.cycle;
+            report.used = 13;
+            allocate_grant(&mut store, "node", &report, at+1).unwrap();
+            let saved = load_document(&store.conn).unwrap();
+            let ledger = if chain_panel::plans::is_budget(&resource) { &saved.customer_ledgers[&resource] } else { &saved.resources.ledgers[&resource] };
+            assert_eq!(ledger.allocations.values().map(|a| a.used).sum::<u64>(), 13);
+            assert_eq!(saved.monitoring.notices.len(), doc.monitoring.notices.len()+3);
         }
     }
 }

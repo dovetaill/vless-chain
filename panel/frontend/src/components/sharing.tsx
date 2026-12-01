@@ -1,3 +1,5 @@
+import { Pagination, Empty, Field, InfoTip, Modal, bytes, errorText, field, number, stamp } from "./shared";
+import { pollWhileVisible } from "../lib/utils";
 import { useEffect, useMemo, useState, type ReactNode } from "react";
 import { Gauge, Plus, RefreshCw, Search, ShieldCheck } from "lucide-react";
 import { api } from "../api";
@@ -11,31 +13,12 @@ import type {
 } from "../types";
 import { Button } from "./ui/button";
 import { Badge } from "./ui/badge";
-import {
-  Card,
-  CardContent,
-  CardFooter,
-  CardHeader,
-  CardHeading,
-  CardTable,
-  CardTitle,
-  CardToolbar,
-} from "./ui/card";
+import { Card, CardContent, CardHeader, CardHeading, CardTable, CardTitle, CardToolbar } from "./ui/card";
 import { Input } from "./ui/input";
 import { Popover, PopoverContent, PopoverTrigger } from "./ui/popover";
 import { ClientIpList } from "./rental-shared";
 import { Progress } from "./ui/progress";
-import {
-  Empty,
-  Field,
-  InfoTip,
-  Modal,
-  bytes,
-  errorText,
-  field,
-  number,
-  stamp,
-} from "./shared";
+
 
 type Allocation = { granted: number; used: number; rate: number; expires: number };
 type ResourceState = {
@@ -72,12 +55,9 @@ export function Resources({
     setError("");
   };
   useEffect(() => {
-    void load().catch((e) => setError(errorText(e)));
-    const timer = setInterval(
-      () => void load().catch((e) => setError(errorText(e))),
-      10000,
-    );
-    return () => clearInterval(timer);
+    return pollWhileVisible(() => {
+      void load().catch((e) => setError(errorText(e)));
+    }, 10000);
   }, []);
 
   const members = [
@@ -734,6 +714,16 @@ export function RulesLibrary() {
                           >
                             编辑
                           </Button>
+                          {(!s.category || s.category === "自定义") && (
+                            <Button size="sm" variant="ghost" disabled={!!busy} onClick={() => setModal(
+                              <Modal title="删除自定义规则源" description={s.name} submit="确认删除"
+                                close={() => setModal(null)} action={async () => {
+                                  await api(`/rules/${encodeURIComponent(s.id)}`, "DELETE");
+                                  await load();
+                                  setModal(null);
+                                }} />
+                            )}>删除</Button>
+                          )}
                         </div>
                       </td>
                     </tr>
@@ -750,29 +740,7 @@ export function RulesLibrary() {
       )}
 
       {filtered.length > RULES_PAGE_SIZE && (
-        <CardFooter className="flex flex-wrap items-center justify-between gap-2 py-3 text-xs text-muted-foreground">
-          <span className="tabular-nums">
-            共 {filtered.length} 条 · 第 {currentPage} / {totalPages} 页
-          </span>
-          <div className="flex gap-1.5">
-            <Button
-              size="sm"
-              variant="outline"
-              disabled={currentPage <= 1}
-              onClick={() => setPage((p) => p - 1)}
-            >
-              上一页
-            </Button>
-            <Button
-              size="sm"
-              variant="outline"
-              disabled={currentPage >= totalPages}
-              onClick={() => setPage((p) => p + 1)}
-            >
-              下一页
-            </Button>
-          </div>
-        </CardFooter>
+        <Pagination total={filtered.length} page={currentPage} pageSize={RULES_PAGE_SIZE} change={setPage} />
       )}
 
       {modal}
@@ -798,6 +766,7 @@ export function AccessPolicyEditor({
   const [sources, setSources] = useState<Source[]>([]);
   const [filter, setFilter] = useState("");
   const [error, setError] = useState("");
+  const [resetting, setResetting] = useState(false);
 
   useEffect(() => {
     void Promise.all([
@@ -978,7 +947,29 @@ export function AccessPolicyEditor({
                 placeholder="不限（单人防分享建议填 2–3）" defaultValue={policy.max_client_ips ?? ""} />
             </Field>
             <div className="space-y-2">
-              <h4 className="text-[13px] font-medium">在线客户端 IP</h4>
+              <div className="flex items-center justify-between gap-2">
+                <h4 className="text-[13px] font-medium">在线客户端 IP</h4>
+                {line.rental_status !== "draft" && line.rental_status !== "offline" &&
+                  Boolean(policy.max_client_ips || line.traffic?.client_ip_count || line.traffic?.client_ips?.length) && (
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="outline"
+                    disabled={resetting}
+                    onClick={() => {
+                      setResetting(true);
+                      setError("");
+                      void request(`/access/${line.id}/reset`, "POST")
+                        .then(() => saved())
+                        .catch((e) => setError(errorText(e)))
+                        .finally(() => setResetting(false));
+                    }}
+                  >
+                    <RefreshCw className={resetting ? "animate-spin" : undefined} />
+                    清空在线 IP
+                  </Button>
+                )}
+              </div>
               {line.traffic && (now - line.traffic.sampled_at > 30 || line.rental_status === "offline") ? (
                 <p className="muted">等待节点更新在线数据</p>
               ) : line.traffic?.client_ips?.length ? (

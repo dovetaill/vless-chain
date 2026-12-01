@@ -84,6 +84,7 @@ async fn run() -> Result<()> {
     let diagnostic_token = token.trim().to_string();
     let diagnostic_dir = dir.clone();
     let diagnostic_clock = clock.clone();
+    let diagnostic_traffic = runtime.traffic.clone();
     let diagnostic_url = format!("{}/api/agent/{}/diagnostics", panel.trim_end_matches('/'), node);
     let diagnostics = tokio::spawn(async move {
         let mut reply = serde_json::json!({});
@@ -97,6 +98,9 @@ async fn run() -> Result<()> {
                             if let Some(id) = value["id"].as_str() {
                                 let task = &value["request"];
                                 let result = match task["operation"].as_str() {
+                                    Some("reset-client-ips") => task["line_id"].as_str().context("重置请求缺少线路 ID")
+                                        .and_then(|line| diagnostic_traffic.reset_client_ips(line))
+                                        .map(|()| serde_json::json!({"ok":true})),
                                     Some("path" | "reality" | "reality-preflight") if blocked =>
                                         Err(anyhow::anyhow!("代理内核已隔离，请通过维护入口修复")),
                                     Some("logs") => {
@@ -188,8 +192,19 @@ async fn run() -> Result<()> {
     tokio::pin!(shutdown);
     let mut certificate_expiry = serde_json::json!([]);
     let mut certificate_checked = 0;
+    let mut cert_retry: Option<(tokio::time::Instant, String)> = None;
     loop {
-        if runtime.active.is_some() && !runtime.running() {
+        if !blocked && cert_retry.as_ref().is_none_or(|(at, _)| *at <= tokio::time::Instant::now()) {
+            cert_retry = match runtime.reload_core_certificate().await {
+                Ok(()) => None,
+                Err(e) => {
+                    let detail = format!("Mihomo 证书重载失败: {e:#}");
+                    eprintln!("{detail}");
+                    Some((tokio::time::Instant::now() + Duration::from_secs(60), detail))
+                }
+            };
+        }
+        if runtime.active.is_some() && !runtime.running() && (cert_retry.is_none() || !runtime.primary_running()) {
             report.running = false;
             report.applied = false;
             report.error = "代理内核或网关异常退出，Agent 将重试最近应用的配置".into();
@@ -203,6 +218,9 @@ async fn run() -> Result<()> {
         let step = async {
             report.running = runtime.running();
             report.system = chain_panel::gateway::system_metrics();
+            if let Some((_, error)) = &cert_retry {
+                report.system["certificate_reload_error"] = serde_json::json!(error);
+            }
             report.system["max_proxy_connections"] = serde_json::json!(chain_panel::rules::MAX_PROXY_CONNECTIONS);
             report.system["node_connection_budget"] = serde_json::json!(runtime.traffic.proxy_capacity.limit());
             report.system["capacity_drops"] = serde_json::json!(runtime.traffic.proxy_capacity.dropped());

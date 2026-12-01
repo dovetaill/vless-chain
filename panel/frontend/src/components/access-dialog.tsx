@@ -26,7 +26,8 @@ export function subscriptionPolicy(data: FormData): SubscriptionPolicy {
   if (limit !== null) policy.max_devices = limit;
   if (expiry) {
     const ts = Math.floor(new Date(expiry).getTime() / 1000);
-    if (Number.isFinite(ts) && ts > 0) policy.expires_at = ts;
+    if (!Number.isFinite(ts) || ts <= 0) throw new Error("请填写有效的订阅到期时间。");
+    policy.expires_at = ts;
   }
   for (const key of ["allowed_ua", "blocked_ua"] as const) {
     const words = keywords(field(data, key));
@@ -61,7 +62,13 @@ function UaField({ name, label, presets, values }: {
   );
 }
 
-export function SubscriptionFields({ name, policy }: { name: string; policy?: SubscriptionPolicy }) {
+export function subscriptionSettings(data: FormData) {
+  return { name: field(data, "subscription_name"), policy: subscriptionPolicy(data), line_ids: data.getAll("line_ids").map(String) };
+}
+
+export function SubscriptionFields({ name, policy, lines, selected }: {
+  name: string; policy?: SubscriptionPolicy; lines: Line[]; selected: string[];
+}) {
   const expiry = policy?.expires_at ? new Date(policy.expires_at * 1000) : null;
   const localExpiry = expiry && Number.isFinite(expiry.getTime())
     ? new Date(expiry.getTime() - expiry.getTimezoneOffset() * 60_000).toISOString().slice(0, 19) : "";
@@ -70,6 +77,14 @@ export function SubscriptionFields({ name, policy }: { name: string; policy?: Su
       <Field label="订阅名称">
         <Input name="subscription_name" defaultValue={name} required maxLength={120} />
       </Field>
+      <fieldset className="space-y-1 text-sm">
+        <legend>关联线路</legend>
+        <div className="max-h-40 overflow-auto">
+          {lines.map((line) => <label className="flex items-center gap-2" key={line.id}>
+            <input type="checkbox" name="line_ids" value={line.id} defaultChecked={selected.includes(line.id)} />{line.name}
+          </label>)}
+        </div>
+      </fieldset>
       <div className="grid gap-3.5 sm:grid-cols-2">
         <Field label="设备数量上限">
           <Input name="max_devices" type="number" min={1} max={200} defaultValue={policy?.max_devices} placeholder="留空不限" />
@@ -85,14 +100,55 @@ export function SubscriptionFields({ name, policy }: { name: string; policy?: Su
   );
 }
 
-export function SubscriptionRecords({ subscription }: { subscription: PanelState["subscriptions"][number] }) {
+function SubscriptionLinks({ url }: { url: string }) {
+  return <div className="space-y-2">
+    <p className="muted">请保存本次签发的订阅链接</p>
+    <textarea className="textarea mono" readOnly aria-label="订阅地址" rows={2} value={url} />
+    <div className="flex flex-wrap gap-2">
+      <CopyButton value={url} label="复制自适应链接" />
+      {["mihomo", "uri", "singbox"].map((format) => <CopyButton key={format} value={`${url}?format=${format}`} label={`复制 ${format}`} />)}
+    </div>
+  </div>;
+}
+
+export function SubscriptionRecords({ subscription, saved, onEdit }: {
+  subscription: PanelState["subscriptions"][number]; saved?: () => Promise<void>; onEdit: () => void;
+}) {
+  const [link, setLink] = useState("");
+  const [error, setError] = useState("");
+  const [pending, setPending] = useState(false);
+  const update = async (key?: string) => {
+    if (!window.confirm(key ? "解绑这台设备？" : "重签后旧订阅链接立即失效，继续？")) return;
+    setPending(true);
+    setError("");
+    try {
+      const path = `/subscriptions/${subscription.id}`;
+      if (key !== undefined) await api(`${path}/unbind-client`, "POST", { key });
+      else {
+        const result = await api<{ path: string }>(`${path}/rotate`, "POST");
+        setLink(new URL(result.path, location.origin).href);
+      }
+      await saved?.();
+    } catch (e) { setError(errorText(e)); }
+    finally { setPending(false); }
+  };
   const { clients = [], rejected = [] } = subscription;
   return (
+    <div className="space-y-2">
+    <div className="flex gap-2">
+      <Button type="button" size="sm" variant="outline" onClick={onEdit}>编辑线路与限制</Button>
+      <Button type="button" size="sm" variant="outline" disabled={pending} onClick={() => void update()}>重签链接</Button>
+    </div>
+    {link && <SubscriptionLinks url={link} />}
+    {error && <p role="alert" className="text-destructive">{error}</p>}
     <details className="text-xs">
-      <summary className="cursor-pointer text-muted-foreground">最近拉取客户端 {clients.length} · 拦截记录 {rejected.length}</summary>
+      <summary className="cursor-pointer text-muted-foreground">最近拉取客户端 {clients.length}
+        {subscription.active_client_count != null && ` · 有效绑定 ${subscription.active_client_count}`}
+        {subscription.total_client_count != null && ` · 总绑定 ${subscription.total_client_count}`} · 拦截记录 {rejected.length}</summary>
       <ul className="mt-2 max-h-64 space-y-2.5 overflow-y-auto break-words">
         {clients.map((client) => (
           <li key={client.key}>
+            <Button type="button" className="float-right" size="sm" variant="ghost" disabled={pending} onClick={() => void update(client.key)}>解绑</Button>
             <p>{client.user_agent || "未提供 UA"}{client.device && ` · ${client.device}`}</p>
             <p className="text-muted-foreground"><code>{client.ip}</code> · 拉取 {client.pulls} 次 · {stamp(client.last_seen)}</p>
           </li>
@@ -105,6 +161,7 @@ export function SubscriptionRecords({ subscription }: { subscription: PanelState
         ))}
       </ul>
     </details>
+    </div>
   );
 }
 
@@ -151,22 +208,28 @@ export function QR({ value }: { value: string }) {
 export function AccessDialog({
   line,
   external,
+  selected,
   state,
   close,
+  saved,
   request = api,
   remote = false,
 }: {
   line?: Line;
   external?: External;
+  selected?: string[];
   state: PanelState;
   close: () => void;
+  saved?: () => Promise<void>;
   request?: typeof api;
   remote?: boolean;
 }) {
-  const [tab, setTab] = useState("qr");
+  const [tab, setTab] = useState(selected ? "subscription" : "qr");
   const [subscription, setSubscription] = useState("");
+  const [editId, setEditId] = useState("");
+  const editing = state.subscriptions.find((s) => s.id === editId);
   const localLine =
-    line && !remote && !new URLSearchParams(location.search).has("remote");
+    (line || selected) && !remote && !new URLSearchParams(location.search).has("remote");
   const [value, setValue] = useState<{
     share: string;
     node: string;
@@ -194,31 +257,29 @@ export function AccessDialog({
 
   return (
     <Modal
-      title={external ? "外部代理配置" : "分享代理"}
+      title={selected ? "创建合并订阅" : external ? "外部代理配置" : "分享代理"}
       description={external?.name || line?.name}
       close={close}
-      submit={tab === "subscription" && !subscription ? "创建订阅链接" : undefined}
+      submit={tab === "subscription" && !subscription ? editing ? "保存订阅" : "创建订阅链接" : undefined}
       action={
         tab === "subscription" && !subscription && localLine
           ? async (data) => {
-              const policy = subscriptionPolicy(data);
-              const result = await request<{ path: string }>(
-                "/subscriptions",
-                "POST",
-                {
-                  name: field(data, "subscription_name"),
-                  line_ids: [line.id],
-                  ...(Object.keys(policy).length ? { policy } : {}),
-                },
-              );
-              setSubscription(new URL(result.path, location.origin).href);
+              const settings = subscriptionSettings(data);
+              if (editing) {
+                await request(`/subscriptions/${editing.id}`, "PUT", settings);
+                setEditId("");
+              } else {
+                const result = await request<{ path: string }>("/subscriptions", "POST", settings);
+                setSubscription(new URL(result.path, location.origin).href);
+              }
+              await saved?.();
             }
           : undefined
       }
     >
       {line && <PathView line={line} state={state} />}
 
-      <div className="flex flex-wrap gap-1 rounded-lg bg-muted p-1">
+      {!selected && <div className="flex flex-wrap gap-1 rounded-lg bg-muted p-1">
         {[
           ["qr", "链接 / 二维码"],
           ["node", "Mihomo 节点"],
@@ -237,7 +298,7 @@ export function AccessDialog({
             {label}
           </button>
         ))}
-      </div>
+      </div>}
 
       {error && (
         <p role="alert" className="text-xs text-destructive">
@@ -245,7 +306,7 @@ export function AccessDialog({
         </p>
       )}
 
-      {!value && !error && <p className="muted">正在读取已生效配置…</p>}
+      {!selected && !value && !error && tab !== "subscription" && <p className="muted">正在读取已生效配置…</p>}
 
       {value && tab === "qr" && (
         <div className="space-y-3.5">
@@ -289,28 +350,14 @@ export function AccessDialog({
 
       {tab === "subscription" && localLine && (
         <div className="space-y-3.5">
-          <p className="muted">
-            生成包含此线路的 Mihomo 完整配置订阅地址；如泄露可在「设置」中随时撤销。
-          </p>
-          {subscription ? (
-            <>
-              <Field label="订阅地址">
-                <textarea
-                  className="textarea mono"
-                  readOnly
-                  rows={3}
-                  value={subscription}
-                />
-              </Field>
-              <CopyButton value={subscription} label="复制订阅链接" />
-            </>
-          ) : (
-            <SubscriptionFields name={line.name} />
+          {subscription ? <SubscriptionLinks url={subscription} /> : (
+            <SubscriptionFields key={editId} lines={state.lines} selected={editing?.line_ids ?? selected ?? [line!.id]}
+              name={editing?.name ?? line?.name ?? "合并订阅"} policy={editing?.policy} />
           )}
-          {state.subscriptions.filter((s) => s.line_ids.includes(line.id)).map((s) => (
+          {!subscription && !selected && state.subscriptions.filter((s) => s.line_ids.includes(line!.id)).map((s) => (
             <div key={s.id} className="space-y-1.5 rounded-lg border border-border p-3">
               <p className="text-xs font-medium">{s.name}</p>
-              <SubscriptionRecords subscription={s} />
+              <SubscriptionRecords subscription={s} saved={saved} onEdit={() => setEditId(s.id)} />
             </div>
           ))}
         </div>

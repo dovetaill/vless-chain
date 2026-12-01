@@ -4,6 +4,14 @@ use futures_util::StreamExt;
 #[path = "core_verification.rs"]
 pub(super) mod core_verification;
 
+use chain_panel::ctl::maintenance::{MAINTENANCE_SOCKET, maintenance_response};
+
+pub(super) fn maintenance_installed() -> bool {
+    std::path::Path::new(MAINTENANCE_SOCKET).exists()
+        || std::path::Path::new("/etc/init.d/chain-maintenance").exists()
+        || std::path::Path::new("/etc/systemd/system/chain-maintenance.socket").exists()
+}
+
 pub fn routes(router: Router<App>) -> Router<App> {
     router
         .route("/api/fleet", get(view))
@@ -228,16 +236,16 @@ pub async fn request(
         );
         bytes.extend_from_slice(&chunk);
     }
-    let value: Value = serde_json::from_slice(&bytes).with_context(|| {
+    let decoded = serde_json::from_slice::<Value>(&bytes).with_context(|| {
         format!("远端 HTTP {} 响应不是 JSON；可能正在重启或入口暂不可用，操作结果需重新查询", status.as_u16())
-    })?;
-    ensure!(
-        status.is_success(),
-        "远端 HTTP {}：{}",
-        status.as_u16(),
-        value["error"].as_str().unwrap_or("请求失败")
-    );
-    Ok(value)
+    }).and_then(|value| {
+        ensure!(status.is_success(), "远端 HTTP {}：{}", status.as_u16(), value["error"].as_str().unwrap_or("请求失败"));
+        Ok(value)
+    });
+    if status == StatusCode::SERVICE_UNAVAILABLE && path.split('?').next() == Some("/api/federation/task") {
+        return decoded.context(status);
+    }
+    decoded
 }
 fn check_maintenance_version(state: &Value, request: &Value) -> Result<()> {
     let Some(version) = state["version"].as_str() else { return Ok(()) };
@@ -269,8 +277,8 @@ async fn disconnect(State(app): State<App>, Path(id): Path<String>) -> ApiResult
     Ok(Json(json!({"ok":true,"remote_revoked":remote_revoked,"warning":warning})))
 }
 async fn revoke(State(app): State<App>) -> ApiResult<Json<Value>> {
-    edit(&app, |d| {
-        d.fleet.controller_hash.clear();
+    let revoked = edit(&app, |d| {
+        let revoked = std::mem::take(&mut d.fleet.controller_hash);
         d.fleet.controller_name.clear();
         d.fleet.invitation_hash.clear();
         d.monitoring.override_policy = None;
@@ -279,14 +287,9 @@ async fn revoke(State(app): State<App>) -> ApiResult<Json<Value>> {
             notice.telegram_done = true;
             notice.mail_done = true;
         }
-        Ok(())
+        Ok(revoked)
     })?;
-    app.tickets.lock().unwrap().clear();
-    let delegated = std::mem::take(&mut *app.delegated_sessions.lock().unwrap());
-    app.sessions
-        .lock()
-        .unwrap()
-        .retain(|hash, _| !delegated.contains(hash));
+    app.tickets.lock().unwrap().retain(|_, (_, owner)| owner != &revoked);
     Ok(Json(json!({"ok":true})))
 }
 async fn set_policy(
@@ -319,6 +322,12 @@ async fn receive_policy(
 }
 async fn remote_state(State(app): State<App>) -> Json<Value> {
     let Json(mut value) = state(State(app.clone())).await;
+    for line in value["lines"].as_array_mut().into_iter().flatten() {
+        line["access"]["tls"]["key"] = json!("");
+        for path in ["/access/reality/credentials/private_key", "/access/reality/private_key", "/reality/private_key"] {
+            if let Some(key) = line.pointer_mut(path) { *key = json!(""); }
+        }
+    }
     for key in ["customers", "customer_plans", "payments", "rental_orders", "payment_adjustments", "subscriptions", "pending_imports"] {
         value[key] = json!([]);
     }
@@ -336,46 +345,68 @@ fn release_version(release: &Value) -> Result<&str> {
         .filter(|version| chain_panel::ctl::package::version(version).is_ok()).context("正式发行版本标签无效")?;
     Ok(version)
 }
+
+async fn cached_release(key: &str, fetch: impl Future<Output = Result<Value>>) -> Result<Value> {
+    use tokio::{sync::OnceCell, time::Instant};
+    type Entry = Arc<OnceCell<(Instant, Value)>>;
+    static CACHE: Mutex<BTreeMap<String, Entry>> = Mutex::new(BTreeMap::new());
+    let entry = {
+        let mut cache = CACHE.lock().unwrap();
+        cache.retain(|_, entry| match entry.get() {
+            Some((at, _)) => at.elapsed() < Duration::from_secs(300),
+            None => Arc::strong_count(entry) > 1,
+        });
+        cache.entry(key.to_owned()).or_default().clone()
+    };
+    let (_, value) = entry.get_or_try_init(|| async {
+        let value = fetch.await?;
+        Ok::<_, anyhow::Error>((Instant::now(), value))
+    }).await?;
+    Ok(value.clone())
+}
+
 async fn release_info(Path(version): Path<String>) -> ApiResult<Json<Value>> {
     if version != "latest" && chain_panel::ctl::package::version(&version).is_err() {
         return Err(error(StatusCode::BAD_REQUEST, "正式版本无效"));
     }
+    Ok(Json(cached_release(&version, fetch_release(&version)).await?))
+}
+
+async fn fetch_release(version: &str) -> Result<Value> {
     let client = reqwest::Client::builder()
         .no_proxy()
         .timeout(Duration::from_secs(20))
         .redirect(reqwest::redirect::Policy::none())
         .user_agent("chain-panel")
-        .build()
-        .map_err(anyhow::Error::from)?;
+        .build()?;
     let endpoint = if version == "latest" { "latest".to_string() } else { format!("tags/v{version}") };
     let release: Value = client
         .get(format!(
             "https://api.github.com/repos/dovetaill/vless-chain/releases/{endpoint}"
         ))
         .send()
-        .await
-        .map_err(anyhow::Error::from)?
-        .error_for_status()
-        .map_err(anyhow::Error::from)?
+        .await?
+        .error_for_status()?
         .json()
-        .await
-        .map_err(anyhow::Error::from)?;
+        .await?;
     let resolved = release_version(&release)?;
-    if version != "latest" && version != resolved {
-        return Err(error(StatusCode::BAD_REQUEST, "发行版本不匹配"));
-    }
+    ensure!(version == "latest" || version == resolved, "发行版本不匹配");
     let version = resolved;
     let response = client.get(format!("https://raw.githubusercontent.com/dovetaill/vless-chain/v{version}/panel/src/core-versions.json"))
-        .send().await.map_err(anyhow::Error::from)?;
+        .send().await?;
     let versions: Value = if response.status() == StatusCode::NOT_FOUND { json!({}) } else {
-        response.error_for_status().map_err(anyhow::Error::from)?.json().await.map_err(anyhow::Error::from)?
+        response.error_for_status()?.json().await?
     };
-    let constant = |key: &str| versions[key].as_str().filter(|v| chain_panel::ctl::package::version(v).is_ok()).unwrap_or_default();
-    Ok(Json(
-        json!({"version":version,"xray":constant("xray"),"mihomo":constant("mihomo")}),
-    ))
+    let constant = |key: &str| -> Result<&str> {
+        let Some(value) = versions.get(key) else { return Ok("") };
+        let version = value.as_str().context("推荐内核版本无效")?;
+        chain_panel::ctl::package::core_version(version).context("推荐内核版本无效")?;
+        Ok(version)
+    };
+    Ok(json!({"version":version,"xray":constant("xray")?,"mihomo":constant("mihomo")?}))
 }
 async fn probe_document(State(app): State<App>) -> Json<Value> {
+    let local = chain_panel::local_agent::node_id(app.token_file.parent().unwrap());
     let s = app.store.lock().unwrap();
     let d = &s.doc;
     let mut nodes = d.applied_nodes.clone();
@@ -388,7 +419,7 @@ async fn probe_document(State(app): State<App>) -> Json<Value> {
         .applied_lines
         .iter()
         .filter(|l| {
-            matches!(
+            local.as_ref().is_none_or(|id| l.hops.iter().any(|h| &h.node_id == id)) && matches!(
                 chain_panel::rental::status(d, l, now()),
                 "active" | "offline"
             )
@@ -399,6 +430,8 @@ async fn probe_document(State(app): State<App>) -> Json<Value> {
         nodes,
         lines,
         externals: d.applied_externals.clone(),
+        access_policies: d.access_policies.clone(),
+        rule_sources: d.rule_sources.clone(),
         ..Default::default()
     }))
 }
@@ -434,7 +467,7 @@ async fn ticket(State(app): State<App>) -> ApiResult<Json<Value>> {
     let mut tickets = app.tickets.lock().unwrap();
     tickets.retain(|_, (expires, _)| *expires > now());
     if tickets.len() >= 100 {
-        return Err(error(StatusCode::TOO_MANY_REQUESTS, "登录票据过多"));
+        return Err(anyhow::anyhow!("登录票据过多").context(StatusCode::TOO_MANY_REQUESTS).into());
     }
     tickets.insert(digest(&value), (now() + 60, controller));
     Ok(Json(json!({"ticket":value})))
@@ -453,23 +486,24 @@ async fn exchange(
     app.auth.check_rate_limit(&bucket)?;
     let store = app.store.lock().unwrap();
     let controller = &store.doc.fleet.controller_hash;
-    let valid = app
+    let ticket = app
         .tickets
         .lock()
         .unwrap()
         .remove(&digest(&input.ticket))
-        .is_some_and(|(expiry, owner)| {
-            expiry > now() && !controller.is_empty() && equal(&owner, controller)
+        .filter(|(expiry, owner)| {
+            *expiry > now() && !controller.is_empty() && equal(owner, controller)
         });
     drop(store);
-    if !valid {
+    let Some((_, owner)) = ticket else {
         app.auth.record_failure(&bucket);
         return Err(error(
             StatusCode::UNAUTHORIZED,
             "登录链接已失效，请从总控重新跳转",
         ));
-    }
-    Ok(session_response_as(&app, true))
+    };
+    app.sessions.lock().unwrap().remove(&digest(&cookie(&headers)));
+    member_session_response(&app, Actor { id: "controller".into(), name: "总控委托管理员".into(), role: Role::Admin }, Some(owner))
 }
 async fn remote_login(State(app): State<App>, Path(id): Path<String>) -> ApiResult<Json<Value>> {
     let r = remote(&app, &id)?;
@@ -482,28 +516,8 @@ async fn remote_login(State(app): State<App>, Path(id): Path<String>) -> ApiResu
 }
 
 pub async fn maintenance(value: Value) -> Result<Value> {
-    use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
-    let stream = tokio::net::UnixStream::connect("/run/chain-maintenance/control.sock")
-        .await
-        .context("尚未安装 Linux systemd / OpenRC 远程维护组件，请先在该 VPS 手工更新")?;
-    let (read, mut write) = stream.into_split();
-    write
-        .write_all(format!("{}\n", serde_json::to_string(&value)?).as_bytes())
-        .await?;
-    let mut line = String::new();
-    tokio::time::timeout(
-        Duration::from_secs(5),
-        tokio::io::BufReader::new(read).read_line(&mut line),
-    )
-    .await??;
-    ensure!(line.len() <= 65536, "维护响应过大");
-    let result: Value = serde_json::from_str(&line)?;
-    ensure!(
-        result["state"].is_string() || result["error"].is_null(),
-        "{}",
-        result["error"].as_str().unwrap_or("维护失败")
-    );
-    Ok(result)
+    let connection = tokio::net::UnixStream::connect(MAINTENANCE_SOCKET).await;
+    maintenance_response(value, connection, maintenance_installed()).await
 }
 async fn core_releases(Path(core): Path<String>) -> ApiResult<Json<Value>> {
     Ok(Json(load_core_releases(&core).await?))
@@ -514,6 +528,10 @@ async fn load_core_releases(core: &str) -> Result<Value> {
         "mihomo" => "MetaCubeX/mihomo",
         _ => anyhow::bail!("内核无效"),
     };
+    cached_release(core, fetch_core_releases(core, repo)).await
+}
+
+async fn fetch_core_releases(core: &str, repo: &str) -> Result<Value> {
     let recommended: Value = serde_json::from_str(include_str!("core-versions.json"))?;
     let client = reqwest::Client::builder().https_only(true).user_agent("chain-panel")
         .timeout(Duration::from_secs(15)).build()?;
@@ -536,7 +554,7 @@ async fn load_core_releases(core: &str) -> Result<Value> {
     let mut versions = Vec::new();
     for release in releases.iter().filter(|r| r["draft"] == false) {
         let Some(version) = release["tag_name"].as_str().and_then(|tag| tag.strip_prefix('v')) else { continue };
-        if chain_panel::ctl::package::version(version).is_ok() && !versions.iter().any(|v: &Value| v["version"] == version) {
+        if chain_panel::ctl::package::core_version(version).is_ok() && !versions.iter().any(|v: &Value| v["version"] == version) {
             versions.push(json!({"version":version,"prerelease":release["prerelease"] == true}));
         }
     }
@@ -632,7 +650,7 @@ async fn task_submit(State(app): State<App>, Extension(actor): Extension<Actor>,
         chain_panel::ctl::cores::validate(&value)?;
         let id = value["id"].as_str().context("缺少任务 ID")?;
         core_verification::register_local(&app, id).await
-            .map_err(|e| error(StatusCode::CONFLICT, &format!("未提交内核升级：{e:#}")))?;
+            .map_err(|e| ApiError::from_error(e.context("未提交内核升级"), StatusCode::CONFLICT))?;
         if app.store.lock().unwrap().doc.fleet.local_core_checks.contains_key(id) {
             value["keep_agent_on_failure"] = json!(true);
         }
@@ -1061,9 +1079,7 @@ async fn work_target(app: &App, job: &Value, index: usize) -> Result<()> {
                     };
                 } else {
                     let mut check = serde_json::from_value(target["core_check"].clone())?;
-                    if valid_receipt && !matches!(result["state"].as_str(), Some("queued" | "running")) {
-                        core_verification::update(app, Some(&remote), &result, &mut check).await;
-                    } else if valid_receipt {
+                    if valid_receipt {
                         core_verification::update(app, Some(&remote), &result, &mut check).await;
                     }
                     result["verification"] = if result["state"] == "failed" && result["core_version"].is_null() {
@@ -1241,6 +1257,43 @@ async fn verify_remote(app: &App, remote: &Remote) -> Result<String> {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn maintenance_handoff_and_truncated_receipts_return_503() -> Result<()> {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
+        let task = json!({"action":"status","id":id()});
+        use std::io::ErrorKind;
+        let missing = ApiError::from(maintenance_response(task.clone(), Err::<tokio::io::DuplexStream, _>(ErrorKind::NotFound.into()), false).await.unwrap_err());
+        assert!(missing.1.contains("尚未安装") && missing.0 != StatusCode::SERVICE_UNAVAILABLE);
+        let query = |stream| maintenance_response(task.clone(), stream, true);
+        for kind in [ErrorKind::NotFound, ErrorKind::ConnectionRefused, ErrorKind::BrokenPipe, ErrorKind::ConnectionReset] {
+            assert_eq!(ApiError::from(query(Err(kind.into())).await.unwrap_err()).0, StatusCode::SERVICE_UNAVAILABLE);
+        }
+        for (reply, expected) in [
+            ("", StatusCode::SERVICE_UNAVAILABLE),
+            ("{", StatusCode::SERVICE_UNAVAILABLE),
+            ("timeout", StatusCode::SERVICE_UNAVAILABLE),
+            ("{\"error\":\"维护操作无效\"}\n", StatusCode::BAD_REQUEST),
+        ] {
+            let (client, mut stream) = tokio::io::duplex(1024);
+            let task = &task;
+            let server = async move {
+                let mut line = String::new();
+                tokio::io::BufReader::new(&mut stream).read_line(&mut line).await?;
+                assert_eq!(&serde_json::from_str::<Value>(&line)?, task);
+                if reply == "timeout" {
+                    tokio::time::sleep(Duration::from_secs(6)).await;
+                } else {
+                    stream.write_all(reply.as_bytes()).await?;
+                }
+                Ok::<_, anyhow::Error>(())
+            };
+            let (result, served) = tokio::join!(query(Ok(client)), server);
+            served?;
+            assert_eq!(ApiError::from(result.unwrap_err()).0, expected);
+        }
+        Ok(())
+    }
     #[test]
     fn old_maintenance_cannot_repeat_the_security_upgrade_deadlock() {
         for version in ["0.2.67", "0.2.68"] {
@@ -1493,20 +1546,45 @@ pub(crate) mod tests {
         release["tag_name"] = json!("v../../main");
         assert!(release_version(&release).is_err());
     }
+
+    #[tokio::test(start_paused = true)]
+    async fn github_release_cache_coalesces_successes_expires_and_retries_errors() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let calls = AtomicUsize::new(0);
+        let key = id();
+        let fetch = || async {
+            let call = calls.fetch_add(1, Ordering::SeqCst);
+            tokio::task::yield_now().await;
+            Ok(json!(call))
+        };
+        let (a, b) = tokio::join!(cached_release(&key, fetch()), cached_release(&key, fetch()));
+        assert_eq!(a.unwrap(), 0);
+        assert_eq!(b.unwrap(), 0);
+        tokio::time::advance(Duration::from_secs(299)).await;
+        assert_eq!(cached_release(&key, fetch()).await.unwrap(), 0);
+        tokio::time::advance(Duration::from_secs(1)).await;
+        assert!(cached_release(&key, async { anyhow::bail!("GitHub unavailable") }).await.is_err());
+        assert_eq!(cached_release(&key, fetch()).await.unwrap(), 1);
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        let release = json!({"version":"999.0.0"});
+        cached_release("999.0.0", async { Ok(release.clone()) }).await.unwrap();
+        assert_eq!(release_info(Path("999.0.0".into())).await.unwrap().0, release);
+        let cores = json!({"versions":[{"version":"1.2.3-rc.1","prerelease":true}]});
+        cached_release("mihomo", async { Ok(cores.clone()) }).await.unwrap();
+        assert_eq!(load_core_releases("mihomo").await.unwrap(), cores);
+    }
     pub(crate) fn app(dir: &std::path::Path) -> App {
-        let conn = Connection::open_in_memory().unwrap();
-        conn.execute_batch("CREATE TABLE state(id INTEGER PRIMARY KEY,body TEXT NOT NULL)")
-            .unwrap();
+        let conn = open_panel_database(std::path::Path::new(":memory:")).unwrap();
         App {
             traffic_uploads: Default::default(),
             diagnostics: Arc::new(diagnostics_api::Broker::default()),
             store: Arc::new(Mutex::new(Store {
                 conn,
                 doc: Document::default(),
+                compiled: Default::default(),
             })),
             sessions: Default::default(),
             tickets: Default::default(),
-            delegated_sessions: Default::default(),
             admin_hash: Arc::new(Mutex::new(digest("test"))),
             token_file: dir.join("token"),
             auth: Arc::new(chain_panel::security::AuthState::default()),
@@ -1943,8 +2021,8 @@ pub(crate) mod tests {
         let actor = Actor { id: member_id.clone(), name: "财务成员".into(), role: Role::Finance };
         app.store.lock().unwrap().doc.operator_members.push(OperatorMember { id: member_id.clone(), name: actor.name.clone(),
             role: actor.role, token_hash: digest("member-key"), created_at: now(), revoked_at: 0 });
-        app.sessions.lock().unwrap().insert(digest("member-session"), Session { expires: now() + 600, actor: actor.clone() });
-        app.sessions.lock().unwrap().insert(digest("admin-session"), Session { expires: now() + 600, actor: Actor::admin() });
+        app.sessions.lock().unwrap().insert(digest("member-session"), Session { expires: now() + 600, actor: actor.clone(), delegated_by: None });
+        app.sessions.lock().unwrap().insert(digest("admin-session"), Session { expires: now() + 600, actor: Actor::admin(), delegated_by: None });
         let router = Router::new()
             .route("/api/state", get(state_view))
             .route("/api/customers", post(|Extension(actor): Extension<Actor>| async move { Json(json!(actor)) }))
@@ -1952,7 +2030,7 @@ pub(crate) mod tests {
             .route("/api/fleet/{id}/forward", post(|| async { "must not reach" }))
             .route("/api/fleet/{id}/login", post(|| async { "must not reach" }))
             .route("/api/federation/ticket", post(|| async { "must not reach" }))
-            .route("/api/federation/login", post(|| async { "must not reach" }))
+            .route("/api/federation/login", post(exchange))
             .route("/api/security/members/{id}/revoke", post(security_api::revoke_member))
             .layer(middleware::from_fn_with_state(app.clone(), guard))
             .with_state(app.clone());
@@ -1967,11 +2045,12 @@ pub(crate) mod tests {
             ("POST", format!("/api/fleet/{member_id}/forward")),
             ("POST", format!("/api/fleet/{member_id}/login")),
             ("POST", "/api/federation/ticket".into()),
-            ("POST", "/api/federation/login".into()),
         ] {
             let response = service.call(request(method, &path, "member-session", json!({}))).await.unwrap();
             assert_eq!(response.status(), StatusCode::FORBIDDEN, "{path}");
         }
+        let response = service.call(request("POST", "/api/federation/login", "member-session", json!({"ticket":"invalid"}))).await.unwrap();
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
         let response = service.call(request("POST", "/api/customers", "member-session", json!({"actor":"administrator"}))).await.unwrap();
         assert_eq!(response.status(), StatusCode::OK);
         let body: Value = serde_json::from_slice(&to_bytes(response.into_body(), 65536).await.unwrap()).unwrap();
@@ -1987,6 +2066,12 @@ pub(crate) mod tests {
         assert!(app.sessions.lock().unwrap().contains_key(&digest("admin-session")));
         assert_eq!(service.call(request("GET", "/api/state", "member-session", json!({}))).await.unwrap().status(), StatusCode::UNAUTHORIZED);
         assert_eq!(service.call(request("GET", "/api/state", "admin-session", json!({}))).await.unwrap().status(), StatusCode::OK);
+        app.store.lock().unwrap().conn.execute_batch("CREATE TRIGGER fail_audit BEFORE INSERT ON operator_audit_log BEGIN SELECT RAISE(ABORT,'audit failed'); END").unwrap();
+        let completed = service.call(request("POST", "/api/customers", "admin-session", json!({}))).await.unwrap();
+        assert_eq!(completed.status(), StatusCode::OK);
+        assert!(completed.headers().contains_key("x-chain-audit-error"));
+        let body: Value = serde_json::from_slice(&to_bytes(completed.into_body(), 65536).await.unwrap()).unwrap();
+        assert_eq!(body["role"], "admin");
     }
 
     #[tokio::test]
@@ -2007,6 +2092,98 @@ pub(crate) mod tests {
             .header("authorization", "Bearer customer-query-token")
             .body(Body::empty()).unwrap();
         assert_eq!(service.call(request).await.unwrap().status(), StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+    async fn batch3_revoke_invalidates_sessions_even_when_exchange_is_still_issuing() {
+        use axum::body::Body;
+        use hyper::service::Service;
+        let dir = tempfile::tempdir().unwrap();
+        let app = app(dir.path());
+        let member = Actor { id: id(), name: "成员".into(), role: Role::Viewer };
+        {
+            let mut store = app.store.lock().unwrap();
+            store.doc.fleet.controller_hash = digest("first-controller");
+            store.doc.operator_members.push(OperatorMember { id: member.id.clone(), name: member.name.clone(),
+                role: member.role, token_hash: digest("member"), created_at: now(), revoked_at: 0 });
+        }
+        app.sessions.lock().unwrap().insert(digest("old-member"), Session { expires: now()+60, actor: member, delegated_by: None });
+        let router = Router::new().route("/api/federation/login", post(exchange))
+            .route("/api/security/members", get(security_api::members))
+            .layer(middleware::from_fn_with_state(app.clone(), guard)).with_state(app.clone());
+        let service = hyper_util::service::TowerToHyperService::new(router);
+        let first = ticket(State(app.clone())).await.unwrap().0;
+        let login = Request::post("/api/federation/login").header("cookie", "chain_session=old-member")
+            .header("x-chain-request", "1").header("content-type", "application/json")
+            .body(Body::from(first.to_string())).unwrap();
+        let issued = service.call(login).await.unwrap();
+        assert_eq!(issued.status(), StatusCode::OK);
+        let check = |res: &Response| Request::get("/api/security/members")
+            .header("cookie", res.headers()["set-cookie"].to_str().unwrap().split(';').next().unwrap()).body(Body::empty()).unwrap();
+        assert_eq!(service.call(check(&issued)).await.unwrap().status(), StatusCode::OK);
+        assert!(!app.sessions.lock().unwrap().contains_key(&digest("old-member")));
+
+        let second: Ticket = serde_json::from_value(ticket(State(app.clone())).await.unwrap().0).unwrap();
+        let hash = digest(&second.ticket);
+        // Hold issuance after ticket consumption, then revoke before the session can be inserted.
+        let held = app.sessions.lock().unwrap();
+        let pending = tokio::spawn(exchange(State(app.clone()), HeaderMap::new(), None, Json(second)));
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while app.tickets.lock().unwrap().contains_key(&hash) { tokio::task::yield_now().await; }
+        }).await.unwrap();
+        let mut revoking = tokio::spawn(revoke(State(app.clone())));
+        let revoked = tokio::time::timeout(Duration::from_secs(2), &mut revoking).await;
+        drop(held);
+        assert_eq!(revoked.unwrap().unwrap().unwrap().0["ok"], true);
+        let late = pending.await.unwrap().unwrap();
+        for res in [&issued, &late] {
+            assert_eq!(service.call(check(res)).await.unwrap().status(), StatusCode::UNAUTHORIZED);
+        }
+        app.store.lock().unwrap().doc.fleet.controller_hash = digest("second-controller");
+        assert_eq!(service.call(check(&late)).await.unwrap().status(), StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
+    async fn batch3_fleet_snapshot_redacts_private_keys_and_full_ticket_pool_returns_429() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = app(dir.path());
+        let mut doc = rental_public::tests::document();
+        doc.fleet.controller_hash = digest("controller");
+        doc.lines[0].access.tls.key = "fixture-tls-key".into();
+        doc.lines[0].access.reality = Some(serde_json::from_value(json!({"target":"example.com:443","server_name":"example.com",
+            "credentials":{"private_key":"fixture-reality-key","public_key":"public","short_id":"ab"}})).unwrap());
+        app.store.lock().unwrap().doc = doc;
+        let remote = remote_state(State(app.clone())).await.0;
+        assert!(!remote.to_string().contains("fixture-tls-key") && !remote.to_string().contains("fixture-reality-key"));
+        assert_eq!(remote["lines"][0]["access"]["reality"]["credentials"]["public_key"], "public");
+        assert_eq!(app.store.lock().unwrap().doc.lines[0].access.tls.key, "fixture-tls-key");
+        for _ in 0..100 { assert!(ticket(State(app.clone())).await.is_ok()); }
+        assert_eq!(ticket(State(app)).await.unwrap_err().into_response().status(), StatusCode::TOO_MANY_REQUESTS);
+    }
+
+    #[tokio::test]
+    async fn batch3_member_logins_cannot_evict_an_admin() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = app(dir.path());
+        let role = Role::Viewer;
+        app.store.lock().unwrap().doc.operator_members.push(OperatorMember { id: id(), name: "成员".into(),
+            role, token_hash: digest("member"), created_at: now(), revoked_at: 0 });
+        let mut admin = Session { expires: now()+60, actor: Actor::admin(), delegated_by: None };
+        app.sessions.lock().unwrap().insert("online-admin".into(), admin.clone());
+        for _ in 0..105 {
+            assert_eq!(login(State(app.clone()), HeaderMap::new(), None, Json(Login {token:"member".into(), code:String::new()}))
+                .await.unwrap().status(), StatusCode::OK);
+        }
+        {
+            let mut sessions = app.sessions.lock().unwrap();
+            assert_eq!(sessions.len(), 100);
+            assert!(sessions.contains_key("online-admin"));
+            admin.expires += 10;
+            sessions.values_mut().for_each(|s| *s = admin.clone());
+        }
+        assert_eq!(login(State(app.clone()), HeaderMap::new(), None, Json(Login {token:"member".into(), code:String::new()}))
+            .await.unwrap_err().0, StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(app.sessions.lock().unwrap().len(), 100);
     }
 
     #[tokio::test]
@@ -2154,9 +2331,9 @@ pub(crate) mod tests {
         app.sessions
             .lock()
             .unwrap()
-            .insert("independent-session".into(), Session { expires: now() + 600, actor: Actor::admin() });
+            .insert("independent-session".into(), Session { expires: now() + 600, actor: Actor::admin(), delegated_by: None });
         let _ = revoke(State(app.clone())).await.unwrap();
-        assert_eq!(app.sessions.lock().unwrap().len(), 1);
+        assert_eq!(app.sessions.lock().unwrap().values().filter(|s| s.actor(&[], "", now()).is_some()).count(), 1);
         assert!(
             app.sessions
                 .lock()

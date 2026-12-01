@@ -1,3 +1,4 @@
+import { safeStorage, requestId } from "../lib/utils";
 import type { Check, Line, PanelState } from "../types";
 
 export type Remote = {
@@ -68,6 +69,8 @@ export function taskStatus(task: Task) {
 }
 export const statuses: Record<string, string> = {
   pending: "等待执行",
+  submitting: "正在提交",
+  checking: "提交结果待确认",
   queued: "已排队",
   running: "执行中",
   succeeded: "成功",
@@ -87,25 +90,22 @@ export const actions: Record<string, string> = {
   enable: "启用所选代理",
   disable: "停用所选代理",
 };
-export function requestId() {
-  const b = crypto.getRandomValues(new Uint8Array(16));
-  b[6] = (b[6] & 15) | 64;
-  b[8] = (b[8] & 63) | 128;
-  const h = Array.from(b, (v) => v.toString(16).padStart(2, "0")).join("");
-  return `${h.slice(0, 8)}-${h.slice(8, 12)}-${h.slice(12, 16)}-${h.slice(16, 20)}-${h.slice(20)}`;
-}
 export function coreDecisionId(task: string, action: string) {
-  const key = `chain-maintenance-${action}`;
-  const [previous, id] = (localStorage.getItem(key) || "").split("/");
-  if (previous === task && id) return id;
-  const next = requestId();
-  localStorage.setItem(key, `${task}/${next}`);
-  return next;
+  const key = `chain-maintenance:${action}:${task}`;
+  const existing = safeStorage.getItem(key);
+  if (existing) return existing;
+  const legacyKey = `chain-maintenance-${action}`;
+  const [previous, legacyId] = (safeStorage.getItem(legacyKey) || "").split("/");
+  const id = previous === task && legacyId ? legacyId : requestId();
+  safeStorage.setItem(key, id);
+  if (previous === task) safeStorage.removeItem(legacyKey);
+  return id;
 }
-export function forgetFailedDecision(result: { id: string; action?: string; state: string }) {
-  if (result.state !== "failed" || !["core-confirm", "core-reject"].includes(result.action || "")) return;
-  const key = `chain-maintenance-${result.action}`;
-  if (localStorage.getItem(key)?.endsWith(`/${result.id}`)) localStorage.removeItem(key);
+
+export function forgetFailedDecision(result: { id: string; action?: string; state: string; task_id?: string }, task = result.task_id) {
+  if (!task || result.state !== "failed" || !["core-confirm", "core-reject"].includes(result.action || "")) return;
+  const key = `chain-maintenance:${result.action}:${task}`;
+  if (safeStorage.getItem(key) === result.id) safeStorage.removeItem(key);
 }
 export const PAGE_SIZE = 20;
 export function recent(at: number | undefined, now: number) {

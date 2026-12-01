@@ -1,5 +1,9 @@
 export class ApiError extends Error {
-  constructor(message: string, public status: number) { super(message); }
+  constructor(message: string, public status: number, public unreadable = false) { super(message); }
+}
+export function isAmbiguousError(error: unknown): boolean {
+  return !(error instanceof ApiError) || error.unreadable ||
+    error.status >= 500 || error.status === 408 || error.status === 429;
 }
 export function remoteApi(remote: string): typeof api {
   return (path, method = 'GET', body, signal) => api(`/fleet/${encodeURIComponent(remote)}/forward`, 'POST', { path, method, body }, signal);
@@ -19,9 +23,9 @@ export async function api<T>(path: string, method = 'GET', body?: unknown, signa
   const text = await response.text();
   let result;
   try { result = JSON.parse(text); }
-  catch { throw new ApiError(`服务器返回了无法读取的响应 (${response.status})`, response.status); }
+  catch { throw new ApiError(`服务器返回了无法读取的响应 (${response.status})`, response.status, true); }
   if (!response.ok) {
-    throw new ApiError(result.error || `请求失败 (${response.status})`, response.status);
+    throw new ApiError(result?.error || `请求失败 (${response.status})`, response.status);
   }
   return result;
 }

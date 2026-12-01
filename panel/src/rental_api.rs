@@ -86,7 +86,7 @@ pub async fn save_rental(
         ensure!(
             doc.lines
                 .iter()
-                .any(|l| l.id == id && l.kind == Kind::Vless),
+                .any(|l| l.id == id),
             "代理不存在"
         );
         ensure!(chain_panel::plans::for_line(doc, &id).is_none(), "该线路属于共享套餐，请在客户套餐中管理权益和报价");
@@ -102,7 +102,7 @@ pub async fn save_rental(
         );
         r.customer_id = input.customer_id;
         r.prices = input.prices;
-        schedule(doc, std::slice::from_ref(&id))?;
+        patch_deployed_specs(doc, DeployedPatch::Lease(std::slice::from_ref(&id)))?;
         Ok(results(doc, std::slice::from_ref(&id)))
     })?;
     Ok(Json(value))
@@ -141,7 +141,7 @@ fn selection(doc: &Document, ids: &[String]) -> Result<()> {
         "代理选择有重复"
     );
     ensure!(
-        ids.iter().all(|id| doc.lines.iter().any(|l| l.id == *id && l.kind == Kind::Vless)
+        ids.iter().all(|id| doc.lines.iter().any(|l| l.id == *id)
             || doc.customer_plans.iter().any(|plan| plan.key() == *id)),
         "所选代理或套餐不存在"
     );
@@ -157,22 +157,11 @@ fn billing_target<'a>(doc: &'a Document, id: &str) -> Result<(&'a str, &'a Renta
         ensure!(plan.customer_id == lease.customer_id, "套餐客户与租赁归属不一致，请先核对");
         Ok((&plan.name, lease))
     } else {
-        let line = doc.lines.iter().find(|l| l.id == id && l.kind == Kind::Vless).context("代理不存在")?;
+        let line = doc.lines.iter().find(|l| l.id == id).context("代理不存在")?;
         Ok((&line.name, lease))
     }
 }
 
-fn target_lines(doc: &Document, ids: &[String]) -> Result<Vec<String>> {
-    let mut lines = BTreeSet::new();
-    for id in ids {
-        if id.starts_with("plan:") {
-            let plan = doc.customer_plans.iter().find(|p| p.key() == *id).context("共享套餐不存在")?;
-            lines.extend(plan.lines().cloned());
-        } else { lines.insert(id.clone()); }
-    }
-    ensure!(lines.iter().all(|id| doc.lines.iter().any(|line| line.id == *id)), "关联代理已删除，请核对服务范围");
-    Ok(lines.into_iter().collect())
-}
 struct ResolvedRenewalItem {
     line_id: String,
     line_name: String,
@@ -257,7 +246,7 @@ fn apply_resolved_renewal(
         doc.rentals.insert(id, lease);
     }
     doc.payments.extend(records.clone());
-    schedule(doc, &input.line_ids)?;
+    patch_deployed_specs(doc, DeployedPatch::Lease(&input.line_ids))?;
     Ok(records)
 }
 
@@ -467,14 +456,16 @@ fn adjust_payment(doc: &mut Document, input: &AdjustmentInput, at: u64, actor: O
         }
         _ => anyhow::bail!("请选择人工退款或金额纠错"),
     };
-    let affected_line_ids = if input.disable_line { target_lines(doc, std::slice::from_ref(&payment.line_id))? } else { vec![] };
+    let affected_line_ids = if input.disable_line {
+        target_lines(doc, std::slice::from_ref(&payment.line_id))?.into_iter().collect()
+    } else { vec![] };
     if input.disable_line {
         if payment.line_id.starts_with("plan:") || input.expected_line_ids.is_some() {
             let expected: BTreeSet<_> = input.expected_line_ids.as_ref().context("请明确确认套餐全部成员的停用范围")?.iter().cloned().collect();
             ensure!(expected == affected_line_ids.iter().cloned().collect(), "停用范围已变化，请重新核对套餐成员和线路");
         }
         for line in doc.lines.iter_mut().filter(|l| affected_line_ids.contains(&l.id)) { line.enabled = false; }
-        schedule(doc, std::slice::from_ref(&payment.line_id))?;
+        patch_deployed_specs(doc, DeployedPatch::Enabled(&affected_line_ids, false))?;
     }
     let adjustment = PaymentAdjustment { id: id(), payment_id: payment.id, request_id: input.request_id.clone(),
         request_hash: hash, kind: input.kind.clone(), delta_fen: delta, created: at, note: input.note.trim().into(),
@@ -507,58 +498,6 @@ fn results(doc: &Document, ids: &[String]) -> Value {
     }).collect::<Vec<_>>()})
 }
 
-// Operating fields are patched into the deployed configuration; unrelated drafts stay drafts.
-pub(super) fn schedule(doc: &mut Document, ids: &[String]) -> Result<()> {
-    let mut changed = BTreeSet::new();
-    for id in &target_lines(doc, ids)? {
-        let line = doc
-            .lines
-            .iter()
-            .find(|l| l.id == *id)
-            .context("代理不存在")?
-            .clone();
-        let Some(applied) = doc.applied_lines.iter_mut().find(|l| l.id == *id) else {
-            continue;
-        };
-        applied.enabled = line.enabled;
-        applied.limits = line.limits.clone();
-        let node_id = applied
-            .hops
-            .first()
-            .context("已应用代理缺少入口")?
-            .node_id
-            .clone();
-        let active_line = applied.clone();
-        let lease = chain_panel::plans::lease(doc, id).map(Rental::policy);
-        let resource_ids = chain_panel::resources::pools(doc, &active_line);
-        let node = doc
-            .nodes
-            .iter_mut()
-            .find(|n| n.id == node_id)
-            .context("入口节点不存在")?;
-        let desired = node.desired.as_mut().context("入口节点没有可更新的配置")?;
-        let spec = desired.config["_chain"]
-            .as_array_mut()
-            .context("入口节点配置缺少运营控制")?
-            .iter_mut()
-            .find(|s| s["id"] == *id)
-            .context("入口节点未部署所选代理")?;
-        let before = spec.clone();
-        spec["enabled"] = json!(line.enabled);
-        spec["limits"] = json!(line.limits);
-        spec["lease"] = json!(lease);
-        spec["resource_ids"] = json!(resource_ids);
-        if *spec != before {
-            changed.insert(node_id);
-        }
-    }
-    for node in &mut doc.nodes {
-        if changed.contains(&node.id) {
-            node.desired.as_mut().unwrap().revision = format!("operating-{}", id());
-        }
-    }
-    Ok(())
-}
 
 #[derive(Deserialize)]
 pub struct OperationInput {
@@ -616,23 +555,10 @@ fn remove_selected(doc: &mut Document, ids: &[String]) -> Result<()> {
     for id in ids {
         updated_rentals.remove(id);
     }
-    let active = Document {
-        nodes: doc.applied_nodes.clone(),
-        lines: doc
-            .applied_lines
-            .iter()
-            .filter(|l| !ids.contains(&l.id))
-            .cloned()
-            .collect(),
-        externals: doc.applied_externals.clone(),
-        rentals: updated_rentals.clone(),
-        customer_plans: updated_plans.clone(),
-        customer_ledgers: doc.customer_ledgers.clone(),
-        resources: doc.resources.clone(),
-        rule_sources: doc.rule_sources.clone(),
-        access_policies: doc.access_policies.clone(),
-        ..Default::default()
-    };
+    let mut active = doc.applied_view();
+    active.lines.retain(|line| !ids.contains(&line.id));
+    active.rentals = updated_rentals.clone();
+    active.customer_plans = updated_plans.clone();
     let configs = compile(&active)?;
     for node in &mut doc.nodes {
         if let Some(config) = configs.get(&node.id) {
@@ -675,7 +601,7 @@ fn unlimited(doc: &mut Document, ids: &[String], at: u64) -> Result<()> {
         lease.expires_at = 0;
         lease.paid_months = 0;
     }
-    schedule(doc, ids)
+    patch_deployed_specs(doc, DeployedPatch::Lease(ids))
 }
 pub async fn operate(
     State(app): State<App>,
@@ -693,7 +619,7 @@ pub async fn operate(
                 {
                     line.enabled = input.action == "enable";
                 }
-                schedule(doc, &input.line_ids)?;
+                patch_deployed_specs(doc, DeployedPatch::Enabled(&input.line_ids, input.action == "enable"))?;
             }
             "limits" => {
                 let limits = input.limits.as_ref().context("请填写额度和限速")?;
@@ -705,7 +631,7 @@ pub async fn operate(
                     line.limits = limits.clone();
                     chain_panel::access::validate_line(line)?;
                 }
-                schedule(doc, &input.line_ids)?;
+                patch_deployed_specs(doc, DeployedPatch::Limits(&input.line_ids, limits))?;
             }
             "delete" => remove_selected(doc, &input.line_ids)?,
             "unlimited" => unlimited(doc, &input.line_ids, now())?,
@@ -953,7 +879,8 @@ mod tests {
         let before = serde_json::to_value(&doc.rentals).unwrap();
         let mut request = refund(&payment);
         request.disable_line = true;
-        adjust_payment(&mut doc, &request, 1_800_000_100, None).unwrap();
+        let admin = Actor { id: "admin".into(), name: "管理员".into(), role: Role::Admin };
+        adjust_payment(&mut doc, &request, 1_800_000_100, Some(&admin)).unwrap();
         assert!(!doc.lines[0].enabled);
         assert_eq!(doc.lines[0].limits.monthly_gib, Some(100.0));
         assert_eq!(serde_json::to_value(&doc.rentals).unwrap(), before);
@@ -987,6 +914,71 @@ mod tests {
         let mut request = input();
         request.line_ids = vec![key];
         (doc, request)
+    }
+
+    #[test]
+    fn finance_order_patches_deployed_lease_without_publishing_draft_controls() {
+        let (mut doc, request) = plan_fixture();
+        let finance = Actor { id: "finance".into(), name: "财务".into(), role: Role::Finance };
+        let published = doc.applied_lines[0].clone();
+        let spec = &mut doc.nodes[0].desired.as_mut().unwrap().config["_chain"][0];
+        spec["enabled"] = json!(published.enabled);
+        spec["limits"] = json!(published.limits);
+        spec["access_policy"] = json!({"original":true});
+        doc.lines[0].enabled = !published.enabled;
+        doc.lines[0].limits.upload_mbps = Some(8.0);
+        doc.lines[0].chain = vec!["external:draft".into()];
+        let at = 1_800_000_000;
+        pending_order(&mut doc, &request, at, Some(&finance)).unwrap();
+        let payments = renew_ordered(&mut doc, &request, at, Some(&finance)).unwrap();
+        assert_eq!(payments.len(), 1);
+        assert_eq!(doc.applied_lines[0], published);
+        let spec = &doc.nodes[0].desired.as_ref().unwrap().config["_chain"][0];
+        assert_eq!(spec["lease"], json!(doc.rentals[&request.line_ids[0]].policy()));
+        assert_eq!(spec["resource_ids"][0], request.line_ids[0]);
+        assert_eq!(spec["limits"], json!(published.limits));
+        assert_eq!(spec["enabled"], published.enabled);
+        assert_eq!(spec["access_policy"], json!({"original":true}));
+        let targets = [published.id.clone()];
+        let limits = doc.lines[0].limits.clone();
+        patch_deployed_specs(&mut doc, DeployedPatch::Limits(&targets, &limits)).unwrap();
+        assert_eq!(doc.applied_lines[0].limits, limits);
+        assert_eq!(doc.applied_lines[0].enabled, published.enabled);
+        doc.lines[0].limits.download_mbps = Some(16.0);
+        patch_deployed_specs(&mut doc, DeployedPatch::Enabled(&targets, false)).unwrap();
+        let spec = &doc.nodes[0].desired.as_ref().unwrap().config["_chain"][0];
+        assert_eq!(spec["enabled"], false);
+        assert_eq!(spec["limits"], json!(limits));
+        assert_eq!(doc.applied_lines[0].chain, published.chain);
+    }
+
+    #[tokio::test]
+    async fn finance_quote_and_cancel_preserve_deployed_controls() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = fleet_api::tests::app(dir.path());
+        let (mut doc, _) = plan_fixture();
+        let key = doc.customer_plans.remove(0).key();
+        let lease = doc.rentals.remove(&key).unwrap();
+        doc.rentals.insert("a".into(), lease);
+        let published = doc.applied_lines[0].clone();
+        doc.lines[0].enabled = false;
+        doc.lines[0].limits.monthly_gib = Some(42.0);
+        let spec = &mut doc.nodes[0].desired.as_mut().unwrap().config["_chain"][0];
+        spec["enabled"] = json!(published.enabled);
+        spec["limits"] = json!(published.limits);
+        app.store.lock().unwrap().doc = doc;
+        let quote = RentalInput { customer_id: "customer".into(), prices: Prices { monthly: Some(1500), ..Default::default() } };
+        assert_eq!(save_rental(State(app.clone()), Path("a".into()), Json(quote)).await.unwrap().0["ok"], true);
+        let finance = Actor { id: "finance".into(), name: "财务".into(), role: Role::Finance };
+        let Json(order) = create_order(State(app.clone()), Extension(finance.clone()), Json(input())).await.unwrap();
+        assert_eq!(cancel_order(State(app.clone()), Path(order["id"].as_str().unwrap().into()), Extension(finance)).await.unwrap().0["ok"], true);
+        let store = app.store.lock().unwrap();
+        let spec = &store.doc.nodes[0].desired.as_ref().unwrap().config["_chain"][0];
+        assert_eq!(spec["enabled"], published.enabled);
+        assert_eq!(spec["limits"], json!(published.limits));
+        assert_eq!(store.doc.applied_lines[0], published);
+        assert_eq!(store.doc.rentals["a"].prices.monthly, Some(1500));
+        assert!(store.doc.payments.is_empty());
     }
 
     #[test]
@@ -1040,12 +1032,14 @@ mod tests {
         let ledger = serde_json::to_value(&doc.customer_ledgers).unwrap();
         let mut adjustment = refund(&payment);
         adjustment.disable_line = true;
-        assert!(adjust_payment(&mut doc, &adjustment, 1_800_000_100, None).is_err());
+        let admin = Actor { id: "admin".into(), name: "管理员".into(), role: Role::Admin };
+        assert!(adjust_payment(&mut doc, &adjustment, 1_800_000_100, Some(&admin)).is_err());
         adjustment.expected_line_ids = Some(vec!["a".into()]);
-        assert!(adjust_payment(&mut doc, &adjustment, 1_800_000_100, None).is_err());
+        assert!(adjust_payment(&mut doc, &adjustment, 1_800_000_100, Some(&admin)).is_err());
         assert!(doc.lines[0].enabled);
         adjustment.expected_line_ids = Some(vec!["b".into(), "a".into()]);
-        let record = adjust_payment(&mut doc, &adjustment, 1_800_000_100, None).unwrap();
+        let finance = Actor { id: "finance".into(), name: "财务".into(), role: Role::Finance };
+        let record = adjust_payment(&mut doc, &adjustment, 1_800_000_100, Some(&finance)).unwrap();
         assert_eq!(record.affected_line_ids, vec!["a", "b"]);
         assert!(doc.lines.iter().all(|line| !line.enabled));
         assert_eq!(serde_json::to_value(&doc.rentals).unwrap(), lease);

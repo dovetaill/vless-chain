@@ -1,3 +1,4 @@
+import { safeStorage } from "./utils";
 import {
   createContext,
   useCallback,
@@ -50,20 +51,13 @@ const THEME_KEY = "chain-theme";
 const MODE_KEY = "chain-workspace-mode";
 
 function readInitialTheme(): ThemeSetting {
-  try {
-    const saved = localStorage.getItem(THEME_KEY);
-    if (saved === "light" || saved === "dark" || saved === "system") return saved;
-  } catch {}
-  return "light";
+  const saved = safeStorage.getItem(THEME_KEY);
+  return saved === "dark" || saved === "system" ? saved : "light";
 }
 
 function readInitialMode(): WorkspaceMode {
-  try {
-    const saved = localStorage.getItem(MODE_KEY);
-    const found = workspaceModes.find((item) => item.id === saved);
-    if (found) return found.id;
-  } catch {}
-  return "small";
+  const saved = safeStorage.getItem(MODE_KEY);
+  return workspaceModes.find((item) => item.id === saved)?.id ?? "small";
 }
 
 function systemPrefersDark(): boolean {
@@ -113,9 +107,7 @@ export function PreferencesProvider({ children }: { children: ReactNode }) {
 
   const setTheme = useCallback((next: ThemeSetting) => {
     setThemeState(next);
-    try {
-      localStorage.setItem(THEME_KEY, next);
-    } catch {}
+    safeStorage.setItem(THEME_KEY, next);
   }, []);
 
   const toggleTheme = useCallback(() => {
@@ -124,9 +116,7 @@ export function PreferencesProvider({ children }: { children: ReactNode }) {
 
   const setMode = useCallback((next: WorkspaceMode) => {
     setModeState(next);
-    try {
-      localStorage.setItem(MODE_KEY, next);
-    } catch {}
+    safeStorage.setItem(MODE_KEY, next);
   }, []);
 
   const value = useMemo(

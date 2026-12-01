@@ -1,6 +1,7 @@
 use crate::model::*;
 use anyhow::{Context, Result, bail, ensure};
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use url::Url;
 
@@ -354,10 +355,85 @@ pub fn udp_supported(line: &Line, doc: &Document) -> Result<bool> {
             udp = udp_after(udp, &protocol, supported, index)?;
         }
         visited.remove(&line.id);
-        Ok(udp && line.access.protocol != Protocol::Http)
+        Ok(udp && line.access.protocol != Protocol::Http
+            && !doc.access_policies.get(&line.id).is_some_and(|p| p.udp == "deny"))
     }
     visit(line, doc, &mut BTreeSet::new(), &mut BTreeMap::new())
 }
+pub fn target_lines(doc: &Document, ids: &[String]) -> Result<BTreeSet<String>> {
+    let mut lines = BTreeSet::new();
+    for id in ids {
+        if id.starts_with("plan:") {
+            let plan = doc.customer_plans.iter().find(|p| p.key() == *id).context("共享套餐不存在")?;
+            lines.extend(plan.lines().cloned());
+        } else { lines.insert(id.clone()); }
+    }
+    ensure!(lines.iter().all(|id| doc.lines.iter().any(|line| line.id == *id)), "关联代理已删除，请核对服务范围");
+    Ok(lines)
+}
+
+pub enum DeployedPatch<'a> {
+    Sharing,
+    Lease(&'a [String]),
+    Enabled(&'a [String], bool),
+    Limits(&'a [String], &'a Limits),
+}
+
+pub fn patch_deployed_specs(doc: &mut Document, patch: DeployedPatch<'_>) -> Result<()> {
+    let selected = match patch {
+        DeployedPatch::Sharing => None,
+        DeployedPatch::Lease(ids) | DeployedPatch::Enabled(ids, _) | DeployedPatch::Limits(ids, _) => {
+            Some(target_lines(doc, ids)?)
+        }
+    };
+    let sharing = matches!(patch, DeployedPatch::Sharing).then(|| doc.applied_view());
+    let mut updates = Vec::new();
+    for line in &doc.applied_lines {
+        if selected.as_ref().is_some_and(|ids| !ids.contains(&line.id)) { continue; }
+        let entry = line.hops.first().and_then(|hop| {
+            let (n, node) = doc.nodes.iter().enumerate().find(|(_, node)| node.id == hop.node_id)?;
+            let specs = node.desired.as_ref()?.config["_chain"].as_array()?;
+            let (i, spec) = specs.iter().enumerate().find(|(_, spec)| spec["id"] == line.id)?;
+            Some((n, i, spec))
+        });
+        let Some((n, i, spec)) = entry else {
+            ensure!(selected.is_none(), "入口节点未部署所选代理：{}", line.id);
+            continue;
+        };
+        let mut next = spec.clone();
+        next["resource_ids"] = json!(crate::resources::pools(doc, line));
+        if let Some(active) = &sharing {
+            next["access_policy"] = json!(crate::rules::compile(active, &line.id)?);
+            next["multiplier"] = json!(crate::resources::multiplier(active, line)?);
+        } else {
+            next["lease"] = json!(crate::plans::lease(doc, &line.id).map(Rental::policy));
+            match patch {
+                DeployedPatch::Enabled(_, enabled) => next["enabled"] = json!(enabled),
+                DeployedPatch::Limits(_, limits) => next["limits"] = json!(limits),
+                _ => {}
+            }
+        }
+        if next != *spec { updates.push((n, i, next)); }
+    }
+    // Rule auto-apply can keep its failure status, so finish all fallible work before writing.
+    let mut changed_nodes = BTreeSet::new();
+    for (n, i, spec) in updates {
+        let desired = doc.nodes[n].desired.as_mut().unwrap();
+        desired.config["_chain"][i] = spec;
+        if changed_nodes.insert(n) { desired.revision = format!("operating-{}", id()); }
+    }
+    if let Some(ids) = selected {
+        for line in doc.applied_lines.iter_mut().filter(|line| ids.contains(&line.id)) {
+            match patch {
+                DeployedPatch::Enabled(_, enabled) => line.enabled = enabled,
+                DeployedPatch::Limits(_, limits) => line.limits = limits.clone(),
+                _ => {}
+            }
+        }
+    }
+    Ok(())
+}
+
 pub fn compile(doc: &Document) -> Result<BTreeMap<String, Value>> {
     fn check_chain(line: &Line, doc: &Document, visited: &mut BTreeSet<String>) -> Result<()> {
         ensure!(
@@ -399,6 +475,38 @@ pub fn compile(doc: &Document) -> Result<BTreeMap<String, Value>> {
     let mut shared_names = BTreeSet::new();
     let mut ids = BTreeSet::new();
     let mut reserved: BTreeMap<String, BTreeSet<u16>> = BTreeMap::new();
+    for node in &doc.nodes {
+        let used = reserved.entry(node.id.clone()).or_default();
+        if let Some(ports) = node.report.system.get("listening_ports") {
+            *used = serde_json::from_value(ports.clone())
+                .with_context(|| format!("节点 {} 上报的监听端口无效", node.name))?;
+        }
+        // These listeners belong to the active configuration and are reused on a hot publish.
+        if let Some(active) = &node.desired
+            && node.report.running && node.report.applied && node.report.revision == active.revision
+        {
+            for (entries, fields) in [
+                (&active.config["inbounds"], &["port"][..]),
+                (&active.config["_mihomo"]["listeners"], &["port"][..]),
+                (&active.config["_chain"], &["port", "backend", "probe_backend", "fallback_port"][..]),
+            ] {
+                for entry in entries.as_array().into_iter().flatten() {
+                    for field in fields {
+                        if let Some(port) = entry[field].as_u64() {
+                            used.remove(&u16::try_from(port)?);
+                        }
+                    }
+                }
+            }
+            for entry in active.config["_chain"].as_array().into_iter().flatten() {
+                for field in ["port", "probe_port"] {
+                    if let Some(port) = entry["meter"][field].as_u64() {
+                        used.remove(&u16::try_from(port)?);
+                    }
+                }
+            }
+        }
+    }
     for line in &doc.lines {
         for hop in &line.hops {
             reserved.entry(hop.node_id.clone()).or_default().insert(hop.port);
@@ -418,7 +526,7 @@ pub fn compile(doc: &Document) -> Result<BTreeMap<String, Value>> {
             "每条线路需要 1–8 个受管节点"
         );
         let mut visited = BTreeSet::new();
-        for h in &line.hops {
+        for (hop_index, h) in line.hops.iter().enumerate() {
             ensure!(
                 visited.insert(&h.node_id),
                 "线路 {} 包含循环或重复节点",
@@ -429,18 +537,11 @@ pub fn compile(doc: &Document) -> Result<BTreeMap<String, Value>> {
             ensure!(configs.contains_key(&h.node_id), "线路引用了不存在的节点");
             // Reserve disabled lines too: enabling must not silently steal another line's port.
             let fresh = ports.insert((&h.node_id, h.port));
-            if line.access.shared_port
-                && line
-                    .hops
-                    .first()
-                    .is_some_and(|first| std::ptr::eq(first, h))
-            {
+            if line.access.shared_port && hop_index == 0 {
                 ensure!(
-                    !doc.lines.iter().any(|other| !other.access.shared_port
-                        && other
-                            .hops
-                            .iter()
-                            .any(|hop| hop.node_id == h.node_id && hop.port == h.port)),
+                    !doc.lines.iter().any(|other| other.hops.iter().enumerate().any(|(index, hop)|
+                        hop.node_id == h.node_id && hop.port == h.port
+                            && !(other.access.shared_port && index == 0))),
                     "443 已被独立入口占用"
                 );
                 let node = doc.nodes.iter().find(|n| n.id == h.node_id).unwrap();
@@ -496,7 +597,9 @@ pub fn compile(doc: &Document) -> Result<BTreeMap<String, Value>> {
         for (i, hop) in line.hops.iter().enumerate() {
             let node = doc.nodes.iter().find(|n| n.id == hop.node_id).unwrap();
             let in_tag = format!("line-{}-in", line.id);
+            let probe_tag = format!("line-{}-probe-in", line.id);
             let out_tag = format!("line-{}-out", line.id);
+            let bridge_password = hex::encode(Sha256::digest(format!("socks-bridge:{}:{}", node.token_hash, hop.uuid)));
             let mut meter = None;
             let mut inbound = if i == 0 && line.access.protocol != Protocol::Vless {
                 crate::access::inbound(line, hop, &in_tag)
@@ -549,15 +652,15 @@ pub fn compile(doc: &Document) -> Result<BTreeMap<String, Value>> {
                             // that framing before QUIC reads it, including larger PMTU probes.
                             let bridge_port = backend_port(&mut reserved, &legacy_ranges, node)?;
                             let bridge = format!("{}-udp-bridge", original["tag"].as_str().unwrap());
-                            sidecar["listeners"].as_array_mut().unwrap().push(json!({"name":bridge,"type":"socks","listen":"127.0.0.1","port":bridge_port,"udp":true,"proxy":previous["tag"]}));
-                            sidecar["proxies"].as_array_mut().unwrap().push(json!({"name":bridge,"type":"socks5","server":"127.0.0.1","port":bridge_port,"udp":true}));
+                            sidecar["listeners"].as_array_mut().unwrap().push(json!({"name":bridge,"type":"socks","listen":"127.0.0.1","port":bridge_port,"udp":true,"proxy":previous["tag"],"users":[{"username":line.id,"password":bridge_password}]}));
+                            sidecar["proxies"].as_array_mut().unwrap().push(json!({"name":bridge,"type":"socks5","server":"127.0.0.1","port":bridge_port,"udp":true,"username":line.id,"password":bridge_password}));
                             proxy["dialer-proxy"] = json!(bridge);
                         }
                     }
                     sidecar["proxies"].as_array_mut().unwrap().push(proxy);
                 }
-                sidecar["listeners"].as_array_mut().unwrap().push(json!({"name":out_tag,"type":"socks","listen":"127.0.0.1","port":port,"udp":true,"proxy":out_tag}));
-                outbound = json!({"tag":out_tag,"protocol":"socks","settings":{"servers":[{"address":"127.0.0.1","port":port}]}});
+                sidecar["listeners"].as_array_mut().unwrap().push(json!({"name":out_tag,"type":"socks","listen":"127.0.0.1","port":port,"udp":true,"proxy":out_tag,"users":[{"username":line.id,"password":bridge_password}]}));
+                outbound = json!({"tag":out_tag,"protocol":"socks","settings":{"servers":[{"address":"127.0.0.1","port":port,"users":[{"user":line.id,"pass":bridge_password}]}]}});
             }
             if i == 0 {
                 if line.access.protocol == Protocol::Vless {
@@ -615,39 +718,51 @@ pub fn compile(doc: &Document) -> Result<BTreeMap<String, Value>> {
                     hop.port
                 };
                 let backend = backend_port(&mut reserved, &legacy_ranges, node)?;
+                let probe_backend = backend_port(&mut reserved, &legacy_ranges, node)?;
+                let mut probe_in_port = probe_backend;
                 inbound["listen"] = json!("127.0.0.1");
                 inbound["port"] = json!(backend);
                 if matches!(line.access.protocol, Protocol::Tuic | Protocol::Hysteria2) {
                     let socks = backend_port(&mut reserved, &legacy_ranges, node)?;
+                    probe_in_port = backend_port(&mut reserved, &legacy_ranges, node)?;
                     inbound["port"] = json!(socks);
+                    inbound["settings"]["auth"] = json!("password");
+                    inbound["settings"]["accounts"] = json!([{"user":line.id,"pass":bridge_password}]);
                     let sidecar = mihomo_config(config);
-                    let mut listener = json!({"name":in_tag,"type":if line.access.protocol == Protocol::Tuic {"tuic"} else {"hysteria2"},"listen":"127.0.0.1","port":backend,"users":{&hop.uuid:&line.access.password},"certificate":line.access.tls.cert,"private-key":line.access.tls.key,"alpn":["h3"],"proxy":in_tag});
-                    if line.access.protocol == Protocol::Tuic {
-                        listener["congestion-controller"] = json!("bbr");
+                    for (tag, port, socks) in [(&in_tag, backend, socks), (&probe_tag, probe_backend, probe_in_port)] {
+                        let mut listener = json!({"name":tag,"type":if line.access.protocol == Protocol::Tuic {"tuic"} else {"hysteria2"},"listen":"127.0.0.1","port":port,"users":{&hop.uuid:&line.access.password},"certificate":line.access.tls.cert,"private-key":line.access.tls.key,"alpn":["h3"],"proxy":tag});
+                        if line.access.protocol == Protocol::Tuic {
+                            listener["congestion-controller"] = json!("bbr");
+                        }
+                        sidecar["listeners"].as_array_mut().unwrap().push(listener);
+                        sidecar["proxies"].as_array_mut().unwrap().push(json!({"name":tag,"type":"socks5","server":"127.0.0.1","port":socks,"udp":true,"username":line.id,"password":bridge_password}));
                     }
-                    sidecar["listeners"].as_array_mut().unwrap().push(listener);
-                    sidecar["proxies"].as_array_mut().unwrap().push(json!({"name":in_tag,"type":"socks5","server":"127.0.0.1","port":socks,"udp":true}));
                 }
                 if config.get("_chain").is_none() {
                     config["_chain"] = json!([]);
                 }
-                meter = Some(crate::meter::Spec {
+                let probe_port = backend_port(&mut reserved, &legacy_ranges, node)?;
+                let main_meter = crate::meter::Spec {
                     port: backend_port(&mut reserved, &legacy_ranges, node)?,
+                    probe_port: Some(probe_port),
                     backend: backend_port(&mut reserved, &legacy_ranges, node)?,
                     password: hop.uuid.clone(),
-                });
+                };
                 config["_chain"].as_array_mut().unwrap().push(json!({
-                    "id":line.id,"port":port,"backend":backend,"kind":line.kind,
+                    "id":line.id,"port":port,"backend":backend,"probe_backend":probe_backend,"kind":line.kind,
+                    "chained_egress":line.hops.len() > 1 || !chain.is_empty(),
+                    "xhttp":inbound["streamSettings"]["network"] == "xhttp",
                     "listen":if line.access.shared_port {"127.0.0.1"} else {"::"},
                     "proxy_protocol":line.access.shared_port,
                     "fallback_port":fallback_port,"fallback_target":line.access.fallback,
                     "protocol":line.access.protocol,"network":if matches!(line.access.protocol,Protocol::Hysteria2|Protocol::Tuic) {"udp"} else if matches!(line.access.protocol,Protocol::Socks|Protocol::Shadowsocks) {"tcp,udp"} else {"tcp"},
                     "limits":line.limits,"tls":line.access.tls,
-                    "enabled":line.enabled,"lease":crate::plans::lease(doc,&line.id).map(Rental::policy),"meter":meter,
+                    "enabled":line.enabled,"lease":crate::plans::lease(doc,&line.id).map(Rental::policy),"meter":main_meter,
                     "multiplier":crate::resources::multiplier(doc,line)?,
                     "resource_ids":crate::resources::pools(doc,line),
                     "access_policy":crate::rules::compile(doc,&line.id)?,
                 }));
+                meter = Some((main_meter, probe_port, probe_in_port));
             }
             let guard = if inbound["streamSettings"]["security"] == "reality" {
                 Some(backend_port(&mut reserved, &legacy_ranges, node)?)
@@ -655,6 +770,7 @@ pub fn compile(doc: &Document) -> Result<BTreeMap<String, Value>> {
             // Keep the public inbound first for existing consumers of compiled configs.
             let index = config["inbounds"].as_array().unwrap().len();
             config["inbounds"].as_array_mut().unwrap().push(inbound.clone());
+            let direct = outbound["protocol"] == "freedom";
             config["outbounds"].as_array_mut().unwrap().push(outbound);
             if i + 1 == line.hops.len() && external.len() > 1 && !sidecar_chain {
                 config["outbounds"]
@@ -664,28 +780,39 @@ pub fn compile(doc: &Document) -> Result<BTreeMap<String, Value>> {
             }
             if let Some(port) = guard {
                 guard_reality(config, &mut inbound, port)?;
-                config["inbounds"][index] = inbound;
+                config["inbounds"][index] = inbound.clone();
             }
-            if let Some(meter) = meter {
+            let egress_in = if let Some((meter, probe_port, probe_in_port)) = meter {
                 let bridge_in = format!("line-{}-meter-in", line.id);
-                let bridge_out = format!("line-{}-meter-out", line.id);
+                inbound["tag"] = json!(probe_tag);
+                inbound["port"] = json!(probe_in_port);
+                config["inbounds"].as_array_mut().unwrap().push(inbound);
                 config["inbounds"].as_array_mut().unwrap().push(json!({
                     "tag":bridge_in,"listen":"127.0.0.1","port":meter.backend,"protocol":"socks",
                     "settings":{"auth":"password","accounts":[{"user":line.id,"pass":meter.password}],"udp":true,"ip":"127.0.0.1"}
                 }));
-                config["outbounds"].as_array_mut().unwrap().push(json!({
-                    "tag":bridge_out,"protocol":"socks","settings":{"servers":[{"address":"127.0.0.1","port":meter.port,"users":[{"user":line.id,"pass":meter.password}]}]}
-                }));
-                config["routing"]["rules"].as_array_mut().unwrap().extend([
-                    json!({"type":"field","inboundTag":[in_tag],"outboundTag":bridge_out}),
-                    json!({"type":"field","inboundTag":[bridge_in],"outboundTag":out_tag}),
-                ]);
+                for (tag, suffix, port) in [(&in_tag, "meter-out", meter.port), (&probe_tag, "probe-meter-out", probe_port)] {
+                    let bridge_out = format!("line-{}-{suffix}", line.id);
+                    config["outbounds"].as_array_mut().unwrap().push(json!({
+                        "tag":bridge_out,"protocol":"socks","settings":{"servers":[{"address":"127.0.0.1","port":port,"users":[{"user":line.id,"pass":meter.password}]}]}
+                    }));
+                    config["routing"]["rules"].as_array_mut().unwrap().push(
+                        json!({"type":"field","inboundTag":[tag],"outboundTag":bridge_out}));
+                }
+                bridge_in
             } else {
-                config["routing"]["rules"]
-                    .as_array_mut()
-                    .unwrap()
-                    .push(json!({"type":"field","inboundTag":[in_tag],"outboundTag":out_tag}));
+                in_tag
+            };
+            if direct {
+                config["routing"]["domainStrategy"] = json!("IPOnDemand");
+                config["routing"]["rules"].as_array_mut().unwrap().push(json!({
+                    "type":"field","inboundTag":[egress_in],
+                    "ip":["127.0.0.0/8","169.254.0.0/16","100.100.100.200/32","::1/128","fe80::/10"],
+                    "outboundTag":"blocked"
+                }));
             }
+            config["routing"]["rules"].as_array_mut().unwrap()
+                .push(json!({"type":"field","inboundTag":[egress_in],"outboundTag":out_tag}));
         }
     }
     crate::legacy_config::attach(doc, &mut configs)?;
@@ -810,6 +937,20 @@ mod tests {
         );
         assert_ne!(meter.port, meter.backend);
         assert_ne!(meter.port, spec.port);
+        assert!(!spec.chained_egress);
+        let probe_tag = format!("line-{id}-probe-in");
+        let probe_out = format!("line-{id}-probe-meter-out");
+        let probe = config["inbounds"].as_array().unwrap().iter().find(|i| i["tag"] == probe_tag).unwrap();
+        assert_eq!(probe["port"], json!(spec.probe_backend.unwrap()));
+        assert_eq!(probe["streamSettings"], config["inbounds"][0]["streamSettings"]);
+        let out = config["outbounds"].as_array().unwrap().iter().find(|o| o["tag"] == probe_out).unwrap();
+        assert_eq!(out["settings"]["servers"][0]["port"], json!(meter.probe_port.unwrap()));
+        assert_eq!(out["settings"]["servers"][0]["users"][0], json!({"user":id,"pass":meter.password}));
+        assert!(rules.iter().any(|r| r["inboundTag"][0] == probe_tag && r["outboundTag"] == probe_out));
+        let exit = format!("line-{id}-meter-in");
+        let route = rules.iter().position(|r| r["inboundTag"][0] == exit && r["outboundTag"] == format!("line-{id}-out")).unwrap();
+        assert_eq!(rules[route - 1]["inboundTag"], json!([exit]));
+        assert_eq!(rules[route - 1]["outboundTag"], "blocked");
         assert_eq!(meter.password, d.lines[0].hops[0].uuid);
         d.lines[0].enabled = false;
         d.lines[0].limits.monthly_gib = Some(100.0);
@@ -856,6 +997,9 @@ mod tests {
         d.lines[0].chain.clear();
         assert!(udp_supported(&d.lines[1], &d).unwrap());
         assert!(compile(&d).is_ok());
+        d.access_policies.entry(d.lines[0].id.clone()).or_default().udp = "deny".into();
+        assert!(!udp_supported(&d.lines[0], &d).unwrap());
+        assert!(udp_supported(&d.lines[1], &d).is_err());
     }
     #[test]
     fn quic_ingress_uses_udp_listener_and_loopback_socks_bridge() {
@@ -877,6 +1021,18 @@ mod tests {
                 c["a"]["_mihomo"]["proxies"][0]["port"]
             );
             assert_eq!(c["a"]["_chain"][0]["network"], "udp");
+            for (tag_suffix, backend) in [("in", "backend"), ("probe-in", "probe_backend")] {
+                let tag = format!("line-{}-{tag_suffix}", d.lines[0].id);
+                let find = |key: &str| c["a"]["_mihomo"][key].as_array().unwrap().iter().find(|i| i["name"] == tag).unwrap();
+                let proxy = find("proxies");
+                assert_eq!(find("listeners")["port"], c["a"]["_chain"][0][backend]);
+                let inbound = c["a"]["inbounds"].as_array().unwrap().iter().find(|i| i["tag"] == tag).unwrap();
+                assert_eq!(inbound["port"], proxy["port"]);
+                assert_eq!(inbound["settings"]["auth"], "password");
+                assert_eq!(inbound["settings"]["accounts"][0]["user"], proxy["username"]);
+                assert_eq!(inbound["settings"]["accounts"][0]["pass"], proxy["password"]);
+                assert!(!proxy["password"].as_str().unwrap().is_empty());
+            }
         }
     }
     #[test]
@@ -1037,6 +1193,44 @@ mod tests {
         assert!(compile(&d).unwrap_err().to_string().contains("SNI"));
         d.lines[1].access.shared_port = false;
         assert!(compile(&d).is_err());
+    }
+
+    #[test]
+    fn shared_443_collides_with_a_second_hop_in_both_line_orders() {
+        let mut d = fixture();
+        d.lines[0].hops.truncate(2);
+        for hop in &mut d.lines[0].hops { hop.port = 443; }
+        d.lines[0].access.shared_port = true;
+        let mut ingress = d.lines[0].clone();
+        ingress.hops.remove(0);
+        d.lines.push(ingress);
+        for (a, b) in [("a", "z"), ("z", "a")] {
+            d.lines[0].id = a.into();
+            d.lines[1].id = b.into();
+            assert!(compile(&d).unwrap_err().to_string().contains("443 已被独立入口占用"));
+        }
+        d.lines[0].hops[1].port = 24443;
+        assert!(compile(&d).unwrap()["a"]["_chain"][0]["chained_egress"] == true);
+    }
+
+    #[test]
+    fn host_listeners_are_reserved_and_running_internal_ports_are_reused() {
+        let mut d = fixture();
+        d.lines[0].hops.truncate(1);
+        d.nodes[0].report.system = json!({"listening_ports":[61000,61001]});
+        let config = compile(&d).unwrap().remove("a").unwrap();
+        let spec = crate::gateway::specs(&config).unwrap().remove(0);
+        assert_eq!(spec.backend, 61002);
+        let live = &mut d.nodes[0];
+        let ports = live.report.system["listening_ports"].as_array_mut().unwrap();
+        for i in config["inbounds"].as_array().unwrap() { ports.push(i["port"].clone()); }
+        let meter = spec.meter.unwrap();
+        ports.extend([json!(meter.port), json!(meter.probe_port.unwrap())]);
+        live.report.applied = true;
+        live.report.running = true;
+        live.report.revision = "live".into();
+        live.desired = Some(Desired {revision:"live".into(),config:config.clone()});
+        assert_eq!(compile(&d).unwrap()["a"], config);
     }
     #[test]
     fn ordered_proxy_chain_uses_each_transport_and_rejects_cycles() {

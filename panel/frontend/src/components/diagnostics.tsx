@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { Clock, Download, Eraser, Pause, Play, RefreshCw } from "lucide-react";
-import { api } from "../api";
+import { requestId } from "../lib/utils";
+import { api, isAmbiguousError } from "../api";
 import { InfoTip, Modal, download, errorText, stamp } from "./shared";
 import { Button } from "./ui/button";
 import { Badge } from "./ui/badge";
@@ -53,12 +54,19 @@ export function Diagnostics({
   const [loading, setLoading] = useState(false);
   const [savingLogs, setSavingLogs] = useState(false);
   const [retentionValue, setRetentionValue] = useState<string>();
-  const [retentionUnit, setRetentionUnit] = useState(1);
+  const [chosenUnit, setRetentionUnit] = useState<number>();
+  const retentionUnit = chosenUnit ?? (data?.retention_hours && data.retention_hours % 24 === 0 ? 24 : 1);
+  const [visible, setVisible] = useState(() => document.visibilityState !== "hidden");
+  useEffect(() => {
+    const change = () => setVisible(document.visibilityState !== "hidden");
+    document.addEventListener("visibilitychange", change);
+    return () => document.removeEventListener("visibilitychange", change);
+  }, []);
   const [sizeValue, setSizeValue] = useState<string>();
 
   useEffect(() => {
     setRetentionValue(undefined);
-    setRetentionUnit(1);
+    setRetentionUnit(undefined);
     setSizeValue(undefined);
   }, [node, source]);
 
@@ -74,7 +82,7 @@ export function Diagnostics({
   }, [node, source, filter, archive]);
 
   useEffect(() => {
-    if (!node || diagnosing || savingLogs) return;
+    if (!visible || !node || diagnosing || savingLogs) return;
     let stopped = false;
     let timer: ReturnType<typeof setTimeout>;
     setData(undefined);
@@ -127,10 +135,10 @@ export function Diagnostics({
       clearTimeout(timer);
       setLoading(false);
     };
-  }, [node, source, filter, archive, tick, diagnosing, savingLogs]);
+  }, [node, source, filter, archive, tick, diagnosing, savingLogs, visible]);
 
   useEffect(() => {
-    if (!task) return;
+    if (!visible || !task) return;
     let stopped = false;
     let failures = 0;
     let timer: ReturnType<typeof setTimeout>;
@@ -187,7 +195,7 @@ export function Diagnostics({
       stopped = true;
       clearTimeout(timer);
     };
-  }, [task]);
+  }, [task, visible]);
 
   async function diagnose() {
     setDiagnosing(true);
@@ -283,6 +291,11 @@ export function Diagnostics({
       return `${stamp(Number(timestamp))} ${body}`;
     },
   );
+
+  const logBox = useRef<HTMLPreElement>(null);
+  useEffect(() => {
+    if (follow && logBox.current) logBox.current.scrollTop = logBox.current.scrollHeight;
+  }, [follow, readableLogs]);
 
   return (
     <Modal wide title="日志与诊断" close={close}>
@@ -447,6 +460,7 @@ export function Diagnostics({
           </div>
           <pre
             tabIndex={0}
+            ref={logBox}
             aria-label="日志记录"
             className="mono max-h-[44vh] min-h-56 overflow-auto whitespace-pre-wrap break-all rounded-xl border border-zinc-800 bg-zinc-950 p-4 text-xs leading-6 text-zinc-100"
           >
@@ -498,7 +512,7 @@ export function Diagnostics({
                   setSubmitting(true);
                   setTaskFailed(false);
                   setTaskMessage("正在提交校时任务…");
-                  const id = crypto.randomUUID();
+                  const id = requestId();
                   try {
                     await requester.current("/federation/task", "POST", {
                       id,
@@ -507,8 +521,13 @@ export function Diagnostics({
                     setTask(id);
                     setTaskMessage("校时任务已提交，等待返回…");
                   } catch (e) {
-                    setTaskFailed(true);
-                    setTaskMessage(errorText(e));
+                    if (isAmbiguousError(e)) {
+                      setTask(id);
+                      setTaskMessage(`连接中断，正在按原任务 ID 查询结果：${errorText(e)}`);
+                    } else {
+                      setTaskFailed(true);
+                      setTaskMessage(errorText(e));
+                    }
                   } finally {
                     setSubmitting(false);
                   }
@@ -594,9 +613,9 @@ export function Diagnostics({
                   <Input
                     id="log-retention"
                     type="number"
-                    min={1}
+                    min={1 / retentionUnit}
                     max={720 / retentionUnit}
-                    step={1}
+                    step="any"
                     value={
                       retentionValue ??
                       (data?.retention_hours || 1) / retentionUnit
@@ -610,8 +629,10 @@ export function Diagnostics({
                     value={retentionUnit}
                     disabled={savingLogs || data?.retention_hours === undefined}
                     onChange={(e) => {
-                      setRetentionUnit(Number(e.target.value));
-                      setRetentionValue("1");
+                      const next = Number(e.target.value);
+                      const hours = retentionValue === undefined ? data!.retention_hours! : Number(retentionValue) * retentionUnit;
+                      setRetentionValue(retentionValue === "" ? "" : String(hours / next));
+                      setRetentionUnit(next);
                     }}
                   >
                     <option value={1}>小时</option>

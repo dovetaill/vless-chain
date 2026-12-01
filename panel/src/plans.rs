@@ -120,19 +120,34 @@ pub fn validate(doc: &Document, plan: &Plan, previous: Option<&Plan>) -> Result<
     Ok(())
 }
 
+pub fn current_ledger<'a>(doc: &'a Document, key: &str, rental: Option<&Rental>, at: u64) -> Option<&'a resources::Ledger> {
+    let cycle = rental.map(|r| crate::rental::cycle(r.started_at, at).0).unwrap_or(0);
+    doc.customer_ledgers.get(key).filter(|l| l.cycle == cycle)
+}
+
 pub fn view(doc: &Document, at: u64) -> Vec<Value> {
     doc.customer_plans.iter().map(|plan| {
         let key = plan.key();
         let rental = doc.rentals.get(&key);
         let usage = |budget_key: &str| {
-            let cycle = rental.map(|r| crate::rental::cycle(r.started_at, at).0).unwrap_or(0);
-            let ledger = doc.customer_ledgers.get(budget_key).filter(|l| l.cycle == cycle);
+            let ledger = current_ledger(doc, budget_key, rental, at);
             json!({"used":ledger.map(|l| l.allocations.values().fold(0u64, |sum, a| sum.saturating_add(a.used))).unwrap_or(0),
                 "reserved":ledger.map(|l| l.allocations.values().fold(0u64, |sum, a| sum.saturating_add(a.granted))).unwrap_or(0)})
         };
+        let ledger = current_ledger(doc, &key, rental, at);
+        let mut nodes: BTreeSet<&String> = plan.lines().filter_map(|id| {
+            doc.applied_lines.iter().find(|l| &l.id == id).or_else(|| doc.lines.iter().find(|l| &l.id == id))?
+                .hops.first().map(|h| &h.node_id)
+        }).collect();
+        if let Some(l) = ledger { nodes.extend(l.allocations.keys()); }
+        let allocations: Vec<_> = nodes.into_iter().map(|id| {
+            let (granted, used) = ledger.and_then(|l| l.allocations.get(id)).map_or((0, 0), |a| (a.granted, a.used));
+            let name = doc.nodes.iter().find(|n| &n.id == id).map_or(id, |n| &n.name);
+            json!({"node_id":id,"node_name":name,"granted":granted,"used":used,"reserved":granted.saturating_sub(used)})
+        }).collect();
         let query_link_exists = doc.customer_query_tokens.contains_key(&key);
         json!({"id":plan.id,"name":plan.name,"customer_id":plan.customer_id,"monthly_gib":plan.monthly_gib,"usage":usage(&key),
-            "members":plan.members.iter().map(|m| {
+            "allocations":allocations,"members":plan.members.iter().map(|m| {
                 let mkey = member_key(plan, m);
                 json!({"id":m.id,"name":m.name,"line_ids":m.line_ids,"monthly_gib":m.monthly_gib,"usage":usage(&mkey),
                     "query_link_exists":doc.customer_query_tokens.contains_key(&mkey)})
@@ -157,6 +172,23 @@ mod tests {
         }
         (doc, plan)
     }
+    #[test]
+    fn batch5_allocations_include_unused_entries_and_offline_grants_without_double_counting() {
+        let (mut doc, p) = fixture();
+        let key = p.key();
+        doc.rentals.insert(key.clone(), Rental {started_at:100, ..Default::default()});
+        doc.customer_ledgers.insert(key, resources::Ledger {cycle:100, allocations:[
+            ("a".into(), resources::Allocation {granted:100,used:25,..Default::default()}),
+            ("old".into(), resources::Allocation {granted:40,used:40,..Default::default()})].into(),..Default::default()});
+        doc.customer_plans.push(p);
+        let v = &view(&doc, 120)[0];
+        assert_eq!(v["allocations"], json!([
+            {"node_id":"a","node_name":"a","granted":100,"used":25,"reserved":75},
+            {"node_id":"b","node_name":"b","granted":0,"used":0,"reserved":0},
+            {"node_id":"old","node_name":"old","granted":40,"used":40,"reserved":0}]));
+        assert_eq!(v["usage"],json!({"used":65,"reserved":140}));
+    }
+
     #[test]
     fn existing_entitlements_are_not_merged_and_draft_or_disabled_lines_can_unbind() {
         let (mut doc, plan) = fixture();

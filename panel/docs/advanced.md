@@ -10,7 +10,7 @@
 
 - 管理多协议代理入口：VLESS（REALITY / TLS，TCP + Vision / XHTTP）、Shadowsocks（SS2022 及常用 AEAD）、Trojan/TLS、VMess AEAD、Hysteria 2、TUIC v5、HTTP 与 SOCKS5（含 UDP Associate）。
 - 本机代理按顺序引用外部代理或其他本机代理，支持链式出网、UDP 整链能力检查与循环引用拦截。
-- 支持 TLS 内置回落主页或指定回落站点、手工 PEM 证书、Rust ACME webroot 自动申请/续期，以及 Nginx `ssl_preread` 统一 443 SNI 分流。
+- 支持 TLS 内置回落主页或指定回落站点、手工 PEM 证书和 Rust ACME webroot 自动申请/续期。统一 443 SNI 分流需要支持 `ssl_preread` 的 Nginx `stream` 模块。启用时会复用静态模块或已加载的动态模块，也可从 Nginx 模块目录加载匹配的 `ngx_stream_module.so`。模块缺失时须先安装对应系统模块包。
 - 默认保存并应用，支持草稿、端口冲突检查、影响范围确认、逐节点应用与失败快照恢复；仅启停、限速、额度与租期等运营变更支持在线热更新而不重建内核。
 - 支持真实入口 HTTP/HTTPS 探测与自动分段故障诊断、二维码、协议分享链接、Mihomo 单节点 YAML、可撤销订阅及批量导入外部代理。
 - 鉴权业务载荷计量、北京时间自然月/开通锚日周期、单线与客户共享套餐额度、供应侧共享资源额度与带宽租约、严格域名白名单与端口/连接数限制。
@@ -220,4 +220,6 @@ Rust 集成测试使用本机独立控制台、三个 Agent、真实 Xray、TLS 
 
 网页 SSH 安装、购买中转入口、端口转发页面已移除。其他服务器由用户自行 SSH 登录安装，再以外部代理链接接入链式路径。
 
-原生运维实现位于 `panel/src/ctl/`，构建、发版及集成验收位于 `panel/src/task/`，自动证书位于 `panel/src/acme.rs`。发行包直接运行 `bin/chainctl`，不再携带旧 Python 转交文件。仍由 Python 管理的老安装应使用新版 `scripts/install-server.sh update` 进入原生升级流程。普通 CI 与发布 CI 均执行同一个 Rust 发行 smoke 入口。
+Linux 候选内核预检以 Agent 身份运行，启用 `no_new_privs` 和 seccomp。Landlock ABI 1+ 可用时按 ABI 启用写入隔离。内核缺少 Landlock 或容器禁止查询 ABI 时，文件访问受 Agent 的系统权限约束，seccomp 继续限制网络与元数据修改。
+
+原生运维实现位于 `panel/src/ctl/`，构建、发版及集成验收位于 `panel/src/task/`，自动证书位于 `panel/src/acme.rs`。新安装直接运行 `bin/chainctl`。打包时将 `scripts/legacy-native.py` 复制到旧版要求的六个 Python 文件名下，让旧安装器、维护服务和 Ingress 入口能把受支持的操作转交给原生 `chainctl`。仍由 Python 管理的老安装可用新版 `scripts/install-server.sh update` 升级。普通 CI 与发布 CI 均执行同一个 Rust 发行 smoke 入口。

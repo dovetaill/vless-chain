@@ -162,10 +162,8 @@ pub async fn recommend() -> Result<Value> {
         .timeout(Duration::from_secs(8))
         .build()?;
     let (v4, v6) = tokio::join!(fetch_ranges(&client, true), fetch_ranges(&client, false));
-    let mut ranges = v4.unwrap_or_default();
-    if let Ok(v6) = v6 {
-        ranges.extend(v6);
-    }
+    let mut ranges = v4.context("获取 Cloudflare IPv4 网段失败，本轮无法推荐目标")?;
+    ranges.extend(v6.context("获取 Cloudflare IPv6 网段失败，本轮无法推荐目标")?);
     let checked = candidates.len();
     let results: Vec<_> =
         stream::iter(

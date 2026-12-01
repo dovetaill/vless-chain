@@ -129,14 +129,40 @@ fn applied(node: &Value, doc: &Document) -> bool {
         && report["revision"].as_str() == Some(node["desired_revision"].as_str().unwrap_or(""))
 }
 
+// None means the panel cannot exercise this link from its own client IP or probe URL.
+fn probe_udp(doc: &Document, line: &Line, node: &Value, url: &url::Url) -> Result<Option<bool>> {
+    if let Some(policy) = doc.access_policies.get(&line.id) {
+        if let Some(limit) = policy.max_client_ips
+            && node["report"]["traffic"][&line.id]["client_ip_count"].as_u64()
+                .is_some_and(|count| count >= limit as u64)
+        {
+            return Ok(None);
+        }
+        if policy.restricted {
+            let allowed = chain_panel::rules::compile(doc, &line.id)?;
+            if !url.domain().is_some_and(|d| allowed.allows_domain(d.trim_end_matches('.'))) {
+                return Ok(None);
+            }
+        }
+        if policy.restricted || policy.udp != "allow" || policy.denied_ports.contains(&53) {
+            return Ok(Some(false));
+        }
+    }
+    Ok(Some(udp_supported(line, doc)?))
+}
+
 async fn verify(app: &App, remote: Option<&Remote>, task: &Value, baseline: &str) -> Result<Proof> {
     let (state, doc) = inputs(app, remote).await?;
-    if fingerprint(&state, &doc)? != baseline {
+    evaluate(&app.xray, remote.is_some(), task, baseline, &state, &doc).await
+}
+
+async fn evaluate(binary: &std::path::Path, remote: bool, task: &Value, baseline: &str, state: &Value, doc: &Document) -> Result<Proof> {
+    if fingerprint(state, doc)? != baseline {
         return Ok(Proof::Manual(
             "已发布入口与升级前的记录不同，请核对原链接".into(),
         ));
     }
-    let node = ready(&state, task)?;
+    let node = ready(state, task)?;
     let report = &node["report"];
     if let Some(error) = report["error"].as_str().filter(|s| !s.is_empty()) {
         return Ok(Proof::Failed(format!(
@@ -144,8 +170,8 @@ async fn verify(app: &App, remote: Option<&Remote>, task: &Value, baseline: &str
             chain_panel::diagnostics::redact(error)
         )));
     }
-    ensure!(applied(node, &doc), "等待 Agent 应用目标配置");
-    let has_legacy = legacy_enabled(&state);
+    ensure!(applied(node, doc), "等待 Agent 应用目标配置");
+    let has_legacy = legacy_enabled(state);
     if doc.lines.is_empty() {
         if has_legacy {
             return Ok(Proof::Manual(
@@ -159,12 +185,14 @@ async fn verify(app: &App, remote: Option<&Remote>, task: &Value, baseline: &str
     let url = state["monitoring"]["effective"]["url"]
         .as_str()
         .context("缺少传输探测地址")?;
+    let target = url::Url::parse(url).context("监控探测地址无效")?;
+    let mut http_count = 0;
     let mut udp_count = 0;
     for line in &doc.lines {
-        let udp = udp_supported(line, &doc)?;
+        let Some(udp) = probe_udp(doc, line, node, &target)? else { continue };
         let result = tokio::time::timeout(
             Duration::from_secs(40),
-            probe_core_link(&app.xray, line, &doc, url, udp),
+            probe_core_link(binary, line, doc, url, udp),
         )
         .await
         .with_context(|| format!("{}：原入口探测超时", line.name))??;
@@ -172,7 +200,7 @@ async fn verify(app: &App, remote: Option<&Remote>, task: &Value, baseline: &str
             let reason = format!(
                 "{}（{}探测）：{}",
                 line.name,
-                if remote.is_some() {
+                if remote {
                     "总控"
                 } else {
                     "本机公网入口"
@@ -185,16 +213,20 @@ async fn verify(app: &App, remote: Option<&Remote>, task: &Value, baseline: &str
                 Err(anyhow::anyhow!(reason))
             };
         }
+        http_count += 1;
         udp_count += usize::from(udp);
     }
-    let scope = format!(
-        "目标内核、新心跳和配置已核对，{} 条升级前的入口通过 HTTP 传输，{udp_count} 条通过 UDP DNS 应答",
-        doc.lines.len()
+    let mut scope = format!(
+        "目标内核、新心跳和配置已核对，{http_count} 条升级前的入口通过 HTTP 传输，{udp_count} 条通过 UDP DNS 应答"
     );
+    if http_count < doc.lines.len() {
+        scope.push_str("；受访问白名单或在线 IP 上限保护的线路需原客户端人工核对");
+    }
     if has_legacy {
-        return Ok(Proof::Manual(format!(
-            "{scope}；原生配置仍需使用其原客户端人工确认"
-        )));
+        scope.push_str("；原生配置仍需使用其原客户端人工确认");
+    }
+    if has_legacy || http_count < doc.lines.len() {
+        return Ok(Proof::Manual(scope));
     }
     Ok(Proof::Passed(scope))
 }
@@ -417,6 +449,52 @@ pub(crate) async fn work_local(app: &App) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn protected_local_lines_require_manual_proof_and_keep_their_compiled_rules() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let app = super::super::tests::app(root.path());
+        let local = id();
+        std::fs::write(root.path().join("local-system-node"), &local)?;
+        {
+            let mut store = app.store.lock().unwrap();
+            let d = &mut store.doc;
+            d.applied_nodes.push(serde_json::from_value(json!({
+                "id":local,"name":"local","host":"local.test","token_hash":"private",
+                "reality":Reality::new("target.test:443".into(), "target.test".into())
+            }))?);
+            for (name, node) in [("limited", local.as_str()), ("restricted", &local), ("foreign", "other")] {
+                d.applied_lines.push(serde_json::from_value(json!({"id":name,"name":name,
+                    "hops":[{"node_id":node,"uuid":id(),"port":443}]}))?);
+            }
+            d.access_policies.insert("limited".into(), serde_json::from_value(json!({"max_client_ips":2,"udp":"allow"}))?);
+            d.access_policies.insert("restricted".into(), serde_json::from_value(json!({"restricted":true,"sources":["sites"],"udp":"allow"}))?);
+            d.rule_sources.push(serde_json::from_value(json!({"id":"sites","active":{"suffix":["allowed.test"]}}))?);
+        }
+        let doc: Document = serde_json::from_value(probe_document(State(app.clone())).await.0)?;
+        assert_eq!(doc.lines.iter().map(|l| l.id.as_str()).collect::<Vec<_>>(), ["limited", "restricted"]);
+        assert!(doc.nodes[0].token_hash.is_empty() && doc.nodes[0].reality.private_key.is_empty());
+        let state = json!({"time":121,"local_node_id":local,"legacy_configs":[],
+            "monitoring":{"effective":{"url":"https://probe.test/check"}},
+            "nodes":[{"id":local,"seen":121,"online":true,"desired_revision":"r",
+                "report":{"applied":true,"error":"","running":true,"revision":"r","system":{"cores":{"xray":"1.2.3"}},
+                    "traffic":{"limited":{"client_ip_count":2}}}}]});
+        let task = json!({"core":"xray","version":"1.2.3","core_version":"1.2.3","finished":120});
+        let baseline = fingerprint(&state, &doc)?;
+        let proof = evaluate(&app.xray, false, &task, &baseline, &state, &doc).await?;
+        assert!(matches!(proof, Proof::Manual(s) if s.contains("0 条升级前的入口通过 HTTP") && s.contains("原客户端人工核对")));
+        let target = url::Url::parse("https://sub.allowed.test")?;
+        let mut node = state["nodes"][0].clone();
+        assert_eq!(probe_udp(&doc, &doc.lines[1], &node, &target)?, Some(false));
+        node["report"]["traffic"]["limited"]["client_ip_count"] = json!(1);
+        assert_eq!(probe_udp(&doc, &doc.lines[0], &node, &target)?, Some(true));
+        let mut doc = doc;
+        for mode in ["ports", "deny"] {
+            doc.access_policies.get_mut("limited").unwrap().udp = mode.into();
+            assert_eq!(probe_udp(&doc, &doc.lines[0], &node, &target)?, Some(false));
+        }
+        Ok(())
+    }
 
     #[test]
     fn acceptance_requires_a_new_heartbeat_with_the_exact_target_core() {

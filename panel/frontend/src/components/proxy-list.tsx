@@ -1,6 +1,7 @@
 import { AccessPolicyEditor } from "./sharing";
+import { AccessDialog } from "./access-dialog";
 import { Diagnostics } from "./diagnostics";
-import { useState, type ReactNode } from "react";
+import { useState } from "react";
 import {
   Activity,
   Ban,
@@ -35,15 +36,7 @@ import { Badge } from "./ui/badge";
 import { Card, CardFooter, CardHeader, CardHeading, CardTable, CardTitle } from "./ui/card";
 import { Input } from "./ui/input";
 import { LegacyConfigs } from "./legacy-configs";
-import {
-  CopyButton,
-  Empty,
-  Modal,
-  PathView,
-  download,
-  errorText,
-  protocolNames,
-} from "./shared";
+import { CopyButton, Empty, Modal, PathView, Pagination, download, errorText, protocolNames } from "./shared";
 import {
   LimitsDialog,
   QueryLinkDialog,
@@ -162,6 +155,13 @@ export function ExportDialog({
   );
 }
 
+const PAGE_SIZE = 50;
+type ProxyDialog = {
+  kind: "remove" | "unlimited" | "renew" | "limits" | "export" | "subscription" | "rental" | "query" | "diagnostics";
+  ids: string[];
+  bulk: boolean;
+};
+
 export function ProxyList({
   state,
   saved,
@@ -187,8 +187,10 @@ export function ProxyList({
   const [protocol, setProtocol] = useState("");
   const [status, setStatus] = useState("");
   const [attention, setAttention] = useState("");
+  const [sort, setSort] = useState("");
+  const [page, setPage] = useState(1);
   const [selected, setSelected] = useState<string[]>([]);
-  const [modal, setModal] = useState<ReactNode>(null);
+  const [modal, setModal] = useState<ProxyDialog | null>(null);
   const [policyId, setPolicyId] = useState<string>();
   const policyLine = state.lines.find((line) => line.id === policyId);
   const [error, setError] = useState("");
@@ -216,6 +218,19 @@ export function ProxyList({
           ? expiringSoon(line, state.time)
           : lowQuota(line))),
   );
+  const usageRatio = (l: Line) => l.traffic && l.limits.monthly_gib
+    ? (l.traffic.charged ?? l.traffic.upload + l.traffic.download) / (l.limits.monthly_gib * 1024 ** 3) : -1;
+  const onlineIps = (l: Line) => l.traffic && state.time - l.traffic.sampled_at <= 30 &&
+    l.rental_status !== "draft" && l.rental_status !== "offline"
+    ? l.traffic.client_ip_count ?? l.traffic.client_ips?.length ?? 0 : -1;
+  if (sort === "status") lines.sort((a, b) => rentalStatusNames[a.rental_status].localeCompare(rentalStatusNames[b.rental_status], "zh-CN"));
+  if (sort === "usage") lines.sort((a, b) => usageRatio(b) - usageRatio(a));
+  if (sort === "expiry") lines.sort((a, b) => (a.rental?.expires_at || Infinity) - (b.rental?.expires_at || Infinity));
+  if (sort === "ips") lines.sort((a, b) => onlineIps(b) - onlineIps(a));
+  const currentPage = Math.min(page, Math.max(1, Math.ceil(lines.length / PAGE_SIZE)));
+  const visibleLines = lines.slice((currentPage - 1) * PAGE_SIZE, currentPage * PAGE_SIZE);
+  const allSelected = lines.length > 0 && lines.every((l) => selected.includes(l.id));
+  const selectAll = () => setSelected(allSelected ? [] : lines.map((l) => l.id));
   const chosen = all.filter((line) => selected.includes(line.id));
   const sharedPlanSelected = chosen.some((line) => line.customer_plan_id);
   const enabledPlanSelected = chosen.some(
@@ -239,62 +254,48 @@ export function ProxyList({
     }
   }
 
-  function remove(targets: Line[]) {
-    setModal(
-      <Modal
-        title={`删除代理 · ${targets.length} 条`}
-        description="删除所选代理并撤销其查询链接；同机其余代理可能短暂重连。"
-        submit="确认删除并下发"
-        close={close}
-        action={async () => {
-          await api("/lines/operate", "POST", {
-            line_ids: targets.map((line) => line.id),
-            action: "delete",
-          });
-          await completed();
-          close();
-        }}
-      >
-        <div className="flex flex-wrap gap-1.5">
-          {targets.map((line) => (
-            <Badge key={line.id} variant="destructive" appearance="light" size="sm">
-              {line.name}
-            </Badge>
-          ))}
-        </div>
-      </Modal>,
-    );
+  function openDialog(kind: ProxyDialog["kind"], targets: Line[], bulk = false) {
+    setModal({ kind, ids: targets.map((line) => line.id), bulk });
   }
 
-  function unlimited(targets: Line[]) {
-    setModal(
-      <Modal
-        title={`设为无限期 · ${targets.length} 条`}
-        description="移除到期时间限制并同步，保持当前流量额度与限速设置。"
-        submit="确认设为无限期并下发"
-        close={close}
-        action={async () => {
-          await api("/lines/operate", "POST", {
-            line_ids: targets.map((line) => line.id),
-            action: "unlimited",
-          });
-          await completed();
-          close();
-        }}
-      >
-        <div className="flex flex-wrap gap-1.5">
-          {targets.map((line) => (
-            <Badge key={line.id} variant="primary" appearance="light" size="sm">
-              {line.name}
-            </Badge>
-          ))}
-        </div>
-      </Modal>,
-    );
+  function renderDialog() {
+    if (!modal) return null;
+    const targets = all.filter((line) => modal.ids.includes(line.id));
+    const line = targets[0];
+    if (!line) return null;
+    const done = modal.bulk ? completed : saved;
+    switch (modal.kind) {
+      case "renew": return <RenewalDialog lines={targets} state={state} saved={done} close={close} />;
+      case "limits": return <LimitsDialog lines={targets} saved={done} close={close} />;
+      case "subscription": return <AccessDialog selected={modal.ids} state={state} saved={saved} close={close} />;
+      case "export": return <ExportDialog lines={targets} close={close} />;
+      case "rental": return <RentalEditor line={line} state={state} saved={done} close={close} />;
+      case "query": return <QueryLinkDialog line={line} saved={done} close={close} />;
+      case "diagnostics": return <Diagnostics nodes={state.nodes.filter((n) => line.hops.some((h) => h.node_id === n.id))}
+        lineId={line.id} canSyncTime={admin} close={close} />;
+      default: {
+        const deleting = modal.kind === "remove";
+        return (
+          <Modal title={`${deleting ? "删除代理" : "设为无限期"} · ${targets.length} 条`}
+            description={deleting ? "删除所选代理并撤销其查询链接；同机其余代理可能短暂重连。" : "移除到期时间限制并同步，保持当前流量额度与限速设置。"}
+            submit={deleting ? "确认删除并下发" : "确认设为无限期并下发"} close={close}
+            action={async () => {
+              await api("/lines/operate", "POST", { line_ids: targets.map((l) => l.id), action: deleting ? "delete" : "unlimited" });
+              await completed();
+              close();
+            }}>
+            <div className="flex flex-wrap gap-1.5">
+              {targets.map((l) => <Badge key={l.id} variant={deleting ? "destructive" : "primary"} appearance="light" size="sm">{l.name}</Badge>)}
+            </div>
+          </Modal>
+        );
+      }
+    }
   }
 
   function filtersChanged(set: (value: string) => void, value: string) {
     set(value);
+    setPage(1);
     setSelected([]);
   }
 
@@ -408,11 +409,25 @@ export function ProxyList({
           <option value="expiring">7 天内到期</option>
           <option value="low">余量 ≤10%</option>
         </select>
+        <select className="select w-auto" aria-label="代理排序" value={sort} onChange={(e) => { setSort(e.target.value); setPage(1); }}>
+          <option value="">默认排序</option>
+          <option value="status">按状态排序</option>
+          <option value="usage">流量占比从高到低</option>
+          <option value="expiry">到期时间从近到远</option>
+          <option value="ips">在线 IP 数从多到少</option>
+        </select>
+        {selectable && lines.length > 0 && (
+          <Button className="md:hidden" variant="outline" size="sm" disabled={disabled}
+            aria-pressed={allSelected} onClick={selectAll}>
+            {allSelected ? "取消全选" : "全选筛选结果"}
+          </Button>
+        )}
         {(search || protocol || status || attention) && (
           <Button
             variant="ghost"
             size="sm"
             onClick={() => {
+              setPage(1);
               setSearch("");
               setProtocol("");
               setStatus("");
@@ -459,13 +474,7 @@ export function ProxyList({
               size="sm"
               disabled={disabled}
               onClick={() =>
-                setModal(
-                  <RenewalDialog
-                    lines={chosen}
-                    close={close}
-                    saved={completed}
-                  />,
-                )
+                openDialog("renew", chosen, true)
               }
             >
               收款 / 续费
@@ -481,25 +490,23 @@ export function ProxyList({
               启用中的套餐线路请先停用后再删除。
             </span>
           )}
-          {admin && !remote && !sharedPlanSelected && (
+          {admin && !sharedPlanSelected && (
             <Button
               variant="outline"
               size="sm"
               disabled={disabled}
-              onClick={() => unlimited(chosen)}
+              onClick={() => openDialog("unlimited", chosen, true)}
             >
               设为无限期（自用）
             </Button>
           )}
-          {admin && !remote && (
+          {admin && (
             <Button
               variant="outline"
               size="sm"
               disabled={disabled}
               onClick={() =>
-                setModal(
-                  <LimitsDialog lines={chosen} close={close} saved={completed} />,
-                )
+                openDialog("limits", chosen, true)
               }
             >
               额度 / 限速
@@ -512,17 +519,18 @@ export function ProxyList({
                 size="sm"
                 disabled={disabled}
                 onClick={() =>
-                  setModal(<ExportDialog lines={chosen} close={close} />)
+                  openDialog("export", chosen, true)
                 }
               >
                 导出
               </Button>
+              {!remote && <Button size="sm" variant="outline" disabled={disabled} onClick={() => openDialog("subscription", chosen, true)}>创建合并订阅</Button>}
               {!enabledPlanSelected && (
                 <Button
                   variant="outline"
                   size="sm"
                   disabled={disabled}
-                  onClick={() => remove(chosen)}
+                  onClick={() => openDialog("remove", chosen, true)}
                 >
                   删除
                 </Button>
@@ -563,20 +571,14 @@ export function ProxyList({
                         type="checkbox"
                         aria-label="选择全部筛选结果"
                         disabled={disabled}
-                        checked={lines.every((line) => selected.includes(line.id))}
+                        checked={allSelected}
                         ref={(element) => {
                           if (element)
                             element.indeterminate =
                               lines.some((line) => selected.includes(line.id)) &&
-                              !lines.every((line) => selected.includes(line.id));
+                              !allSelected;
                         }}
-                        onChange={(event) =>
-                          setSelected(
-                            event.target.checked
-                              ? lines.map((line) => line.id)
-                              : [],
-                          )
-                        }
+                        onChange={selectAll}
                       />
                     </th>
                   )}
@@ -591,7 +593,7 @@ export function ProxyList({
                 </tr>
               </thead>
               <tbody>
-                {lines.map((line) => (
+                {visibleLines.map((line) => (
                   <tr key={line.id}>
                     {selectable && (
                       <td data-label="选择代理">
@@ -687,14 +689,7 @@ export function ProxyList({
                             size="sm"
                             disabled={disabled}
                             onClick={() =>
-                              setModal(
-                                <RentalEditor
-                                  line={line}
-                                  state={state}
-                                  close={close}
-                                  saved={saved}
-                                />,
-                              )
+                              openDialog("rental", [line])
                             }
                           >
                             出租信息
@@ -704,15 +699,9 @@ export function ProxyList({
                           <Button
                             variant="ghost"
                             size="sm"
-                            disabled={disabled || !line.rental}
+                            disabled={disabled}
                             onClick={() =>
-                              setModal(
-                                <RenewalDialog
-                                  lines={[line]}
-                                  close={close}
-                                  saved={saved}
-                                />,
-                              )
+                              openDialog("renew", [line])
                             }
                           >
                             收款 / 续费
@@ -751,21 +740,15 @@ export function ProxyList({
                                   </DropdownMenuItem>
                                   <DropdownMenuItem
                                     onSelect={() =>
-                                      setModal(
-                                        <LimitsDialog
-                                          lines={[line]}
-                                          close={close}
-                                          saved={saved}
-                                        />,
-                                      )
+                                      openDialog("limits", [line])
                                     }
                                   >
                                     <Gauge />
                                     调整额度 / 限速
                                   </DropdownMenuItem>
-                                  {!remote && !line.customer_plan_id && (
+                                  {!line.customer_plan_id && (
                                     <DropdownMenuItem
-                                      onSelect={() => unlimited([line])}
+                                      onSelect={() => openDialog("unlimited", [line])}
                                     >
                                       <InfinityIcon />
                                       设为无限期（自用）
@@ -784,13 +767,7 @@ export function ProxyList({
                                 <DropdownMenuItem
                                   disabled={!line.rental || !line.published}
                                   onSelect={() =>
-                                    setModal(
-                                      <QueryLinkDialog
-                                        line={line}
-                                        close={close}
-                                        saved={saved}
-                                      />,
-                                    )
+                                    openDialog("query", [line])
                                   }
                                 >
                                   <Link2 />
@@ -826,18 +803,7 @@ export function ProxyList({
                                   </DropdownMenuItem>
                                   <DropdownMenuItem
                                     onSelect={() =>
-                                      setModal(
-                                        <Diagnostics
-                                          nodes={state.nodes.filter((n) =>
-                                            line.hops.some(
-                                              (h) => h.node_id === n.id,
-                                            ),
-                                          )}
-                                          lineId={line.id}
-                                          canSyncTime={admin}
-                                          close={close}
-                                        />,
-                                      )
+                                      openDialog("diagnostics", [line])
                                     }
                                   >
                                     <FileText />
@@ -856,7 +822,7 @@ export function ProxyList({
                                   <DropdownMenuSeparator />
                                   <DropdownMenuItem
                                     variant="destructive"
-                                    onSelect={() => remove([line])}
+                                    onSelect={() => openDialog("remove", [line])}
                                   >
                                     <Trash2 />
                                     删除代理
@@ -893,6 +859,7 @@ export function ProxyList({
         </Empty>
       )}
 
+      {lines.length > PAGE_SIZE && <Pagination total={lines.length} page={currentPage} pageSize={PAGE_SIZE} change={setPage} />}
       <CardFooter className="flex flex-wrap items-center justify-between gap-3 py-3 text-xs text-muted-foreground">
         <span>
           共 {lines.length} 条记录
@@ -913,7 +880,7 @@ export function ProxyList({
         )}
       </CardFooter>
 
-      {modal}
+      {renderDialog()}
       {policyLine && <AccessPolicyEditor line={policyLine} now={state.time} close={() => setPolicyId(undefined)} saved={saved} />}
     </Card>
   );

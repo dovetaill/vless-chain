@@ -32,6 +32,12 @@ fn linux() -> String {
     "linux".into()
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub enum PreSegment {
+    Num(u64),
+    Str(String),
+}
+
 pub fn version(value: &str) -> Result<[u64; 3]> {
     let parts = value
         .split('.')
@@ -46,6 +52,32 @@ pub fn version(value: &str) -> Result<[u64; 3]> {
     parts
         .try_into()
         .map_err(|_| anyhow::anyhow!("发行版本无效"))
+}
+
+pub fn core_version(value: &str) -> Result<([u64; 3], bool, Vec<PreSegment>)> {
+    ensure!(!value.is_empty() && value.len() <= 64 && !value.contains('+'), "内核版本无效");
+    let (base, pre) = match value.split_once('-') {
+        Some((base, pre)) => (base, Some(pre)),
+        None => (value, None),
+    };
+    let nums = version(base).map_err(|_| anyhow::anyhow!("内核版本无效"))?;
+    let Some(pre) = pre else {
+        return Ok((nums, true, Vec::new()));
+    };
+    ensure!(!pre.is_empty(), "内核版本无效");
+    let mut segments = Vec::new();
+    for seg in pre.split('.') {
+        ensure!(
+            !seg.is_empty() && seg.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-'),
+            "内核版本无效"
+        );
+        if seg.bytes().all(|b| b.is_ascii_digit()) {
+            segments.push(PreSegment::Num(seg.parse::<u64>()?));
+        } else {
+            segments.push(PreSegment::Str(seg.to_owned()));
+        }
+    }
+    Ok((nums, false, segments))
 }
 
 pub fn relative(name: &str) -> Result<&Path> {
@@ -405,12 +437,10 @@ fn xray_asset(releases: &serde_json::Value) -> Result<(String, String, String, b
         .iter()
         .filter(|r| r["draft"] == false)
         .filter_map(|r| {
-            r["tag_name"]
-                .as_str()
-                .and_then(|s| s.strip_prefix('v'))
-                .and_then(|v| version(v).ok().map(|parsed| (parsed, v, r)))
+            let tag = r["tag_name"].as_str()?.strip_prefix('v')?;
+            core_version(tag).ok().map(|parsed| (parsed, tag, r))
         })
-        .max_by_key(|(parsed, _, _)| *parsed)
+        .max_by(|a, b| a.0.cmp(&b.0))
         .map(|(_, v, r)| (v, r))
         .context("未找到官方 Xray 发行版本")?;
     let (url, digest, _) = super::cores::asset("xray", parsed_version, release, true)?;
@@ -629,5 +659,24 @@ pub(crate) mod tests {
         assert!(xray_asset(&releases).unwrap().3);
         releases[0]["assets"][0]["browser_download_url"] = json!("https://other.example/xray.zip");
         assert!(xray_asset(&releases).is_err());
+    }
+
+    #[test]
+    fn core_prerelease_tags_preserve_selection_and_package_rules() {
+        let name = if cfg!(target_arch = "aarch64") { "arm64-v8a" } else { "64" };
+        let os = if cfg!(target_os = "macos") { "macos" } else { "linux" };
+        let asset = format!("Xray-{os}-{name}.zip");
+        let mut releases = vec![];
+        for tag in ["1.2.3-beta.2", "1.2.3-rc.1", "1.2.3-alpha"] {
+            let item = json!({"tag_name":format!("v{tag}"),"draft":false,"prerelease":true,"assets":[{
+                "name":asset,"digest":format!("sha256:{}", "a".repeat(64)),
+                "browser_download_url":format!("https://github.com/XTLS/Xray-core/releases/download/v{tag}/{asset}")
+            }]});
+            super::super::cores::validate(&json!({"action":"core-upgrade","core":"xray","version":tag})).unwrap();
+            assert!(super::super::cores::asset("xray", tag, &item, false).is_err());
+            assert!(version(tag).is_err());
+            releases.push(item);
+        }
+        assert_eq!(xray_asset(&json!(releases)).unwrap().0, "1.2.3-rc.1");
     }
 }

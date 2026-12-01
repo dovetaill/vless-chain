@@ -12,7 +12,7 @@ use std::{
     path::PathBuf,
     sync::{
         Arc, Mutex, RwLock,
-        atomic::{AtomicU64, AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering},
         mpsc as std_mpsc,
     },
     time::{Duration, Instant},
@@ -32,8 +32,7 @@ use capacity::ProxyCapacity;
 const TCP_IDLE: Duration = Duration::from_secs(300);
 const CLIENT_IP_TTL: Duration = Duration::from_secs(60);
 const HANDSHAKE_WINDOW: Duration = Duration::from_secs(5);
-const PROBE_SETTLE_WINDOW: Duration = Duration::from_millis(25);
-const MAX_UNVERIFIED_PROBE_CHUNKS: u8 = 8;
+const PROBE_QUIET_WINDOW: Duration = Duration::from_millis(50);
 const FLUSH_INTERVAL: Duration = Duration::from_secs(5);
 const PACE_COALESCE: Duration = Duration::from_millis(2);
 const PACE_IDLE_RESET: Duration = Duration::from_millis(20);
@@ -66,6 +65,12 @@ pub struct Spec {
     pub id: String,
     pub port: u16,
     pub backend: u16,
+    #[serde(default)]
+    pub probe_backend: Option<u16>,
+    #[serde(default)]
+    pub chained_egress: bool,
+    #[serde(default)]
+    pub xhttp: bool,
     pub kind: Kind,
     pub protocol: Protocol,
     pub network: String,
@@ -101,6 +106,7 @@ async fn proxy_peer(stream: &mut TcpStream) -> Result<std::net::IpAddr> {
 }
 
 pub struct Book {
+    pub(crate) core_cert_updated: Arc<AtomicBool>,
     pub resources: RwLock<Option<Arc<crate::resources::Client>>>,
     pub listener_errors: Mutex<BTreeMap<String, String>>,
     pub proxy_capacity: ProxyCapacity,
@@ -311,6 +317,7 @@ impl Book {
             .name("chain-traffic".into())
             .spawn(move || flush_loop(database, receiver, writer_ledger))?;
         Ok(Arc::new(Self {
+            core_cert_updated: Arc::new(AtomicBool::new(false)),
             resources: RwLock::new(None),
             listener_errors: Mutex::default(),
             proxy_capacity: ProxyCapacity::for_node(),
@@ -347,6 +354,17 @@ impl Book {
             self.notify_flush();
             anyhow::bail!("{error}");
         }
+        Ok(())
+    }
+    pub fn reset_client_ips(&self, id: &str) -> Result<()> {
+        let clients = self.clients.lock().unwrap();
+        let mut state = clients.get(id).context("线路没有活动网关")?.lock().unwrap();
+        for session in state.ingress.values() {
+            session.revoke();
+        }
+        state.verified.clear();
+        state.observed.clear();
+        state.probe_turn = None;
         Ok(())
     }
     fn settle_quota(&self) -> Result<()> {
@@ -453,7 +471,7 @@ fn rollover(t: &mut Traffic, lease: Option<&LeasePolicy>, at: u64, month: &str) 
 #[derive(Clone)]
 struct Policy {
     multiplier: u32,
-    access_policy: crate::rules::CompiledPolicy,
+    access_policy: Arc<crate::rules::CompiledPolicy>,
     resource_ids: Vec<String>,
     enabled: bool,
     lease: Option<LeasePolicy>,
@@ -469,110 +487,196 @@ impl Policy {
             })
     }
 }
+#[derive(Default)]
 struct VerifiedClient {
-    last_seen_mono: Instant,
-    last_seen_unix: u64,
+    last_seen_mono: AtomicU64,
+    last_uplink: AtomicU64,
+    observed: AtomicBool,
 }
+
 impl VerifiedClient {
-    fn seen(at: Instant) -> Self {
-        Self { last_seen_mono: at, last_seen_unix: now() }
+    fn fresh(&self, at: u64) -> bool {
+        let seen = self.last_seen_mono.load(Ordering::Acquire);
+        seen != 0 && at.saturating_sub(seen) < CLIENT_IP_TTL.as_nanos() as u64
+    }
+
+    fn refresh(&self, at: u64) -> bool {
+        let mut last = self.last_seen_mono.load(Ordering::Acquire);
+        while last != 0 && at.saturating_sub(last) < CLIENT_IP_TTL.as_nanos() as u64 {
+            match self.last_seen_mono.compare_exchange_weak(last, at.max(last), Ordering::AcqRel, Ordering::Acquire) {
+                Ok(_) => return true,
+                Err(current) => last = current,
+            }
+        }
+        false
     }
 }
+
+const UNVERIFIED: u8 = 0;
+const VERIFIED: u8 = 1;
+const REVOKED: u8 = 2;
 
 struct IngressSession {
     ip: IpAddr,
-    last_uplink: Option<Instant>,
-    unverified_chunks: u8,
-    authenticated: bool,
+    activity: Arc<VerifiedClient>,
+    last_probe_uplink: Arc<AtomicU64>,
+    probe: bool,
+    probe_deadline: Option<tokio::time::Instant>,
+    admission: Arc<AtomicU8>,
     cancel: CancellationToken,
 }
 
-#[derive(Default)]
+impl IngressSession {
+    fn revoke(&self) {
+        self.admission.store(REVOKED, Ordering::Release);
+        self.cancel.cancel();
+    }
+}
+
 struct ClientState {
-    verified: BTreeMap<IpAddr, VerifiedClient>,
+    epoch: tokio::time::Instant,
+    verified: BTreeMap<IpAddr, Arc<VerifiedClient>>,
+    observed: BTreeMap<IpAddr, Arc<VerifiedClient>>,
+    observations: (mpsc::UnboundedSender<(u64, u64)>, mpsc::UnboundedReceiver<(u64, u64)>),
     ingress: BTreeMap<u64, IngressSession>,
-    active_probe: Option<(u64, IpAddr)>,
-    last_probe: Option<(u64, IpAddr, Instant)>,
+    probe_turn: Option<(IpAddr, tokio::time::Instant, tokio::time::Instant)>,
     next_id: u64,
 }
 
+impl Default for ClientState {
+    fn default() -> Self {
+        Self {
+            epoch: tokio::time::Instant::now(),
+            verified: BTreeMap::new(),
+            observed: BTreeMap::new(),
+            observations: mpsc::unbounded_channel(),
+            ingress: BTreeMap::new(),
+            probe_turn: None,
+            next_id: 1,
+        }
+    }
+}
+
+fn client_time(epoch: tokio::time::Instant) -> u64 {
+    epoch.elapsed().as_nanos() as u64 + 1
+}
+
 impl ClientState {
-    fn prune(&mut self, at: Instant) {
-        self.verified.retain(|_, v| at.saturating_duration_since(v.last_seen_mono) < CLIENT_IP_TTL);
-    }
-
-    fn full(&self, limit: Option<usize>) -> bool {
-        limit.is_some_and(|n| self.verified.len() >= n)
-    }
-
-    fn cancel_unverified(&self) {
-        for session in self.ingress.values() {
+    fn collect_observations(&mut self) {
+        while let Ok((id, at)) = self.observations.1.try_recv() {
+            let live = |s: &IngressSession| !s.probe && !s.cancel.is_cancelled();
+            let recent = self.ingress.get(&id).filter(|s| live(s)).filter(|s| {
+                let last = s.activity.last_uplink.load(Ordering::Acquire);
+                last != 0 && at.saturating_sub(last) < HANDSHAKE_WINDOW.as_nanos() as u64
+            });
+            let session = if let Some(recent) = recent { recent } else {
+                if id != 0 && !self.ingress.contains_key(&id) { continue; }
+                let mut sessions = self.ingress.values().filter(|s| live(s));
+                let Some(first) = sessions.next() else { continue };
+                if sessions.any(|s| s.ip != first.ip) { continue; }
+                first
+            };
             if !self.verified.contains_key(&session.ip) {
-                session.cancel.cancel();
+                session.activity.last_seen_mono.fetch_max(at, Ordering::Release);
+                session.activity.observed.store(true, Ordering::Release);
+                self.observed.entry(session.ip).or_insert_with(|| session.activity.clone());
             }
         }
     }
 
-    fn verify(&mut self, ip: IpAddr, limit: Option<usize>, at: Instant) -> io::Result<()> {
-        self.prune(at);
-        if let Some(client) = self.verified.get_mut(&ip) {
-            *client = VerifiedClient::seen(at);
-            return Ok(());
-        }
-        if self.full(limit) {
-            for session in self.ingress.values().filter(|s| s.ip == ip) {
-                session.cancel.cancel();
+    fn prune(&mut self, at: u64) {
+        self.collect_observations();
+        // Keep the shared clock of a still-open transport so an idle IP can resume.
+        self.verified.retain(|_, v| {
+            let seen = v.last_seen_mono.load(Ordering::Acquire);
+            if seen != 0 && at.saturating_sub(seen) >= CLIENT_IP_TTL.as_nanos() as u64 {
+                // An in-flight packet can refresh the clock while admission is pruning it.
+                if v.last_seen_mono.compare_exchange(seen, 0, Ordering::AcqRel, Ordering::Acquire).is_err() {
+                    return true;
+                }
             }
+            v.fresh(at) || Arc::strong_count(v) > 1
+        });
+        self.observed.retain(|_, v| v.fresh(at) || Arc::strong_count(v) > 1);
+    }
+
+    fn full(&self, limit: Option<usize>, at: u64) -> bool {
+        limit.is_some_and(|n| self.verified.values().filter(|v| v.fresh(at)).count() >= n)
+    }
+
+    fn cancel_unverified(&self, at: u64) {
+        for session in self.ingress.values() {
+            if !self.verified.get(&session.ip).is_some_and(|v| v.fresh(at)) {
+                session.revoke();
+            }
+        }
+    }
+
+    fn close_probe(&self, ip: IpAddr, deadline: tokio::time::Instant) {
+        for session in self.ingress.values().filter(|s| s.ip == ip && s.probe_deadline == Some(deadline)) {
+            session.revoke();
+        }
+    }
+
+    fn verify(&mut self, ip: IpAddr, limit: Option<usize>, at: u64) -> io::Result<()> {
+        self.prune(at);
+        let session = self.ingress.values().find(|s| s.ip == ip && !s.cancel.is_cancelled())
+            .ok_or_else(|| io::Error::new(io::ErrorKind::PermissionDenied, "客户端入口连接已关闭"))?;
+        if !self.verified.get(&ip).is_some_and(|v| v.fresh(at)) && self.full(limit, at) {
             return Err(io::Error::new(io::ErrorKind::PermissionDenied, "同时在线 IP 数量已达上限"));
         }
-        self.verified.insert(ip, VerifiedClient::seen(at));
-        if self.full(limit) {
-            self.cancel_unverified();
+        let client = session.activity.clone();
+        client.observed.store(false, Ordering::Release);
+        client.last_seen_mono.fetch_max(at, Ordering::Release);
+        for session in self.ingress.values().filter(|s| s.ip == ip && !s.cancel.is_cancelled()) {
+            session.admission.store(VERIFIED, Ordering::Release);
+        }
+        self.observed.remove(&ip);
+        self.verified.insert(ip, client);
+        if self.full(limit, at) {
+            self.cancel_unverified(at);
         }
         Ok(())
     }
 
     fn apply_limit(&mut self, limit: Option<usize>) {
-        self.prune(Instant::now());
-        if let Some(limit) = limit && self.verified.len() > limit {
-            let mut recent: Vec<_> = self.verified.iter().map(|(ip, v)| (*ip, v.last_seen_mono)).collect();
-            recent.sort_by_key(|(_, seen)| std::cmp::Reverse(*seen));
-            for (ip, _) in &recent[limit..] {
-                self.verified.remove(ip);
+        let at = client_time(self.epoch);
+        self.prune(at);
+        if let Some(limit) = limit {
+            self.observed.clear();
+            let mut recent: Vec<_> = self.verified.iter().filter(|(_, v)| v.fresh(at))
+                .map(|(ip, v)| (*ip, v.last_seen_mono.load(Ordering::Acquire))).collect();
+            if recent.len() >= limit {
+                recent.sort_by_key(|(_, seen)| std::cmp::Reverse(*seen));
+                for (ip, _) in &recent[limit..] {
+                    self.verified.remove(ip);
+                }
+                self.cancel_unverified(at);
             }
-            self.cancel_unverified();
+            // Existing unverified main-channel transports must reconnect through admission.
+            for session in self.ingress.values().filter(|s| !s.probe && s.admission.load(Ordering::Acquire) == UNVERIFIED) {
+                session.revoke();
+            }
         }
     }
 
     fn snapshot(&mut self, row: &mut Traffic) {
-        self.prune(Instant::now());
-        row.client_ip_count = self.verified.len();
-        if self.verified.is_empty() {
-            return;
-        }
+        let at = client_time(self.epoch);
+        self.prune(at);
         let mut connections = BTreeMap::new();
-        for session in self.ingress.values() {
+        for session in self.ingress.values().filter(|s| !s.cancel.is_cancelled()) {
             *connections.entry(session.ip).or_default() += 1;
         }
-        row.client_ips = self.verified.iter().map(|(ip, v)| ClientIp {
-            ip: ip.to_string(), last_seen: v.last_seen_unix,
-            connections: connections.get(ip).copied().unwrap_or(0),
-        }).collect();
+        let unix = now();
+        row.client_ips = self.verified.iter().chain(&self.observed).filter(|(_, v)| v.fresh(at))
+            .map(|(ip, v)| ClientIp {
+                ip: ip.to_string(),
+                last_seen: unix.saturating_sub(Duration::from_nanos(at.saturating_sub(v.last_seen_mono.load(Ordering::Acquire))).as_secs()),
+                connections: connections.get(ip).copied().unwrap_or(0),
+            }).collect();
+        row.client_ip_count = row.client_ips.len();
         row.client_ips.sort_by(|a, b| b.last_seen.cmp(&a.last_seen).then_with(|| a.ip.cmp(&b.ip)));
         row.client_ips.truncate(64);
-    }
-}
-
-struct ProbeCounter<'a>(&'a AtomicUsize);
-impl<'a> ProbeCounter<'a> {
-    fn new(counter: &'a AtomicUsize) -> Self {
-        counter.fetch_add(1, Ordering::AcqRel);
-        Self(counter)
-    }
-}
-impl Drop for ProbeCounter<'_> {
-    fn drop(&mut self) {
-        self.0.fetch_sub(1, Ordering::AcqRel);
     }
 }
 
@@ -580,60 +684,131 @@ struct IngressGuard {
     lane: Arc<Lane>,
     id: u64,
     ip: IpAddr,
+    peer: IpAddr,
+    backend: u16,
+    probe: bool,
+    activity: Arc<VerifiedClient>,
+    last_probe_uplink: Arc<AtomicU64>,
+    admission: Arc<AtomicU8>,
     cancel: CancellationToken,
 }
+
 impl Drop for IngressGuard {
     fn drop(&mut self) {
         let mut state = self.lane.clients.lock().unwrap();
+        state.collect_observations();
         state.ingress.remove(&self.id);
-        if state.active_probe.is_some_and(|(id, _)| id == self.id) {
-            state.active_probe = None;
-        }
-        if state.last_probe.is_some_and(|(id, _, _)| id == self.id) {
-            state.last_probe = None;
+        if let Some((ip, _, deadline)) = state.probe_turn && ip == self.ip
+            && !state.ingress.values().any(|s| s.ip == ip && s.probe_deadline == Some(deadline))
+        {
+            state.probe_turn = None;
+            self.lane.probe_settled.notify_waiters();
         }
     }
 }
 
 impl IngressGuard {
     fn verify_client_ip(&self) -> io::Result<()> {
-        let policy = self.lane.policy.read().unwrap();
         let mut state = self.lane.clients.lock().unwrap();
         if self.cancel.is_cancelled() {
-            return Err(io::ErrorKind::PermissionDenied.into());
+            return Err(io::Error::new(io::ErrorKind::PermissionDenied, "客户端准入已取消"));
         }
-        let at = Instant::now();
-        state.verify(self.ip, policy.access_policy.policy.max_client_ips, at)?;
-        let session = state.ingress.get_mut(&self.id).unwrap();
-        session.authenticated = true;
-        session.last_uplink = Some(at);
-        state.last_probe = Some((self.id, self.ip, at));
+        let at = client_time(state.epoch);
+        state.verify(self.ip, self.lane.ip_limit(), at)?;
+        if state.probe_turn.is_some_and(|(ip, _, _)| ip == self.ip) {
+            state.probe_turn = None;
+            self.lane.probe_settled.notify_waiters();
+        }
         Ok(())
     }
 
-    fn note_activity(&self, uplink: bool) {
-        let mut state = self.lane.clients.lock().unwrap();
-        let at = Instant::now();
-        let auth = {
-            let session = state.ingress.get_mut(&self.id).unwrap();
-            if uplink {
-                session.last_uplink = Some(at);
+    fn note_activity(&self, uplink: bool) -> io::Result<()> {
+        let at = client_time(self.lane.client_epoch);
+        if uplink {
+            if self.probe || self.lane.probe_backend.is_none() {
+                self.last_probe_uplink.fetch_max(at, Ordering::Release);
             }
-            session.authenticated
-        };
-        if uplink && auth {
-            state.last_probe = Some((self.id, self.ip, at));
+            if self.lane.ip_limit().is_none() {
+                self.activity.last_uplink.fetch_max(at, Ordering::Relaxed);
+                self.lane.recent_ingress.store(self.id, Ordering::Release);
+            }
         }
-        if !auth || (self.lane.admissions.load(Ordering::Acquire) == 0 && !(uplink && !self.lane.metered)) {
-            return;
+        match self.admission.load(Ordering::Acquire) {
+            REVOKED => return Err(io::Error::new(io::ErrorKind::PermissionDenied, "客户端准入已取消")),
+            VERIFIED if self.lane.ip_limit().is_some() => {
+                if self.activity.refresh(at) { return Ok(()); }
+                if let Err(error) = self.verify_client_ip() {
+                    self.cancel.cancel();
+                    return Err(error);
+                }
+            }
+            VERIFIED => { self.activity.last_seen_mono.fetch_max(at, Ordering::Release); }
+            UNVERIFIED if self.lane.ip_limit().is_none() && self.activity.observed.load(Ordering::Acquire) => {
+                self.activity.last_seen_mono.fetch_max(at, Ordering::Release);
+            }
+            _ => {}
         }
-        if let Some(client) = state.verified.get_mut(&self.ip) {
-            *client = VerifiedClient::seen(at);
-        } else {
-            // An authenticated connection can resume after its idle lease was reclaimed.
-            drop(state);
-            if self.verify_client_ip().is_err() {
-                self.cancel.cancel();
+        Ok(())
+    }
+
+    async fn wait_probe_turn(&self) -> io::Result<()> {
+        loop {
+            let settled = self.lane.probe_settled.notified();
+            tokio::pin!(settled);
+            settled.as_mut().enable();
+            let wake_at = {
+                let mut state = self.lane.clients.lock().unwrap();
+                if self.cancel.is_cancelled() {
+                    return Err(io::Error::new(io::ErrorKind::PermissionDenied, "客户端探测已取消"));
+                }
+                let Some(limit) = self.lane.ip_limit() else { return Ok(()) };
+                let now = tokio::time::Instant::now();
+                let (ip, ready_at, deadline) = if let Some(turn) = state.probe_turn { turn } else {
+                    let at = client_time(state.epoch);
+                    if state.verified.get(&self.ip).is_some_and(|v| v.fresh(at)) {
+                        return Ok(());
+                    }
+                    if state.full(Some(limit), at) {
+                        return Err(io::Error::new(io::ErrorKind::PermissionDenied, "同时在线 IP 数量已达上限"));
+                    }
+                    let other_uplink = state.ingress.values()
+                        .filter(|s| s.ip != self.ip && !s.cancel.is_cancelled() && (s.probe || self.lane.probe_backend.is_none()))
+                        .map(|s| s.last_probe_uplink.load(Ordering::Acquire))
+                        .max()
+                        .unwrap_or(0);
+                    let quiet_nanos = if other_uplink == 0 {
+                        0
+                    } else {
+                        (PROBE_QUIET_WINDOW.as_nanos() as u64).saturating_sub(at.saturating_sub(other_uplink))
+                    };
+                    let ready_at = now + Duration::from_nanos(quiet_nanos);
+                    let turn = (self.ip, ready_at, ready_at + HANDSHAKE_WINDOW);
+                    state.probe_turn = Some(turn);
+                    turn
+                };
+                if now >= deadline {
+                    state.close_probe(ip, deadline);
+                    // Drop releases the lease after all participants' backend sockets close.
+                    if ip == self.ip || now >= deadline + HANDSHAKE_WINDOW {
+                        return Err(io::Error::new(io::ErrorKind::TimedOut, "探测租约已过期，原入口连接尚未关闭"));
+                    }
+                    deadline + HANDSHAKE_WINDOW
+                } else if ip == self.ip {
+                    let session = state.ingress.get_mut(&self.id)
+                        .ok_or_else(|| io::Error::other("持有探测租约的入口连接未登记"))?;
+                    session.probe_deadline = Some(deadline);
+                    if now >= ready_at {
+                        return Ok(());
+                    }
+                    ready_at
+                } else {
+                    deadline
+                }
+            };
+            tokio::select! {
+                _ = settled => {},
+                _ = tokio::time::sleep_until(wake_at) => {},
+                _ = self.cancel.cancelled() => return Err(io::Error::new(io::ErrorKind::PermissionDenied, "客户端探测已取消")),
             }
         }
     }
@@ -643,109 +818,11 @@ impl IngressGuard {
         F: FnOnce() -> Fut,
         Fut: std::future::Future<Output = io::Result<()>>,
     {
-        enum Mode {
-            Fast,
-            SerializeVerified,
-            ProbeUnverified,
+        if self.probe && self.lane.ip_limit().is_some() {
+            self.wait_probe_turn().await?;
         }
-        let mode = {
-            let mut state = self.lane.clients.lock().unwrap();
-            if self.cancel.is_cancelled() {
-                return Err(io::ErrorKind::PermissionDenied.into());
-            }
-            let at = Instant::now();
-            let already_verified = state.verified.contains_key(&self.ip);
-            let (auth, chunks) = {
-                let session = state.ingress.get_mut(&self.id).unwrap();
-                (session.authenticated, session.unverified_chunks)
-            };
-            if !self.lane.metered {
-                drop(state);
-                self.note_activity(true);
-                Mode::Fast
-            } else if auth || already_verified {
-                if self.lane.probing.load(Ordering::Acquire) == 0 {
-                    state.ingress.get_mut(&self.id).unwrap().last_uplink = Some(at);
-                    state.last_probe = Some((self.id, self.ip, at));
-                    if auth {
-                        drop(state);
-                        self.note_activity(true);
-                    }
-                    Mode::Fast
-                } else {
-                    Mode::SerializeVerified
-                }
-            } else if chunks >= MAX_UNVERIFIED_PROBE_CHUNKS {
-                Mode::Fast
-            } else {
-                Mode::ProbeUnverified
-            }
-        };
-        match mode {
-            Mode::Fast => send().await,
-            Mode::SerializeVerified => {
-                let _turn = self.lane.uplink_turn.lock().await;
-                {
-                    let mut state = self.lane.clients.lock().unwrap();
-                    if self.cancel.is_cancelled() {
-                        return Err(io::ErrorKind::PermissionDenied.into());
-                    }
-                    let at = Instant::now();
-                    let auth = {
-                        let session = state.ingress.get_mut(&self.id).unwrap();
-                        session.last_uplink = Some(at);
-                        session.authenticated
-                    };
-                    state.last_probe = Some((self.id, self.ip, at));
-                    drop(state);
-                    if auth {
-                        self.note_activity(true);
-                    }
-                }
-                send().await
-            }
-            Mode::ProbeUnverified => {
-                let _probing = ProbeCounter::new(&self.lane.probing);
-                let _turn = self.lane.uplink_turn.lock().await;
-                let settled = self.lane.probe_settled.notified();
-                tokio::pin!(settled);
-                settled.as_mut().enable();
-                {
-                    let policy = self.lane.policy.read().unwrap();
-                    let mut state = self.lane.clients.lock().unwrap();
-                    let at = Instant::now();
-                    state.prune(at);
-                    if self.cancel.is_cancelled()
-                        || (!state.verified.contains_key(&self.ip)
-                            && state.full(policy.access_policy.policy.max_client_ips))
-                    {
-                        self.cancel.cancel();
-                        return Err(io::ErrorKind::PermissionDenied.into());
-                    }
-                    let session = state.ingress.get_mut(&self.id).unwrap();
-                    session.unverified_chunks = session.unverified_chunks.saturating_add(1);
-                    session.last_uplink = Some(at);
-                    state.active_probe = Some((self.id, self.ip));
-                    state.last_probe = Some((self.id, self.ip, at));
-                }
-                let write_res = send().await;
-                if write_res.is_ok() {
-                    let _ = tokio::time::timeout(PROBE_SETTLE_WINDOW, settled).await;
-                }
-                let cancelled = {
-                    let mut state = self.lane.clients.lock().unwrap();
-                    if state.active_probe.is_some_and(|(id, _)| id == self.id) {
-                        state.active_probe = None;
-                    }
-                    self.cancel.is_cancelled()
-                };
-                write_res?;
-                if cancelled {
-                    return Err(io::ErrorKind::PermissionDenied.into());
-                }
-                Ok(())
-            }
-        }
+        self.note_activity(true)?;
+        send().await
     }
 }
 
@@ -755,8 +832,14 @@ pub struct Lane {
     policy: RwLock<Policy>,
     clients: Arc<Mutex<ClientState>>,
     metered: bool,
-    uplink_turn: tokio::sync::Mutex<()>,
-    probing: AtomicUsize,
+    client_epoch: tokio::time::Instant,
+    recent_ingress: AtomicU64,
+    observations: mpsc::UnboundedSender<(u64, u64)>,
+    max_client_ips: AtomicUsize,
+    backend: u16,
+    pub(crate) probe_backend: Option<u16>,
+    pub(crate) chained_egress: bool,
+    xhttp: bool,
     probe_settled: tokio::sync::Notify,
     directions: [tokio::sync::Mutex<Option<tokio::time::Instant>>; 2],
     customer_charge: tokio::sync::Mutex<()>,
@@ -780,18 +863,28 @@ impl Lane {
                 ..Default::default()
             });
         let clients = book.clients.lock().unwrap().entry(spec.id.clone()).or_default().clone();
-        clients.lock().unwrap().apply_limit(spec.access_policy.policy.max_client_ips);
+        let (client_epoch, observations) = {
+            let mut state = clients.lock().unwrap();
+            state.apply_limit(spec.access_policy.policy.max_client_ips);
+            (state.epoch, state.observations.0.clone())
+        };
         Arc::new(Self {
             id: spec.id.clone(),
             book,
             clients,
             metered: spec.meter.is_some(),
-            uplink_turn: tokio::sync::Mutex::new(()),
-            probing: AtomicUsize::new(0),
+            client_epoch,
+            recent_ingress: AtomicU64::new(0),
+            observations,
+            max_client_ips: AtomicUsize::new(spec.access_policy.policy.max_client_ips.unwrap_or(0)),
+            backend: spec.backend,
+            probe_backend: spec.probe_backend.filter(|_| spec.meter.as_ref().is_some_and(|m| m.probe_port.is_some())),
+            chained_egress: spec.chained_egress,
+            xhttp: spec.xhttp,
             probe_settled: tokio::sync::Notify::new(),
             policy: RwLock::new(Policy {
                 multiplier: spec.multiplier.max(1),
-                access_policy: spec.access_policy.clone(),
+                access_policy: Arc::new(spec.access_policy.clone()),
                 resource_ids: spec.resource_ids.clone(),
                 enabled: spec.enabled,
                 lease: spec.lease.clone(),
@@ -816,13 +909,22 @@ impl Lane {
         let mut policy = self.policy.write().unwrap();
         *policy = Policy {
             multiplier: spec.multiplier.max(1),
-            access_policy: spec.access_policy.clone(),
+            access_policy: Arc::new(spec.access_policy.clone()),
             resource_ids: spec.resource_ids.clone(),
             enabled: spec.enabled,
             lease: spec.lease.clone(),
             limits: spec.limits.clone(),
         };
-        self.clients.lock().unwrap().apply_limit(spec.access_policy.policy.max_client_ips);
+        {
+            let mut state = self.clients.lock().unwrap();
+            let limit = spec.access_policy.policy.max_client_ips;
+            self.max_client_ips.store(limit.unwrap_or(0), Ordering::Release);
+            state.apply_limit(limit);
+            if limit.is_none() {
+                state.probe_turn = None;
+            }
+        }
+        self.probe_settled.notify_waiters();
         drop(policy);
         let rates = [spec.limits.upload_mbps, spec.limits.download_mbps];
         self.rates.send_if_modified(|current| {
@@ -835,73 +937,100 @@ impl Lane {
         self.available();
         self.changed.notify_one();
     }
+    pub(crate) fn ip_limit(&self) -> Option<usize> {
+        std::num::NonZeroUsize::new(self.max_client_ips.load(Ordering::Acquire)).map(Into::into)
+    }
+
     fn begin_ingress(self: &Arc<Self>, peer: IpAddr) -> Option<IngressGuard> {
-        let ip = peer.to_canonical();
-        let policy = self.policy.read().unwrap();
+        let ip = crate::rules::normalize_client_ip(peer);
         let mut state = self.clients.lock().unwrap();
-        state.prune(Instant::now());
-        if !state.verified.contains_key(&ip) && state.full(policy.access_policy.policy.max_client_ips) {
+        let at = client_time(state.epoch);
+        state.prune(at);
+        let limit = self.ip_limit();
+        let verified = state.verified.get(&ip);
+        let known = verified.is_some_and(|v| v.fresh(at));
+        if !known && state.full(limit, at) {
             return None;
         }
+        if let Some((owner, _, deadline)) = state.probe_turn && owner == ip && tokio::time::Instant::now() >= deadline {
+            state.close_probe(ip, deadline);
+            return None;
+        }
+        let activity = verified.or_else(|| state.observed.get(&ip)).cloned()
+            .or_else(|| state.ingress.values().find(|s| s.ip == ip && !s.cancel.is_cancelled()).map(|s| s.activity.clone()))
+            .unwrap_or_else(|| Arc::new(VerifiedClient::default()));
+        let sticky_probe = self.xhttp && state.ingress.values().any(|s| s.ip == ip && s.probe && !s.cancel.is_cancelled());
+        let probe = self.metered && limit.is_some() && (!known || sticky_probe);
+        let backend = if probe { self.probe_backend.unwrap_or(self.backend) } else { self.backend };
         let id = state.next_id;
         state.next_id += 1;
         let cancel = CancellationToken::new();
-        state.ingress.insert(id, IngressSession {
-            ip, last_uplink: None, unverified_chunks: 0, authenticated: false, cancel: cancel.clone(),
-        });
-        Some(IngressGuard { lane: self.clone(), id, ip, cancel })
+        let last_probe_uplink = Arc::new(AtomicU64::new(0));
+        let admission = Arc::new(AtomicU8::new(if known { VERIFIED } else { UNVERIFIED }));
+        state.ingress.insert(id, IngressSession { ip, activity: activity.clone(), last_probe_uplink: last_probe_uplink.clone(),
+            probe, probe_deadline: None, admission: admission.clone(), cancel: cancel.clone() });
+        Some(IngressGuard { lane: self.clone(), id, ip, peer: peer.to_canonical(), backend, probe, activity, last_probe_uplink, admission, cancel })
     }
 
-    pub(crate) fn admit_metered_client(&self) -> io::Result<()> {
-        let policy = self.policy.read().unwrap();
+    pub(crate) fn probe_lease(&self) -> Option<(IpAddr, tokio::time::Instant)> {
+        self.clients.lock().unwrap().probe_turn.and_then(|(ip, ready_at, deadline)| {
+            (tokio::time::Instant::now() >= ready_at).then_some((ip, deadline))
+        })
+    }
+
+    pub(crate) fn admit_verified_meter(&self) -> io::Result<()> {
+        if !self.available() {
+            return Err(io::Error::new(io::ErrorKind::PermissionDenied, "计量线路已停用或额度已尽"));
+        }
+        let at = client_time(self.client_epoch);
+        if self.ip_limit().is_none() {
+            // The SOCKS callback has no source IP. Only publish a statistical observation.
+            let id = self.recent_ingress.load(Ordering::Acquire);
+            return self.observations.send((id, at))
+                .map_err(|_| io::Error::other("客户端观测接收器已关闭"));
+        }
+        let state = self.clients.lock().unwrap();
+        let mut verified = state.ingress.values().filter(|s| !s.probe
+            && s.admission.load(Ordering::Acquire) == VERIFIED && s.activity.fresh(at));
+        let first = verified.next().ok_or_else(|| io::Error::new(io::ErrorKind::PermissionDenied,
+            "已验证计量入口缺少有效客户端"))?;
+        if verified.all(|s| s.ip == first.ip) {
+            first.activity.last_seen_mono.fetch_max(at, Ordering::Release);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn admit_probe_meter(&self, lease: Option<(IpAddr, tokio::time::Instant)>) -> io::Result<()> {
+        if !self.available() {
+            return Err(io::Error::new(io::ErrorKind::PermissionDenied, "探测线路已停用或额度已尽"));
+        }
         let mut state = self.clients.lock().unwrap();
-        if state.ingress.is_empty() {
+        let Some(limit) = self.ip_limit() else { return Ok(()) };
+        let at = client_time(state.epoch);
+        let now = tokio::time::Instant::now();
+        if let Some((ip, deadline)) = lease
+            && state.probe_turn.is_some_and(|(owner, ready_at, turn_end)| owner == ip && turn_end == deadline && now >= ready_at && now < deadline)
+        {
+            let quiet = PROBE_QUIET_WINDOW.as_nanos() as u64;
+            if state.ingress.values().any(|s| s.ip != ip && !s.cancel.is_cancelled()
+                && (s.probe || self.probe_backend.is_none())
+                && {
+                    let last = s.last_probe_uplink.load(Ordering::Acquire);
+                    last != 0 && at.saturating_sub(last) < quiet
+                }) {
+                return Err(io::Error::new(io::ErrorKind::PermissionDenied, "探测计量来源有歧义，无法确认新客户端"));
+            }
+            state.verify(ip, Some(limit), at)?;
+            state.probe_turn = None;
+            self.probe_settled.notify_waiters();
             return Ok(());
         }
-        let at = Instant::now();
-        let candidate = state
-            .active_probe
-            .filter(|(id, _)| state.ingress.contains_key(id))
-            .or_else(|| {
-                state
-                    .last_probe
-                    .filter(|(id, _, t)| {
-                        state.ingress.contains_key(id)
-                            && at.saturating_duration_since(*t) < HANDSHAKE_WINDOW
-                    })
-                    .map(|(id, ip, _)| (id, ip))
-            })
-            .or_else(|| {
-                state
-                    .ingress
-                    .iter()
-                    .filter_map(|(id, s)| s.last_uplink.map(|t| (*id, s.ip, t)))
-                    .max_by_key(|(_, _, t)| *t)
-                    .map(|(id, ip, _)| (id, ip))
-            })
-            .or_else(|| {
-                let mut ips = state.ingress.iter().map(|(id, s)| (*id, s.ip));
-                let first = ips.next()?;
-                ips.all(|(_, ip)| ip == first.1).then_some(first)
-            });
-        state.active_probe = None;
-        let Some((session_id, ip)) = candidate else {
-            drop(state);
-            self.probe_settled.notify_waiters();
-            return Err(io::Error::new(
-                io::ErrorKind::PermissionDenied,
-                "无法确认计量连接的客户端来源",
-            ));
-        };
-        let res = state.verify(ip, policy.access_policy.policy.max_client_ips, at);
-        if res.is_ok()
-            && let Some(session) = state.ingress.get_mut(&session_id)
-        {
-            session.authenticated = true;
+        if state.ingress.values().any(|s| !s.cancel.is_cancelled()
+            && (s.probe || self.probe_backend.is_none()) && s.admission.load(Ordering::Acquire) == VERIFIED && s.activity.fresh(at))
+            && (lease.is_none() || lease.is_some_and(|(ip, _)| state.verified.get(&ip).is_some_and(|v| v.fresh(at)))) {
+            return Ok(());
         }
-        drop(state);
-        self.probe_settled.notify_waiters();
-        res
+        Err(io::Error::new(io::ErrorKind::PermissionDenied, "探测计量入口缺少对应的有效准入租约"))
     }
 
     pub fn available(&self) -> bool {
@@ -1305,7 +1434,7 @@ impl Lane {
             }
         }
     }
-    pub fn access_policy(&self) -> crate::rules::CompiledPolicy { self.policy.read().unwrap().access_policy.clone() }
+    pub fn access_policy(&self) -> Arc<crate::rules::CompiledPolicy> { self.policy.read().unwrap().access_policy.clone() }
     pub fn connection(self: &Arc<Self>) -> Connection {
         self.book
             .ledger
@@ -1487,13 +1616,13 @@ async fn pump_tcp<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
     }
 }
 
-pub async fn relay_tcp(a: TcpStream, b: TcpStream, lane: Arc<Lane>) -> io::Result<()> {
+pub async fn relay_tcp<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
+    (ar, aw): (R, W), (br, bw): (R, W), lane: Arc<Lane>,
+) -> io::Result<()> {
     let stopped = lane.cancellation();
     let _connection = lane.connection();
     let activity = TcpActivity::new();
     let progress = |bytes: &[u8]| activity.progress(bytes);
-    let (ar, aw) = a.into_split();
-    let (br, bw) = b.into_split();
     let ar = InspectReader::new(ar, progress);
     let aw = InspectWriter::new(aw, progress);
     let br = InspectReader::new(br, progress);
@@ -1517,44 +1646,17 @@ pub async fn relay_tcp(a: TcpStream, b: TcpStream, lane: Arc<Lane>) -> io::Resul
     }
 }
 
-pub async fn relay<A: AsyncRead + AsyncWrite + Unpin, B: AsyncRead + AsyncWrite + Unpin>(
+pub(crate) async fn copy_tcp<A: AsyncRead + AsyncWrite + Unpin, B: AsyncRead + AsyncWrite + Unpin>(
     a: A,
     b: B,
-    lane: Arc<Lane>,
-) -> io::Result<()> {
-    let stopped = lane.cancellation();
-    let _connection = lane.connection();
-    tokio::select! {
-        _ = stopped.cancelled() => Err(io::ErrorKind::PermissionDenied.into()),
-        result = copy_tcp(a, b, Some(lane)) => result,
-    }
-}
-
-async fn copy_tcp<A: AsyncRead + AsyncWrite + Unpin, B: AsyncRead + AsyncWrite + Unpin>(
-    a: A,
-    b: B,
-    meter: Option<Arc<Lane>>,
 ) -> io::Result<()> {
     let activity = TcpActivity::new();
     let progress = |bytes: &[u8]| activity.progress(bytes);
     let mut a = InspectWriter::new(InspectReader::new(a, progress), progress);
     let mut b = InspectWriter::new(InspectReader::new(b, progress), progress);
-    let copying = async {
-        if let Some(lane) = meter {
-            let (ar, aw) = tokio::io::split(a);
-            let (br, bw) = tokio::io::split(b);
-            tokio::try_join!(
-                pump_tcp(ar, bw, lane.clone(), true, Some(&activity)),
-                pump_tcp(br, aw, lane, false, Some(&activity))
-            )?;
-        } else {
-            tokio::io::copy_bidirectional_with_sizes(&mut a, &mut b, GATEWAY_COPY_BUF, GATEWAY_COPY_BUF).await?;
-        }
-        Ok(())
-    };
     tokio::select! {
         biased;
-        result = copying => result,
+        result = tokio::io::copy_bidirectional_with_sizes(&mut a, &mut b, GATEWAY_COPY_BUF, GATEWAY_COPY_BUF) => result.map(|_| ()),
         result = activity.idle() => result,
     }
 }
@@ -1579,6 +1681,7 @@ async fn socks_handshake<A: AsyncRead + AsyncWrite + Unpin>(
     }
     let mut methods = vec![0u8; head[1] as usize];
     client.read_exact(&mut methods).await?;
+    if ingress.probe { ingress.wait_probe_turn().await?; }
     backend.write_all(&head).await?;
     backend.write_all(&methods).await?;
     backend.read_exact(&mut head).await?;
@@ -1668,13 +1771,16 @@ async fn socks_handshake<A: AsyncRead + AsyncWrite + Unpin>(
         Ok(None)
     }
 }
-async fn read_socks_address<R: AsyncRead + Unpin>(r: &mut R, kind: u8) -> io::Result<Vec<u8>> {
+pub(crate) async fn read_socks_address<R: AsyncRead + Unpin>(r: &mut R, kind: u8) -> io::Result<Vec<u8>> {
     let mut out = vec![];
     let count = match kind {
         1 => 4,
         4 => 16,
         3 => {
             let n = r.read_u8().await?;
+            if n == 0 {
+                return Err(io::Error::new(io::ErrorKind::InvalidData, "SOCKS 域名为空"));
+            }
             out.push(n);
             n as usize
         }
@@ -1704,21 +1810,20 @@ async fn socks_udp<A: AsyncRead + Unpin>(
                 _ = backend.read(&mut backend_control) => return Ok(()),
                 received = relay.public.recv_from(&mut input) => {
                     let (n, address) = received?;
-                    if address.ip().to_canonical() != ingress.ip
+                    if address.ip().to_canonical() != ingress.peer
                         || (relay.client_port != 0 && address.port() != relay.client_port)
                         || source.is_some_and(|p| p != address)
                         || crate::meter::payload_size(&input[..n]).is_err() { continue }
                     source = Some(address);
-                    ingress.note_activity(true);
                     activity.mark_progress();
-                    relay.backend.send(&input[..n]).await?;
+                    ingress.send_uplink(|| async { relay.backend.send(&input[..n]).await.map(|_| ()) }).await?;
                 },
                 received = relay.backend.recv(&mut output) => {
                     let n = received?;
                     if let Some(address) = source {
                         activity.mark_progress();
+                        if n > 0 { ingress.note_activity(false)?; }
                         relay.public.send_to(&output[..n], address).await?;
-                        ingress.note_activity(false);
                     }
                 },
             }
@@ -1730,14 +1835,13 @@ async fn socks_udp<A: AsyncRead + Unpin>(
         res = activity.idle() => res,
     }
 }
-async fn copy_ingress_tcp<A: AsyncRead + AsyncWrite + Unpin>(
+async fn copy_ingress_tcp<A: AsyncRead + AsyncWrite + Unpin, R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
     client: A,
-    backend: &mut TcpStream,
+    (mut br, mut bw): (R, W),
     ingress: &IngressGuard,
 ) -> io::Result<()> {
     let activity = TcpActivity::new();
     let (mut cr, mut cw) = tokio::io::split(client);
-    let (mut br, mut bw) = backend.split();
     let copying = async {
         let up = async {
             let mut buf = vec![0u8; GATEWAY_COPY_BUF];
@@ -1765,9 +1869,9 @@ async fn copy_ingress_tcp<A: AsyncRead + AsyncWrite + Unpin>(
                     return Ok::<(), io::Error>(());
                 }
                 activity.mark_progress();
+                ingress.note_activity(false)?;
                 cw.write_all(&buf[..n]).await?;
                 cw.flush().await?;
-                ingress.note_activity(false);
             }
         };
         tokio::try_join!(up, down)?;
@@ -1781,7 +1885,7 @@ async fn copy_ingress_tcp<A: AsyncRead + AsyncWrite + Unpin>(
 }
 
 async fn connection<A: AsyncRead + AsyncWrite + Unpin>(
-    stream: A,
+    mut stream: A,
     spec: Spec,
     ingress: &IngressGuard,
     local: std::net::SocketAddr,
@@ -1791,17 +1895,11 @@ async fn connection<A: AsyncRead + AsyncWrite + Unpin>(
     }
     let mut backend = tokio::time::timeout(
         Duration::from_secs(10),
-        TcpStream::connect(("127.0.0.1", spec.backend)),
+        TcpStream::connect(("127.0.0.1", ingress.backend)),
     )
     .await??;
     backend.set_nodelay(true)?;
     if spec.protocol == Protocol::Socks {
-        let stream = InspectReader::new(stream, |bytes| {
-            if !bytes.is_empty() { ingress.note_activity(true); }
-        });
-        let mut stream = InspectWriter::new(stream, |bytes| {
-            if !bytes.is_empty() { ingress.note_activity(false); }
-        });
         if let Some(relay) = tokio::time::timeout(
             Duration::from_secs(15),
             socks_handshake(
@@ -1815,15 +1913,8 @@ async fn connection<A: AsyncRead + AsyncWrite + Unpin>(
         {
             return Ok(socks_udp(&mut stream, &mut backend, relay, ingress).await?);
         }
-        if let Err(error) = copy_tcp(stream, &mut backend, None).await {
-            if error.kind() == io::ErrorKind::ConnectionReset {
-                let _ = backend.set_zero_linger();
-            }
-            return Err(error.into());
-        }
-        return Ok(());
     }
-    if let Err(error) = copy_ingress_tcp(stream, &mut backend, ingress).await {
+    if let Err(error) = copy_ingress_tcp(stream, backend.split(), ingress).await {
         if error.kind() == io::ErrorKind::ConnectionReset {
             // A reset client cannot consume a delayed reply. Pass the abort to the local core.
             let _ = backend.set_zero_linger();
@@ -1991,6 +2082,13 @@ impl Listener<Arc<UdpSocket>> {
     }
 }
 
+fn tls_mtime(dir: &std::path::Path, tls: &Tls) -> Result<(std::time::SystemTime, std::time::SystemTime)> {
+    let live = crate::acme::paths(&dir.join("acme/config"), &tls.domain);
+    let modified = |file: &str| live.join(file).metadata().and_then(|m| m.modified())
+        .with_context(|| format!("无法读取 {} 的 {file} 修改时间", tls.domain));
+    Ok((modified("fullchain.pem")?, modified("privkey.pem")?))
+}
+
 pub struct Gateway {
     cancel: CancellationToken,
     tasks: Vec<JoinHandle<()>>,
@@ -2018,49 +2116,69 @@ impl Gateway {
             self.tasks
                 .push(tokio::spawn(lane.clone().supervise(self.cancel.clone())));
             if let Some(meter) = &spec.meter {
-                self.tasks.push(
-                    crate::meter::serve(
-                        meter.clone(),
-                        spec.id.clone(),
-                        lane.clone(),
-                        self.cancel.clone(),
-                    )
-                    .await?,
-                );
+                for (port, probe) in std::iter::once((meter.port, false))
+                    .chain(meter.probe_port.filter(|_| lane.probe_backend.is_some()).map(|p| (p, true)))
+                {
+                    self.tasks.push(crate::meter::serve(meter.clone(), port, probe, spec.id.clone(),
+                        lane.clone(), self.cancel.clone()).await?);
+                }
             }
             self.lanes.insert(spec.id.clone(), lane);
         }
         for spec in &specs {
             let lane = self.lanes[&spec.id].clone();
             if spec.network.contains("tcp") {
-                let tls_cache = if matches!(spec.tls.mode.as_str(), "manual" | "auto")
-                    && spec.protocol != Protocol::Vless
-                {
-                    let initial = crate::website::load_tls(&spec.tls, &dir)
-                        .with_context(|| format!("入口 {} TLS 证书加载失败", spec.id))?;
-                    let mtime = (spec.tls.mode == "auto")
-                        .then(|| {
-                            crate::acme::paths(&dir.join("acme/config"), &spec.tls.domain)
-                                .join("fullchain.pem")
-                                .metadata()
-                                .and_then(|m| m.modified())
-                                .ok()
-                        })
-                        .flatten();
-                    Some(Arc::new(Mutex::new((mtime, initial))))
-                } else {
-                    None
-                };
                 let listener = bind_tcp(&spec.listen, spec.port)
                     .await
                     .with_context(|| format!("入口 TCP {} 已占用", spec.port))?;
                 let address = listener.local_addr()?;
-                let tls_label = format!("{} TLS {address}", spec.id);
+                let tls_cache = if matches!(spec.tls.mode.as_str(), "manual" | "auto")
+                    && spec.protocol != Protocol::Vless
+                {
+                    let mtime = (spec.tls.mode == "auto").then(|| tls_mtime(&dir, &spec.tls)).transpose()?;
+                    let initial = crate::website::load_tls(&spec.tls, &dir)
+                        .with_context(|| format!("入口 {} TLS 证书加载失败", spec.id))?;
+                    let cache = Arc::new(RwLock::new(initial));
+                    if let Some(mut mtime) = mtime {
+                        let label = format!("{} TLS {address}", spec.id);
+                        let (tls, dir, cache, book, stop) = (spec.tls.clone(), dir.clone(), cache.clone(), book.clone(), self.cancel.clone());
+                        self.tasks.push(tokio::spawn(async move {
+                            loop {
+                                tokio::select! {
+                                    _ = stop.cancelled() => break,
+                                    _ = tokio::time::sleep(Duration::from_secs(60)) => {},
+                                }
+                                let (dir, tls) = (dir.clone(), tls.clone());
+                                let checked = tokio::task::spawn_blocking(move || -> Result<_> {
+                                    let current = tls_mtime(&dir, &tls)?;
+                                    let fresh = (current != mtime).then(|| crate::website::load_tls(&tls, &dir)).transpose()?;
+                                    Ok((current, fresh))
+                                }).await.map_err(anyhow::Error::from).and_then(|r| r);
+                                match checked {
+                                    Ok((current, fresh)) => {
+                                        if let Some(config) = fresh { *cache.write().unwrap() = config; }
+                                        mtime = current;
+                                        book.listener_errors.lock().unwrap().remove(&label);
+                                    }
+                                    Err(e) => {
+                                        let detail = format!("TLS 证书热重载失败，继续使用上一份有效证书: {e:#}");
+                                        let mut errors = book.listener_errors.lock().unwrap();
+                                        if errors.get(&label) != Some(&detail) {
+                                            eprintln!("{label}: {detail}");
+                                            errors.insert(label.clone(), detail);
+                                        }
+                                    }
+                                }
+                            }
+                            book.listener_errors.lock().unwrap().remove(&label);
+                        }));
+                    }
+                    Some(cache)
+                } else { None };
                 let mut listener = Listener::new(listener, address, book.clone(), format!("{} TCP {address}", spec.id));
                 let spec = spec.clone();
                 let cancel = self.cancel.clone();
                 let lane = lane.clone();
-                let dir = dir.clone();
                 self.tasks.push(tokio::spawn(async move {
                     let mut children=JoinSet::new();
                     loop {tokio::select!{
@@ -2070,8 +2188,8 @@ impl Gateway {
                         (stream,peer)=listener.accept()=>{
                             if children.len() >= lane.transport_limit() { continue; }
                             let Some(slot) = lane.book.proxy_capacity.acquire_ingress(&spec.id) else { continue };
-                            let spec=spec.clone();let lane=lane.clone();let dir=dir.clone();
-                            let tls_cache=tls_cache.clone();let tls_label=tls_label.clone();
+                            let spec=spec.clone();let lane=lane.clone();
+                            let tls_cache=tls_cache.clone();
                             children.spawn(async move {
                                 let _slot = slot;
                                 let stopped = lane.cancellation();
@@ -2087,31 +2205,7 @@ impl Gateway {
                                 let Some(ingress) = lane.begin_ingress(peer) else { return };
                                 let forward = async {
                                 if let Some(cache) = tls_cache {
-                                    let config = {
-                                        let mut guard = cache.lock().unwrap();
-                                        if spec.tls.mode == "auto" {
-                                            let current_mtime = crate::acme::paths(&dir.join("acme/config"), &spec.tls.domain)
-                                                .join("fullchain.pem")
-                                                .metadata()
-                                                .and_then(|m| m.modified())
-                                                .ok();
-                                            if current_mtime.is_some() && current_mtime != guard.0 {
-                                                match crate::website::load_tls(&spec.tls, &dir) {
-                                                    Ok(fresh) => {
-                                                        guard.0 = current_mtime;
-                                                        guard.1 = fresh;
-                                                        lane.book.listener_errors.lock().unwrap().remove(&tls_label);
-                                                    }
-                                                    Err(e) => {
-                                                        let detail = format!("TLS 证书热重载失败，继续使用上一份有效证书: {e:#}");
-                                                        eprintln!("{tls_label}: {detail}");
-                                                        lane.book.listener_errors.lock().unwrap().insert(tls_label.clone(), detail);
-                                                    }
-                                                }
-                                            }
-                                        }
-                                        guard.1.clone()
-                                    };
+                                    let config = cache.read().unwrap().clone();
                                     if let Ok(Ok(tls))=tokio::time::timeout(Duration::from_secs(15),tokio_rustls::TlsAcceptor::from(config).accept(stream)).await {let _=connection(tls,spec,&ingress,local).await;}
                                 } else {let _=connection(stream,spec,&ingress,local).await;}
                                 };
@@ -2148,7 +2242,7 @@ impl Gateway {
                                 let Some(ingress) = lane.begin_ingress(peer.ip()) else { continue };
                                 let Some(slot) = lane.book.proxy_capacity.acquire_ingress(&spec.id) else { continue };
                                 let (tx,mut rx)=mpsc::channel::<bytes::Bytes>(512);sessions.insert(peer,tx);
-                                let socket=socket.clone();let lane=lane.clone();let backend_port=spec.backend;
+                                let socket=socket.clone();let lane=lane.clone();let backend_port=ingress.backend;
                                 children.spawn(async move {
                                     let _slot = slot;
                                     let stopped = lane.cancellation();
@@ -2159,6 +2253,7 @@ impl Gateway {
                                             packet=tokio::time::timeout(Duration::from_secs(60),rx.recv())=>{
                                                 let Ok(Some(packet))=packet else {break};
                                                 if packet.is_empty() {
+                                                    if ingress.probe { ingress.wait_probe_turn().await?; }
                                                     backend.send(&packet).await?;
                                                 } else {
                                                     ingress.send_uplink(|| async {
@@ -2168,8 +2263,8 @@ impl Gateway {
                                             }
                                             response=backend.recv(&mut out)=>{
                                                 let n=response?;
+                                                if n > 0 { ingress.note_activity(false)?; }
                                                 socket.send_to(&out[..n],peer).await?;
-                                                if n > 0 { ingress.note_activity(false); }
                                             }
                                         }}Ok::<(),io::Error>(())
                                     };tokio::select! {biased; _=ingress.cancel.cancelled()=>{},_=stopped.cancelled()=>{},_=result=>{}}
@@ -2183,7 +2278,8 @@ impl Gateway {
             }
         }
         self.tasks
-            .extend(crate::website::serve(&specs, &self.lanes, &dir, self.cancel.clone()).await?);
+            .extend(crate::website::serve(&specs, &self.lanes, &dir, self.cancel.clone(), book.core_cert_updated.clone()).await?);
+        book.clients.lock().unwrap().retain(|id, _| self.lanes.contains_key(id));
         Ok(())
     }
     pub fn limits_only(&self, specs: &[Spec]) -> bool {
@@ -2229,7 +2325,9 @@ pub fn same_listeners(a: &[Spec], b: &[Spec]) -> bool {
             item.limits = Limits::default();
             item.enabled = true;
             item.lease = None;
-            item.access_policy.policy.max_client_ips = None;
+            item.multiplier = 1;
+            item.resource_ids.clear();
+            item.access_policy = crate::rules::CompiledPolicy::default();
         }
         s
     };
@@ -2349,6 +2447,7 @@ fn assemble_system_metrics(
     serde_json::json!({
         "agent_version": env!("CARGO_PKG_VERSION"),
         "gateway_version": 2,
+        "client_ip_limit_version": 1,
         "customer_plan_version": 1,
         "sharing_version": 1,
         "legacy_config_version": 1,
@@ -2656,13 +2755,22 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn socks_addresses_include_port_and_require_nonempty_domains() {
+        for (kind, bytes) in [(1, vec![127,0,0,1,0,80]), (4, vec![0; 18]), (3, vec![1,b'x',0,80])] {
+            assert_eq!(read_socks_address(&mut bytes.as_slice(), kind).await.unwrap(), bytes);
+        }
+        assert_eq!(read_socks_address(&mut &[0,0,80][..], 3).await.unwrap_err().kind(), io::ErrorKind::InvalidData);
+        assert!(read_socks_address(&mut &[4,b'x'][..], 3).await.is_err());
+    }
+
+    #[tokio::test]
     async fn metered_one_way_upload_and_download_remain_active_past_300_seconds() {
         for upload in [false, true] {
             let dir = tempfile::tempdir().unwrap();
             let lane = Lane::new(&spec(Limits::default()), Book::open(dir.path()).unwrap());
             let (mut client, inbound) = tokio::io::duplex(32);
             let (outbound, mut server) = tokio::io::duplex(32);
-            let job = tokio::spawn(relay(inbound, outbound, lane.clone()));
+            let job = tokio::spawn(relay_tcp(tokio::io::split(inbound), tokio::io::split(outbound), lane.clone()));
             let (sender, receiver) = if upload { (&mut client, &mut server) } else { (&mut server, &mut client) };
             for byte in 1..=4 {
                 sender.write_u8(byte).await.unwrap();
@@ -2694,7 +2802,7 @@ mod tests {
         for value in 1..=3 {
             let (mut client, inbound) = tokio::io::duplex(32768);
             let (outbound, mut target) = tokio::io::duplex(32768);
-            jobs.push(tokio::spawn(relay(inbound, outbound, lane.clone())));
+            jobs.push(tokio::spawn(relay_tcp(tokio::io::split(inbound), tokio::io::split(outbound), lane.clone())));
             target.shutdown().await.unwrap();
             client.write_all(&[value; 16384]).await.unwrap();
             client.shutdown().await.unwrap();
@@ -2847,13 +2955,13 @@ mod tests {
         let mut book = Book::open(dir.path()).unwrap();
         Arc::get_mut(&mut book).unwrap().proxy_capacity = ProxyCapacity::new(1);
         let mut s = spec(Limits::default());
-        s.meter = Some(crate::meter::Spec { port: 1, backend: 2, password: "test".into() });
+        s.meter = Some(crate::meter::Spec { port: 1, probe_port: None, backend: 2, password: "test".into() });
         s.access_policy.policy.max_connections = Some(1);
         let lane = Lane::new(&s, book.clone());
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let local = listener.local_addr().unwrap();
         let scanner = lane.begin_ingress("203.0.113.90".parse().unwrap()).unwrap();
-        scanner.note_activity(true);
+        scanner.note_activity(true).unwrap();
         let request = [5, 1, 0, 1, 127, 0, 0, 1, 0, 80];
         for (line_full, node_full, valid_auth) in [
             (true, false, false), (true, false, true), (false, true, true), (false, false, true),
@@ -2927,8 +3035,8 @@ mod tests {
         let first = lane.begin_ingress("::ffff:192.0.2.1".parse().unwrap()).unwrap();
         let second = lane.begin_ingress("2001:db8::2".parse().unwrap()).unwrap();
         let slow = lane.begin_ingress("192.0.2.99".parse().unwrap()).unwrap();
-        slow.note_activity(true);
-        slow.note_activity(false);
+        slow.note_activity(true).unwrap();
+        slow.note_activity(false).unwrap();
         assert_eq!(book.snapshot()[&s.id].client_ip_count, 0);
 
         first.verify_client_ip().unwrap();
@@ -2945,7 +3053,7 @@ mod tests {
         let old = s.clone();
         s.access_policy.policy.max_client_ips = Some(1);
         assert!(same_listeners(&[old], &[s.clone()]));
-        lane.clients.lock().unwrap().verified.get_mut(&first.ip).unwrap().last_seen_mono = Instant::now() - Duration::from_secs(10);
+        first.activity.last_seen_mono.store(1, Ordering::Release);
         lane.update(&s);
         assert!(first.cancel.is_cancelled() && same.cancel.is_cancelled());
         assert!(!second.cancel.is_cancelled());
@@ -2953,7 +3061,7 @@ mod tests {
         drop(second);
         assert_eq!(book.snapshot()[&s.id].client_ips[0].connections, 0);
         for v in lane.clients.lock().unwrap().verified.values_mut() {
-            v.last_seen_mono = Instant::now() - CLIENT_IP_TTL;
+            v.last_seen_mono.store(0, Ordering::Release);
         }
         let traffic = book.snapshot();
         assert!(traffic[&s.id].client_ips.is_empty());
@@ -3032,44 +3140,225 @@ mod tests {
         gw.close().await;
     }
 
-    #[test]
-    fn only_authenticated_activity_renews_an_ip_and_idle_sessions_can_resume() {
+    #[tokio::test(start_paused = true)]
+    async fn verified_downloads_renew_an_ip_and_idle_sessions_can_resume() {
         let dir = tempfile::tempdir().unwrap();
         let mut s = spec(Limits::default());
-        s.meter = Some(crate::meter::Spec { port: 1, backend: 2, password: "unit".into() });
+        s.meter = Some(crate::meter::Spec { port: 1, probe_port: Some(3), backend: 2, password: "unit".into() });
+        s.probe_backend = Some(4);
+        s.access_policy.policy.max_client_ips = Some(1);
         let lane = Lane::new(&s, Book::open(dir.path()).unwrap());
         let peer = "192.0.2.9".parse().unwrap();
         let session = lane.begin_ingress(peer).unwrap();
         session.verify_client_ip().unwrap();
         let other = lane.begin_ingress(peer).unwrap();
-        let last = Instant::now() - Duration::from_secs(58);
-        lane.clients.lock().unwrap().verified.get_mut(&peer).unwrap().last_seen_mono = last;
-        session.note_activity(false);
-        assert_eq!(lane.clients.lock().unwrap().verified[&peer].last_seen_mono, last);
-        let _admission = lane.admit().unwrap();
-        other.note_activity(true);
-        other.note_activity(false);
-        assert_eq!(lane.clients.lock().unwrap().verified[&peer].last_seen_mono, last);
-        session.note_activity(false);
-        assert!(lane.clients.lock().unwrap().verified[&peer].last_seen_mono > last);
-        lane.clients.lock().unwrap().verified.get_mut(&peer).unwrap().last_seen_mono = Instant::now() - CLIENT_IP_TTL;
+        assert_eq!(other.backend, s.backend);
+        assert_eq!(session.backend, s.probe_backend.unwrap());
+        let (mut browser, client) = tokio::io::duplex(32);
+        let (backend, mut core) = tokio::io::duplex(32);
+        let download = copy_ingress_tcp(client, tokio::io::split(backend), &other);
+        let received = async {
+            browser.shutdown().await.unwrap();
+            for value in [1, 2, 3] {
+                tokio::time::advance(Duration::from_secs(58)).await;
+                core.write_u8(value).await.unwrap();
+                assert_eq!(browser.read_u8().await.unwrap(), value);
+                assert_eq!(lane.book.snapshot()[&s.id].client_ip_count, 1);
+                assert!(lane.begin_ingress("1.1.1.1".parse().unwrap()).is_none());
+            }
+            core.shutdown().await.unwrap();
+        };
+        tokio::join!(download, received).0.unwrap();
+        tokio::time::advance(CLIENT_IP_TTL).await;
         assert_eq!(lane.book.snapshot()[&s.id].client_ip_count, 0);
-        session.note_activity(true);
+        session.note_activity(true).unwrap();
         assert_eq!(lane.book.snapshot()[&s.id].client_ip_count, 1);
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn dual_meter_keeps_observations_out_of_slots_and_main_traffic_out_of_probe_turns() {
+        use futures_util::FutureExt;
+        let dir = tempfile::tempdir().unwrap();
+        let mut s = spec(Limits::default());
+        s.meter = Some(crate::meter::Spec { port: 1, probe_port: Some(2), backend: 3, password: "unit".into() });
+        s.probe_backend = Some(4);
+        let book = Book::open(dir.path()).unwrap();
+        let lane = Lane::new(&s, book.clone());
+        let user = "1.1.1.1".parse().unwrap();
+        let noise = "8.8.8.8".parse().unwrap();
+        let scanner = lane.begin_ingress(noise).unwrap();
+        let client = lane.begin_ingress(user).unwrap();
+        for session in [&scanner, &client] {
+            assert_eq!(session.backend, s.backend);
+            assert!(session.send_uplink(|| async { Ok(()) }).now_or_never().unwrap().is_ok());
+        }
+        let clients = lane.clients.lock().unwrap();
+        std::thread::scope(|scope| {
+            let (sent, received) = std::sync::mpsc::channel();
+            let lane = &lane;
+            scope.spawn(move || sent.send(lane.admit_verified_meter()).unwrap());
+            let admission = received.recv_timeout(Duration::from_secs(2));
+            drop(clients);
+            admission.expect("未限 IP 的计量认证等待了客户端表锁").unwrap();
+        });
+        assert_eq!(book.snapshot()[&s.id].client_ip_count, 1);
+        assert!(lane.clients.lock().unwrap().verified.is_empty());
+        s.access_policy.policy.max_client_ips = Some(1);
+        lane.update(&s);
+        assert!(scanner.cancel.is_cancelled() && client.cancel.is_cancelled());
+        assert_eq!(book.snapshot()[&s.id].client_ip_count, 0);
+
+        let get = lane.begin_ingress(user).unwrap();
+        let post = lane.begin_ingress(user).unwrap();
+        let scanner = lane.begin_ingress(noise).unwrap();
+        for session in [&get, &post] {
+            assert_eq!(session.backend, 4);
+            session.send_uplink(|| async { Ok(()) }).now_or_never().unwrap().unwrap();
+        }
+        let mut waiting = Box::pin(scanner.send_uplink(|| async { panic!("扫描数据进入了其他 IP 的握手") }));
+        assert!(futures_util::poll!(&mut waiting).is_pending());
+        let lease = lane.probe_lease();
+        let settled_at = tokio::time::Instant::now();
+        lane.admit_probe_meter(lease).unwrap();
+        assert_eq!(waiting.now_or_never().unwrap().unwrap_err().kind(), io::ErrorKind::PermissionDenied);
+        assert_eq!(tokio::time::Instant::now(), settled_at);
+        assert!(lane.probe_lease().is_none());
+        assert!(lane.begin_ingress(noise).is_none());
+
+        let main = lane.begin_ingress(user).unwrap();
+        assert_eq!(main.backend, s.backend);
+        s.access_policy.policy.max_client_ips = Some(2);
+        lane.update(&s);
+        let scanner = lane.begin_ingress(noise).unwrap();
+        let mut scanner_uplink = Box::pin(scanner.send_uplink(|| async { Ok(()) }));
+        assert!(futures_util::poll!(&mut scanner_uplink).is_pending());
+        // While draining the quiet window after `get`'s uplink, late callbacks stay on `user` and never verify `noise`.
+        assert!(lane.probe_lease().is_none());
+        lane.admit_probe_meter(lane.probe_lease()).unwrap();
+        assert_eq!(book.snapshot()[&s.id].client_ip_count, 1);
+        tokio::time::advance(PROBE_QUIET_WINDOW).await;
+        scanner_uplink.now_or_never().unwrap().unwrap();
+        assert!(get.send_uplink(|| async { Ok(()) }).now_or_never().is_none());
+        main.send_uplink(|| async { Ok(()) }).now_or_never().unwrap().unwrap();
+        lane.admit_verified_meter().unwrap();
+        assert_eq!(book.snapshot()[&s.id].client_ip_count, 1);
+        drop(scanner);
+        get.send_uplink(|| async { Ok(()) }).now_or_never().unwrap().unwrap();
+
+        // A legitimate second device (`max_client_ips = 2`) can authenticate even while `get` stays open.
+        let second_ip: IpAddr = "2.2.2.2".parse().unwrap();
+        let second = lane.begin_ingress(second_ip).unwrap();
+        second.send_uplink(|| async { Ok(()) }).await.unwrap();
+        lane.admit_probe_meter(lane.probe_lease()).unwrap();
+        assert_eq!(book.snapshot()[&s.id].client_ip_count, 2);
+
+        // XHTTP split-connection sessions stay on `probe_backend` until their initial probe stream closes.
+        let mut xhttp_spec = s.clone();
+        xhttp_spec.id = id();
+        xhttp_spec.xhttp = true;
+        xhttp_spec.access_policy.policy.max_client_ips = Some(1);
+        let xhttp_lane = Lane::new(&xhttp_spec, book.clone());
+        let xhttp_get = xhttp_lane.begin_ingress(user).unwrap();
+        assert_eq!(xhttp_get.backend, 4);
+        xhttp_get.send_uplink(|| async { Ok(()) }).await.unwrap();
+        xhttp_lane.admit_probe_meter(xhttp_lane.probe_lease()).unwrap();
+        let xhttp_post = xhttp_lane.begin_ingress(user).unwrap();
+        assert_eq!(xhttp_post.backend, 4);
+        drop(xhttp_get);
+        drop(xhttp_post);
+        let xhttp_next = xhttp_lane.begin_ingress(user).unwrap();
+        assert_eq!(xhttp_next.backend, s.backend);
+
+        book.reset_client_ips(&s.id).unwrap();
+        assert_eq!(book.snapshot()[&s.id].client_ip_count, 0);
+        assert!(main.cancel.is_cancelled() && get.cancel.is_cancelled() && second.cancel.is_cancelled());
+        assert!(book.snapshot().contains_key(&s.id));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn expired_probe_drains_all_old_transports_before_a_new_ip_can_send() {
+        use futures_util::FutureExt;
+        let dir = tempfile::tempdir().unwrap();
+        let mut s = spec(Limits::default());
+        s.meter = Some(crate::meter::Spec { port: 1, probe_port: Some(2), backend: 3, password: "unit".into() });
+        s.probe_backend = Some(4);
+        s.access_policy.policy.max_client_ips = Some(1);
+        let lane = Lane::new(&s, Book::open(dir.path()).unwrap());
+        let first = "1.1.1.1".parse().unwrap();
+        let other = "8.8.8.8".parse().unwrap();
+        let get = lane.begin_ingress(first).unwrap();
+        let post = lane.begin_ingress(first).unwrap();
+        get.send_uplink(|| async { Ok(()) }).await.unwrap();
+        post.send_uplink(|| async { Ok(()) }).await.unwrap();
+        let expired = lane.probe_lease();
+        let next = lane.begin_ingress(other).unwrap();
+        let mut sending = Box::pin(next.send_uplink(|| async { Ok(()) }));
+        assert!(futures_util::poll!(&mut sending).is_pending());
+        tokio::time::advance(HANDSHAKE_WINDOW).await;
+        assert!(futures_util::poll!(&mut sending).is_pending());
+        assert!(get.cancel.is_cancelled() && post.cancel.is_cancelled());
+        assert!(lane.begin_ingress(first).is_none());
+        drop(get);
+        assert!(futures_util::poll!(&mut sending).is_pending());
+        drop(post);
+        sending.now_or_never().unwrap().unwrap();
+        assert!(lane.admit_probe_meter(expired).is_err());
+        assert!(lane.clients.lock().unwrap().verified.is_empty());
+        lane.admit_probe_meter(lane.probe_lease()).unwrap();
+        assert_eq!(lane.book.snapshot()[&s.id].client_ips[0].ip, other.to_string());
+    }
+
     #[test]
-    fn client_ip_snapshot_caps_details_and_keeps_addresses_out_of_the_ledger() {
+    fn same_listeners_hot_updates_the_full_policy_resources_and_multiplier() {
+        let before = spec(Limits::default());
+        let mut after = before.clone();
+        after.access_policy.policy.restricted = true;
+        after.access_policy.policy.max_connections = Some(7);
+        after.access_policy.suffix.insert("example.test".into());
+        after.resource_ids.push("pool".into());
+        after.multiplier = 3;
+        assert!(same_listeners(std::slice::from_ref(&before), std::slice::from_ref(&after)));
+        after.probe_backend = Some(5555);
+        assert!(!same_listeners(&[before], &[after]));
+    }
+
+    #[tokio::test]
+    async fn legacy_meter_pairs_and_removed_line_state() {
+        let dir = tempfile::tempdir().unwrap();
+        let book = Book::open(dir.path()).unwrap();
+        let mut s = spec(Limits::default());
+        s.access_policy.policy.max_client_ips = Some(1);
+        s.meter = Some(crate::meter::Spec { port: 1, probe_port: None, backend: 2, password: "unit".into() });
+        for (backend, probe_port) in [(None, None), (Some(3), None), (None, Some(4))] {
+            let mut old = serde_json::to_value(&s).unwrap();
+            old.as_object_mut().unwrap().remove("chained_egress");
+            old.as_object_mut().unwrap().remove("probe_backend");
+            old["meter"].as_object_mut().unwrap().remove("probe_port");
+            if let Some(port) = backend { old["probe_backend"] = serde_json::json!(port); }
+            if let Some(port) = probe_port { old["meter"]["probe_port"] = serde_json::json!(port); }
+            let restored = specs(&serde_json::json!({"_chain":[old]})).unwrap().remove(0);
+            let lane = Lane::new(&restored, book.clone());
+            let ingress = lane.begin_ingress("1.1.1.1".parse().unwrap()).unwrap();
+            assert_eq!(ingress.backend, s.backend);
+            ingress.send_uplink(|| async { Ok(()) }).await.unwrap();
+            lane.admit_probe_meter(lane.probe_lease()).unwrap();
+            book.reset_client_ips(&s.id).unwrap();
+        }
+        let mut empty = Gateway::start(vec![], book.clone(), dir.path().into()).await.unwrap();
+        assert!(book.clients.lock().unwrap().is_empty());
+        assert!(book.snapshot().contains_key(&s.id));
+        empty.close().await;
+    }
+    #[tokio::test(start_paused = true)]
+    async fn client_ip_snapshot_caps_details_and_keeps_addresses_out_of_the_ledger() {
         let dir = tempfile::tempdir().unwrap();
         let s = spec(Limits::default());
         let book = Book::open(dir.path()).unwrap();
         let lane = Lane::new(&s, book.clone());
         for n in 1..=70 {
+            if n == 70 { tokio::time::advance(Duration::from_secs(2)).await; }
             let ip = IpAddr::from([192, 0, 2, n]);
             lane.begin_ingress(ip).unwrap().verify_client_ip().unwrap();
-        }
-        for (ip, v) in &mut lane.clients.lock().unwrap().verified {
-            v.last_seen_unix = u64::from(*ip == IpAddr::from([192, 0, 2, 70]));
         }
         let traffic = book.snapshot();
         let row = &traffic[&s.id];
@@ -3120,6 +3409,9 @@ mod tests {
             id: id(),
             port: 20000,
             backend: 50000,
+            probe_backend: None,
+            chained_egress: false,
+            xhttp: false,
             kind: Kind::Vless,
             protocol: Protocol::Vless,
             network: "tcp,udp".into(),
@@ -3317,7 +3609,7 @@ mod tests {
         // A 1-byte outbound buffer holds the admitted 10-byte write in `transferring == 1`
         // until the target reads, verifying reverse traffic is denied before closing.
         let (outbound, mut target) = tokio::io::duplex(1);
-        let job = tokio::spawn(relay(inbound, outbound, lane.clone()));
+        let job = tokio::spawn(relay_tcp(tokio::io::split(inbound), tokio::io::split(outbound), lane.clone()));
         client.write_all(b"0123456789").await.unwrap();
         tokio::time::timeout(Duration::from_secs(1), async {
             while lane.transferring.load(Ordering::Acquire) != 1 {
@@ -3371,7 +3663,7 @@ mod tests {
         for _ in 0..5 {
             let (mut client, inbound) = tokio::io::duplex(64);
             let (outbound, target) = tokio::io::duplex(64);
-            jobs.spawn(relay(inbound, outbound, lane.clone()));
+            jobs.spawn(relay_tcp(tokio::io::split(inbound), tokio::io::split(outbound), lane.clone()));
             client.write_all(&[1; 23]).await.unwrap();
             client.shutdown().await.unwrap();
             clients.push(client);
@@ -3417,7 +3709,7 @@ mod tests {
         let monitor = tokio::spawn(lane.clone().supervise(stop.clone()));
         let (mut client, inbound) = tokio::io::duplex(64);
         let (outbound, _unread_target) = tokio::io::duplex(1);
-        let job = tokio::spawn(relay(inbound, outbound, lane.clone()));
+        let job = tokio::spawn(relay_tcp(tokio::io::split(inbound), tokio::io::split(outbound), lane.clone()));
         client.write_all(b"0123456789").await.unwrap();
         tokio::time::timeout(Duration::from_secs(1), async {
             while lane.transferring.load(Ordering::Acquire) != 1 {
@@ -3515,7 +3807,7 @@ mod tests {
         database.execute_batch("CREATE TRIGGER fail_write BEFORE UPDATE ON traffic BEGIN SELECT RAISE(FAIL,'injected storage failure'); END;").unwrap();
         let (mut client, inbound) = tokio::io::duplex(64);
         let (outbound, mut target) = tokio::io::duplex(64);
-        let job = tokio::spawn(relay(inbound, outbound, lane.clone()));
+        let job = tokio::spawn(relay_tcp(tokio::io::split(inbound), tokio::io::split(outbound), lane.clone()));
         client.write_all(b"still-forwarding").await.unwrap();
         client.shutdown().await.unwrap();
         let mut received = [0; 16];
@@ -3621,7 +3913,7 @@ mod tests {
         let old = lane.cancellation();
         let (mut client, inbound) = tokio::io::duplex(64);
         let (outbound, mut server) = tokio::io::duplex(64);
-        let job = tokio::spawn(relay(inbound, outbound, lane.clone()));
+        let job = tokio::spawn(relay_tcp(tokio::io::split(inbound), tokio::io::split(outbound), lane.clone()));
         tokio::task::yield_now().await;
         s.enabled = false;
         lane.update(&s);
@@ -3745,7 +4037,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn metered_vless_and_quic_track_authenticated_ips_without_scanner_hijack() {
+    async fn metered_tcp_routes_authenticated_reconnects_to_the_main_backend() {
         async fn dial_meter(meter_port: u16, line_id: &str, pass: &str) -> io::Result<TcpStream> {
             let mut m = TcpStream::connect(("127.0.0.1", meter_port)).await?;
             m.write_all(&[5, 1, 2]).await?;
@@ -3757,7 +4049,7 @@ mod tests {
             auth.extend_from_slice(pass.as_bytes());
             m.write_all(&auth).await?;
             m.read_exact(&mut reply).await?;
-            m.write_all(&[5, 1, 0, 1, 127, 0, 0, 1, 0, 80]).await?;
+            m.write_all(&[5, 1, 0, 1, 1, 1, 1, 1, 0, 80]).await?;
             let mut bound = [0u8; 10];
             m.read_exact(&mut bound).await?;
             if bound[1] != 0 {
@@ -3812,14 +4104,27 @@ mod tests {
         drop(pub_probe);
         let meter_probe = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let meter_port = meter_probe.local_addr().unwrap().port();
-        drop(meter_probe);
+        let probe_meter = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let probe_port = probe_meter.local_addr().unwrap().port();
         let core_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let probe_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         s.backend = core_listener.local_addr().unwrap().port();
+        s.probe_backend = Some(probe_listener.local_addr().unwrap().port());
         let (egress_port, egress_task) = spawn_egress(s.id.clone(), "msecret".into()).await;
-        s.meter = Some(crate::meter::Spec { port: meter_port, backend: egress_port, password: "msecret".into() });
+        s.meter = Some(crate::meter::Spec { port: meter_port, probe_port: Some(probe_port), backend: egress_port, password: "msecret".into() });
+        drop((meter_probe, probe_meter));
         let line_id = s.id.clone();
+        let main_accepts = Arc::new(AtomicUsize::new(0));
+        let accepted = main_accepts.clone();
         let core_task = tokio::spawn(async move {
-            while let Ok((mut c, _)) = core_listener.accept().await {
+            loop {
+                let (mut c, meter_port) = tokio::select! {
+                    result = core_listener.accept() => {
+                        accepted.fetch_add(1, Ordering::Relaxed);
+                        (result.unwrap().0, meter_port)
+                    }
+                    result = probe_listener.accept() => (result.unwrap().0, probe_port),
+                };
                 let line_id = line_id.clone();
                 tokio::spawn(async move {
                     let mut tag = [0u8; 5];
@@ -3850,7 +4155,7 @@ mod tests {
             }
         };
 
-        tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::time::timeout(HANDSHAKE_WINDOW + Duration::from_secs(4), async {
             let mut scanner = open_pp("198.51.100.99").await;
             scanner.write_all(b"PROBE").await.unwrap();
             let mut cover = [0u8; 5];
@@ -3870,6 +4175,12 @@ mod tests {
             let row = &book.snapshot()[&s.id];
             assert_eq!(row.client_ip_count, 1);
             assert_eq!(row.client_ips[0].ip, "203.0.113.10");
+            assert_eq!(main_accepts.load(Ordering::Relaxed), 0);
+            let mut main = open_pp("203.0.113.10").await;
+            main.write_all(b"VALIDmain").await.unwrap();
+            main.read_exact(&mut pong).await.unwrap();
+            assert_eq!(&pong, b"main");
+            assert_eq!(main_accepts.load(Ordering::Relaxed), 1);
 
             // Unverified scanner session was evicted once the slot filled; extra IP is rejected.
             assert_eq!(scanner.read(&mut [0u8; 1]).await.unwrap_or(0), 0);

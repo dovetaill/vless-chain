@@ -1,8 +1,9 @@
 import { useEffect, useMemo, useState } from "react";
-import { api, remoteApi } from "../api";
+import { api, remoteApi, isAmbiguousError } from "../api";
 import { Badge } from "./ui/badge";
 import { Field, InfoTip, Modal, errorText } from "./shared";
-import { requestId, type Remote } from "./fleet-state";
+import { requestId } from "../lib/utils";
+import { type Remote } from "./fleet-state";
 
 export type NetworkStatus = {
   congestion_control: string;
@@ -34,7 +35,7 @@ export function NetworkTuning({
   initialIncludeLocal?: boolean;
   targets: NetworkTarget[];
   close: () => void;
-  submitted?: (id: string) => Promise<void>;
+  submitted?: (id: string, error?: string) => Promise<void>;
   submitLocal?: (request: NetworkRequest) => Promise<void>;
 }) {
   const [includeLocal, setIncludeLocal] = useState(initialIncludeLocal);
@@ -136,11 +137,17 @@ export function NetworkTuning({
               };
               if (submitLocal) await submitLocal(request);
               else {
-                await api("/fleet/batch", "POST", {
-                  ...request,
-                  targets: targets.map((remote) => remote.id),
-                });
-                await submitted?.(id);
+                let uncertain: string | undefined;
+                try {
+                  await api("/fleet/batch", "POST", {
+                    ...request,
+                    targets: targets.map((remote) => remote.id),
+                  }, AbortSignal.timeout(30_000));
+                } catch (e) {
+                  if (!isAmbiguousError(e) || !submitted) throw e;
+                  uncertain = errorText(e);
+                }
+                await submitted?.(id, uncertain);
               }
               close();
             }

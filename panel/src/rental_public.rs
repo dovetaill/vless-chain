@@ -11,11 +11,12 @@ pub(super) fn count_request(
     let mut requests = requests.lock().unwrap();
     requests.retain(|_, (since, _)| at.saturating_sub(*since) < 60);
     if requests.len() >= 4096 && !requests.contains_key(&peer) {
-        return Err(error(StatusCode::TOO_MANY_REQUESTS, &format!("{action}繁忙，请稍后重试")));
+        let oldest = *requests.iter().min_by_key(|(_, (since, count))| (*count, *since)).unwrap().0;
+        requests.remove(&oldest);
     }
     let bucket = requests.entry(peer).or_insert((at, 0));
     if bucket.1 >= limit {
-        return Err(error(StatusCode::TOO_MANY_REQUESTS, &format!("{action}过于频繁，请稍后重试")));
+        return Err(anyhow::anyhow!("{action}过于频繁，请稍后重试").context(StatusCode::TOO_MANY_REQUESTS).into());
     }
     bucket.1 += 1;
     Ok(())
@@ -89,49 +90,35 @@ fn fingerprints(config: &str) -> Result<Vec<Option<String>>> {
         !config.is_empty() && config.len() <= MAX_BODY,
         "配置大小无效"
     );
-    if [
-        "vless://",
-        "vmess://",
-        "hysteria2://",
-        "hy2://",
-        "tuic://",
-        "ss://",
-        "trojan://",
-        "http://",
-        "https://",
-        "socks://",
-        "socks5://",
-    ]
-    .iter()
-    .any(|prefix| config.starts_with(prefix))
-    {
-        let node = chain_panel::external::mihomo(config, "")?;
-        return Ok(vec![Some(fingerprint(&node)?)]);
-    }
-    let mut value: Value = serde_yaml_ng::from_str(config).context("YAML/JSON 配置语法无效")?;
-    if value.get("proxies").is_none() && value.get("proxy-providers").is_some() {
-        anyhow::bail!("不支持远程 proxy-providers 订阅地址，请粘贴包含具体代理节点的配置");
-    }
-    if let Some(proxies) = value.get_mut("proxies") {
-        value = proxies.take();
-    }
-    // Provider URLs are never fetched; only credentials present in this request can grant access.
-    let nodes = match value {
-        Value::Array(nodes) => nodes,
-        node @ Value::Object(_) => vec![node],
-        _ => anyhow::bail!("配置中没有代理"),
+    let links = chain_panel::external::is_share_link(config);
+    let nodes = if links {
+        config.lines().map(str::trim).filter(|line| !line.is_empty())
+            .take(MAX_PROXIES + 1).map(Value::from).collect()
+    } else {
+        let mut value: Value = serde_yaml_ng::from_str(config).context("YAML/JSON 配置语法无效")?;
+        if value.get("proxies").is_none() && value.get("proxy-providers").is_some() {
+            anyhow::bail!("不支持远程 proxy-providers 订阅地址，请粘贴包含具体代理节点的配置");
+        }
+        if let Some(proxies) = value.get_mut("proxies") { value = proxies.take(); }
+        match value {
+            Value::Array(nodes) => nodes,
+            node @ Value::Object(_) => vec![node],
+            _ => anyhow::bail!("配置中没有代理"),
+        }
     };
     ensure!(
         !nodes.is_empty() && nodes.len() <= MAX_PROXIES,
         "单次最多查询 100 个代理"
     );
-    if nodes.len() == 1 {
-        return Ok(vec![Some(fingerprint(&nodes[0])?)]);
-    }
     let mut first_err = None;
     let mut out = Vec::with_capacity(nodes.len());
     for node in &nodes {
-        match fingerprint(node) {
+        let result = if links {
+            chain_panel::external::mihomo(node.as_str().unwrap(), "").and_then(|node| fingerprint(&node))
+        } else {
+            fingerprint(node)
+        };
+        match result {
             Ok(fp) => out.push(Some(fp)),
             Err(e) => {
                 if first_err.is_none() {
@@ -150,16 +137,11 @@ fn fingerprints(config: &str) -> Result<Vec<Option<String>>> {
 }
 
 fn matched<'a>(doc: &'a Document, supplied: &[Option<String>]) -> (Vec<&'a Line>, Vec<String>) {
-    let applied = Document {
-        nodes: doc.applied_nodes.clone(),
-        lines: doc.applied_lines.clone(),
-        externals: doc.applied_externals.clone(),
-        ..Default::default()
-    };
+    let applied = doc.applied_view();
     let candidates: Vec<_> = doc
         .applied_lines
         .iter()
-        .filter(|line| line.kind == Kind::Vless && !line.hops.is_empty())
+        .filter(|line| !line.hops.is_empty())
         .filter_map(|line| {
             chain_panel::access::mihomo_node(line, &applied)
                 .and_then(|node| fingerprint(&node))
@@ -201,7 +183,6 @@ fn lookup_result(doc: &Document, input: Lookup, at: u64) -> ApiResult<Value> {
             let lines: Vec<_> = doc
                 .applied_lines
                 .iter()
-                .filter(|line| line.kind == Kind::Vless)
                 .filter(|line| {
                     let customer_scope = scope.is_some_and(|scope| doc.customer_plans.iter().any(|p|
                         p.lines().any(|id| id == &line.id) && (p.key() == scope || p.members.iter().any(|m| chain_panel::plans::member_key(p,m)==scope && m.line_ids.contains(&line.id)))));
@@ -273,7 +254,7 @@ pub async fn query_link(State(app): State<App>, Path(id): Path<String>) -> ApiRe
         ensure!(
             doc.applied_lines
                 .iter()
-                .any(|l| l.id == id && l.kind == Kind::Vless),
+                .any(|l| l.id == id),
             "请先应用此租赁代理"
         );
         doc.rentals
@@ -330,6 +311,20 @@ pub(crate) mod tests {
     fn node(protocol: &str) -> Value {
         json!({"name":"label", "type":protocol, "server":"proxy.example", "port":443,
             "uuid":"00000000-0000-4000-8000-000000000001", "password":"secret", "tls":true})
+    }
+
+    #[test]
+    fn batch3_full_public_rate_table_accepts_clean_sources_and_keeps_limited_sources() {
+        use std::net::{IpAddr, Ipv4Addr};
+        let requests = RequestCounts::default();
+        let hot = IpAddr::from(Ipv4Addr::new(192,0,2,1));
+        for _ in 0..3 { count_request(&requests, hot, 100, 3, "查询").unwrap(); }
+        for n in 1..=4100 {
+            count_request(&requests, Ipv4Addr::from(n).into(), 101, 3, "查询").unwrap();
+        }
+        assert_eq!(requests.lock().unwrap().len(), 4096);
+        assert_eq!(count_request(&requests, hot, 101, 3, "查询").unwrap_err().into_response().status(), StatusCode::TOO_MANY_REQUESTS);
+        count_request(&requests, hot, 160, 3, "查询").unwrap();
     }
 
     pub(crate) fn document() -> Document {
@@ -407,6 +402,24 @@ pub(crate) mod tests {
             wrong.as_object_mut().unwrap().remove(key);
             assert!(fingerprint(&wrong).is_err());
         }
+    }
+
+    #[test]
+    fn multiline_query_matches_share_and_mihomo_links_in_order() {
+        let doc = document();
+        let link = "trojan://secret@proxy.example:443?sni=proxy.example";
+        let mut second = chain_panel::access::mihomo_node(&doc.applied_lines[1], &doc.applied_view()).unwrap();
+        second["network"] = json!("ws");
+        let (native, _) = chain_panel::external::import(&second.to_string()).unwrap();
+        assert!(native.starts_with("mihomo://"));
+        let result = lookup_result(&doc, Lookup {
+            config: Some(format!(" {link}\r\n\n {native} \n trojan://wrong@proxy.example:443")), token: None,
+        }, 1).unwrap();
+        assert_eq!(result["lines"][0]["id"], "one");
+        assert_eq!(result["lines"][1]["id"], "two");
+        assert_eq!(result["unmatched"], json!(["第 3 个代理"]));
+        assert!(fingerprints(&format!("{link}\n").repeat(MAX_PROXIES + 1)).is_err());
+        assert!(fingerprints("mihomo://invalid\nvless://invalid").is_err());
     }
 
     #[test]

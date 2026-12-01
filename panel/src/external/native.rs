@@ -3,6 +3,31 @@ use super::*;
 use std::sync::LazyLock;
 static SCHEMA: LazyLock<Value> = LazyLock::new(|| serde_json::from_str(include_str!("mihomo-schema.json")).unwrap());
 
+pub(super) fn sni_field(kind: &str) -> &'static str {
+    if matches!(kind, "vmess" | "vless") { "servername" } else { "sni" }
+}
+
+pub(super) fn normalize(node: &mut Value) -> Result<()> {
+    let kind = text(node, "type", "")?;
+    let key = sni_field(kind);
+    let trojan = kind == "trojan";
+    let fields = node.as_object_mut().context("Mihomo 节点必须是对象")?;
+    let alias = if key == "sni" { "servername" } else { "sni" };
+    if let Some(value) = fields.remove(alias) {
+        ensure!(fields.get(key).is_none_or(|v| v == &value), "sni 与 servername 冲突");
+        fields.insert(key.into(), value);
+    }
+    if trojan && let Some(tls) = fields.remove("tls") {
+        ensure!(tls == true, "Trojan 需要 TLS");
+    }
+    if let Some(ws) = fields.get_mut("ws-opts").and_then(Value::as_object_mut)
+        && let Some(value) = ws.remove("early-data") {
+        ensure!(ws.get("max-early-data").is_none_or(|v| v == &value), "WS early-data 设置冲突");
+        ws.insert("max-early-data".into(), value);
+    }
+    Ok(())
+}
+
 fn typed(value: &Value, ty: &str, path: &str) -> Result<()> {
     let ty = ty.trim_start_matches('*');
     if let Some(item) = ty.strip_prefix("[]") {
@@ -41,9 +66,11 @@ pub(super) fn validate(node: &Value) -> Result<()> {
     let kind = text(node,"type","")?;
     let ty = SCHEMA["protocols"][kind].as_str().with_context(|| format!("不支持 Mihomo 协议 {kind}"))?;
     fields(node,ty,"node")?;
-    if node.get("peers").is_none() {
-        ensure!(host_valid(text(node,"server","")?), "代理地址无效");
-        ensure!(node["port"].as_u64().is_some_and(|p| p>0 && p<=65535), "端口必须为 1–65535");
+    let endpoints = node["peers"].as_array().map(Vec::as_slice).unwrap_or_else(|| std::slice::from_ref(node));
+    ensure!(!endpoints.is_empty(), "WireGuard peers 不能为空");
+    for endpoint in endpoints {
+        ensure!(host_valid(text(endpoint,"server","")?), "代理地址无效");
+        ensure!(endpoint["port"].as_u64().is_some_and(|p| p>0 && p<=65535), "端口必须为 1–65535");
     }
     for key in match kind {
         "ss" | "ssr" => &["cipher","password"][..], "snell" => &["psk"],
@@ -75,45 +102,49 @@ pub(super) fn validate(node: &Value) -> Result<()> {
     }
     Ok(())
 }
-pub(super) fn encode(node: &Value) -> Result<String> {
-    validate(node)?;
-    Ok(format!("mihomo://{}",URL_SAFE_NO_PAD.encode(serde_json::to_vec(node)?)))
+pub(super) fn stored(node: &Value) -> Result<(String, String)> {
+    let link = format!("mihomo://{}", URL_SAFE_NO_PAD.encode(serde_json::to_vec(node)?));
+    Ok((link, text(node, "name", text(node, "server", "代理")?)?.into()))
 }
 pub(super) fn decode(link: &str) -> Result<Value> {
     let encoded = link.strip_prefix("mihomo://").context("节点格式无效")?;
-    let node = serde_json::from_slice(&URL_SAFE_NO_PAD.decode(encoded)?)?;
+    let mut node = serde_json::from_str(&crate::access::b64(encoded)?)?;
+    normalize(&mut node)?;
     validate(&node)?;
     Ok(node)
 }
 
 pub(super) fn share_node(link: &str) -> Result<Option<Value>> {
+    if !is_share_link(link) || link.starts_with("mihomo://") { return Ok(None); }
     if let Some(encoded) = link.strip_prefix("vmess://") {
         let mut v: Value = serde_json::from_str(&crate::access::b64(encoded)?)?;
         for key in v.as_object().context("VMess 节点必须是对象")?.keys() {
-            ensure!("v ps add port id aid scy net type tls sni fp alpn host path tfo udp allowInsecure".split_whitespace().any(|k|k==key), "VMess 不支持参数 {key}");
+            ensure!("v ps add port id aid scy net type tls sni fp alpn host path tfo udp allowInsecure ed eh".split_whitespace().any(|k|k==key), "VMess 不支持参数 {key}");
         }
         let net = v["net"].as_str().unwrap_or("tcp").to_owned();
         if !matches!(net.as_str(),"ws"|"grpc"|"h2"|"http") { return Ok(None); }
         let path = v["path"].as_str().unwrap_or("/").to_owned();
         let host = v["host"].as_str().unwrap_or("").to_owned();
+        let early = v.as_object_mut().unwrap().remove("ed").map(|ed| match ed {
+            Value::String(s) => s, value => value.to_string(),
+        });
+        let header = v.as_object_mut().unwrap().remove("eh");
         v["net"] = json!("tcp");
         let clean = format!("vmess://{}",URL_SAFE_NO_PAD.encode(serde_json::to_vec(&v)?));
         let mut node = super::mihomo(&clean, v["ps"].as_str().unwrap_or(""))?;
-        transport(&mut node,&net,&path,&host)?;
+        transport(&mut node, &net, &path, &host, early.as_deref(),
+            header.as_ref().map(|h| h.as_str().context("WS eh 必须是文本")).transpose()?)?;
         validate(&node)?;
         return Ok(Some(node));
     }
-    let Ok(mut url) = Url::parse(link) else { return Ok(None); };
+    let mut url = Url::parse(link)?;
     let scheme = url.scheme().to_owned();
-    if !matches!(scheme.as_str(), "ss" | "hy2" | "hysteria2" | "tuic" | "trojan" | "vless" | "https" | "http" | "socks" | "socks5") {
-        return Ok(None);
-    }
     let mut q = std::collections::BTreeMap::new();
     for (key, value) in url.query_pairs() {
         if key == "headerType" && (value.is_empty() || value == "none") {
             continue;
         }
-        if matches!(key.as_ref(), "authority" | "ed") {
+        if key == "authority" {
             continue;
         }
         ensure!(q.insert(key.into_owned(), value.into_owned()).is_none(), "{scheme} 存在重复参数");
@@ -126,11 +157,11 @@ pub(super) fn share_node(link: &str) -> Result<Option<Value>> {
     let allowed = match scheme.as_str() {
         "ss" => "type tfo udp plugin",
         "hy2" | "hysteria2" => "sni fp alpn insecure allowInsecure udp obfs obfs-password mport ports hop-interval up down udp-mtu handshake-timeout",
-        "trojan" | "vless" => "security type encryption flow sni fp alpn insecure allowInsecure pbk sid pqv spx path host mode extra serviceName tfo udp",
+        "trojan" | "vless" => "security type encryption flow sni fp alpn insecure allowInsecure pbk sid pqv spx path host mode extra serviceName ed eh tfo udp",
         _ => unreachable!(),
     };
     for key in q.keys() { ensure!(allowed.split_whitespace().any(|k|k==key), "{scheme} 不支持参数 {key}"); }
-    let extensions = ["plugin","obfs","obfs-password","mport","ports","hop-interval","up","down","udp-mtu","handshake-timeout","path","host","serviceName"];
+    let extensions = ["plugin","obfs","obfs-password","mport","ports","hop-interval","up","down","udp-mtu","handshake-timeout","path","host","serviceName","ed","eh"];
     url.set_query(None);
     for (key,value) in &q {
         if extensions.contains(&key.as_str()) || key == "type" { continue; }
@@ -139,8 +170,8 @@ pub(super) fn share_node(link: &str) -> Result<Option<Value>> {
     let name = percent_decode_str(url.fragment().unwrap_or("")).decode_utf8()?.into_owned();
     let mut node = super::mihomo(url.as_str(), &name)?;
     if matches!(scheme.as_str(),"trojan"|"vless") {
-        transport(&mut node,network,q.get("serviceName").or_else(||q.get("path")).map(String::as_str).unwrap_or("/"),q.get("host").map(String::as_str).unwrap_or(""))?;
-        if scheme == "trojan" { node.as_object_mut().unwrap().remove("tls"); }
+        transport(&mut node, network, q.get("serviceName").or_else(||q.get("path")).map(String::as_str).unwrap_or("/"),
+            q.get("host").map(String::as_str).unwrap_or(""), q.get("ed").map(String::as_str), q.get("eh").map(String::as_str))?;
     } else if scheme == "ss" {
         let mut parts = q["plugin"].split(';');
         let plugin = parts.next().unwrap_or_default();
@@ -164,13 +195,19 @@ pub(super) fn share_node(link: &str) -> Result<Option<Value>> {
             }
         }
     }
+    normalize(&mut node)?;
     validate(&node)?;
     Ok(Some(node))
 }
-fn transport(node: &mut Value, network: &str, path: &str, host: &str) -> Result<()> {
+fn transport(node: &mut Value, network: &str, path: &str, host: &str, early: Option<&str>, header: Option<&str>) -> Result<()> {
     node["network"] = json!(network);
     match network {
-        "ws" => node["ws-opts"] = json!({"path":path,"headers":{"Host":host}}),
+        "ws" => {
+            let mut opts = json!({"path":path,"headers":{"Host":host}});
+            if let Some(ed) = early { opts["max-early-data"] = json!(ed.parse::<u32>().context("WS ed 必须是非负整数")?); }
+            if let Some(header) = header { opts["early-data-header-name"] = json!(header); }
+            node["ws-opts"] = opts;
+        }
         "grpc" => node["grpc-opts"] = json!({"grpc-service-name":path}),
         "h2" => node["h2-opts"] = json!({"path":path,"host":host.split(',').collect::<Vec<_>>()}),
         "http" => node["http-opts"] = json!({"path":[path],"headers":{"Host":[host]}}),

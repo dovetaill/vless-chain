@@ -3,7 +3,7 @@ use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, BTreeSet},
-    net::{IpAddr, SocketAddr},
+    net::{IpAddr, Ipv6Addr, SocketAddr},
     sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
@@ -65,6 +65,23 @@ pub struct Source {
     pub active: Option<Rules>,
     pub pending: Option<Rules>,
 }
+
+pub fn remove_source(doc: &mut crate::model::Document, id: &str) -> Result<()> {
+    let index = doc.rule_sources.iter().position(|s| s.id == id).context("规则源不存在")?;
+    ensure!(!presets().iter().any(|s| s.id == id), "内置预设规则源不能删除");
+    for (line_id, policy) in &doc.access_policies {
+        if policy.sources.iter().any(|source| source == id)
+            && let Some(line) = doc.lines.iter().chain(&doc.applied_lines).find(|line| &line.id == line_id)
+        {
+            anyhow::bail!("规则源仍被线路 {} 的访问策略引用，请先解除引用", line.name);
+        }
+    }
+    // Older line deletions could leave a policy with no corresponding line to edit.
+    for policy in doc.access_policies.values_mut() { policy.sources.retain(|source| source != id); }
+    doc.rule_sources.remove(index);
+    Ok(())
+}
+
 pub fn domain(text: &str) -> Result<String> {
     let text = text.trim().trim_end_matches('.');
     ensure!(
@@ -172,7 +189,7 @@ impl CompiledPolicy {
                     .contains(&d.split('.').skip(i).collect::<Vec<_>>().join("."))
             })
     }
-    pub async fn destination(&self, kind: u8, address: &[u8], udp: bool) -> Result<(u8, Vec<u8>)> {
+    pub async fn destination(&self, kind: u8, address: &[u8], udp: bool, resolve_locally: bool) -> Result<(u8, Vec<u8>)> {
         ensure!(address.len() >= 2, "目标地址无效");
         let port = u16::from_be_bytes(address[address.len() - 2..].try_into()?);
         ensure!(
@@ -195,8 +212,12 @@ impl CompiledPolicy {
         );
         let d = domain(std::str::from_utf8(&address[1..address.len() - 2])?)?;
         ensure!(self.allows_domain(&d), "目标不在允许的网站中");
-        // Pass the resolved numeric address through every proxy hop. A client-supplied IP
-        // and a spoofed SNI can never select an unrelated destination through this path.
+        if !resolve_locally {
+            let mut bytes = vec![u8::try_from(d.len())?];
+            bytes.extend(d.as_bytes());
+            bytes.extend(port.to_be_bytes());
+            return Ok((3, bytes));
+        }
         // Cache short-lived public resolutions so QUIC/UDP bursts neither spawn blocking
         // getaddrinfo per packet nor flip target IPs mid-connection on round-robin DNS.
         let now = Instant::now();
@@ -209,12 +230,7 @@ impl CompiledPolicy {
         {
             ip
         } else {
-            let addresses: Vec<_> = tokio::net::lookup_host((d.as_str(), port)).await?.collect();
-            ensure!(
-                !addresses.is_empty() && addresses.iter().all(|a| public_ip(a.ip())),
-                "白名单目标未解析到公网地址"
-            );
-            let ip = addresses[0].ip();
+            let ip = public_resolution(tokio::net::lookup_host((d.as_str(), port)).await?)?;
             let mut cache = self.dns_cache.lock().unwrap();
             if cache.len() >= DNS_CACHE_MAX {
                 cache.retain(|_, (_, expires)| *expires > now);
@@ -231,6 +247,20 @@ impl CompiledPolicy {
         };
         bytes.extend(port.to_be_bytes());
         Ok((kind, bytes))
+    }
+}
+fn public_resolution(mut addresses: impl Iterator<Item = SocketAddr>) -> Result<IpAddr> {
+    let first = addresses.next().context("白名单目标没有 DNS 结果")?.ip();
+    ensure!(public_ip(first) && addresses.all(|a| public_ip(a.ip())), "白名单目标未解析到公网地址");
+    Ok(first)
+}
+pub fn normalize_client_ip(ip: IpAddr) -> IpAddr {
+    let ip = ip.to_canonical();
+    match ip {
+        IpAddr::V6(v6) if public_ip(ip) => {
+            Ipv6Addr::from(u128::from(v6) & !0xffff_ffff_ffff_ffffu128).into()
+        }
+        _ => ip,
     }
 }
 pub fn public_ip(ip: IpAddr) -> bool {
@@ -488,7 +518,7 @@ mod tests {
         p.policy.restricted = true;
         p.suffix.insert("example.com".into());
         assert!(
-            p.destination(1, &[1, 1, 1, 1, 1, 187], false)
+            p.destination(1, &[1, 1, 1, 1, 1, 187], false, true)
                 .await
                 .is_err()
         );
@@ -496,14 +526,14 @@ mod tests {
         let mut addr = vec![name.len() as u8];
         addr.extend(name);
         addr.extend([1, 187]);
-        assert!(p.destination(3, &addr, false).await.is_err());
+        assert!(p.destination(3, &addr, false, false).await.is_err());
         p.policy.restricted = false;
         p.policy.denied_ports = vec![25];
-        assert!(p.destination(1, &[1, 1, 1, 1, 0, 25], false).await.is_err());
+        assert!(p.destination(1, &[1, 1, 1, 1, 0, 25], false, true).await.is_err());
         p.policy.udp = "ports".into();
         p.policy.udp_ports = vec![53];
-        assert!(p.destination(1, &[1, 1, 1, 1, 0, 53], true).await.is_ok());
-        assert!(p.destination(1, &[1, 1, 1, 1, 1, 187], true).await.is_err());
+        assert!(p.destination(1, &[1, 1, 1, 1, 0, 53], true, true).await.is_ok());
+        assert!(p.destination(1, &[1, 1, 1, 1, 1, 187], true, true).await.is_err());
 
         let mut cached = CompiledPolicy::default();
         cached.policy.restricted = true;
@@ -519,8 +549,22 @@ mod tests {
         req.extend_from_slice(host);
         req.extend_from_slice(&443u16.to_be_bytes());
         assert_eq!(
-            cached.destination(3, &req, true).await.unwrap(),
+            cached.destination(3, &req, true, true).await.unwrap(),
             (1, vec![93, 184, 216, 34, 1, 187])
         );
+        let mut mixed_case = req.clone();
+        mixed_case[1..=host.len()].make_ascii_uppercase();
+        assert_eq!(cached.destination(3, &mixed_case, true, false).await.unwrap(), (3, req));
+        assert!(cached.destination(1, &[1, 1, 1, 1, 1, 187], false, false).await.is_err());
+        assert!(public_resolution(["1.1.1.1:443", "127.0.0.1:443"].map(|s| s.parse().unwrap()).into_iter()).is_err());
+    }
+
+    #[test]
+    fn normalize_client_ip_groups_global_ipv6_and_mapped_ipv4() {
+        let normalized = |s: &str| normalize_client_ip(s.parse().unwrap()).to_string();
+        assert_eq!(normalized("::ffff:192.0.2.1"), "192.0.2.1");
+        assert_eq!(normalized("2606:4700:1:2:3:4:5:6"), normalized("2606:4700:1:2::77"));
+        assert_eq!(normalized("2606:4700:1:2::77"), "2606:4700:1:2::");
+        for ip in ["::1", "::", "fe80::1", "fd12::3"] { assert_eq!(normalized(ip), ip); }
     }
 }

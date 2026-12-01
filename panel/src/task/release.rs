@@ -201,6 +201,13 @@ pub async fn core(work: &Workspace, name: &str, stage: &Path) -> Result<()> {
     Ok(())
 }
 
+pub(super) fn stage_docs(root: &Path, stage: &Path) -> Result<()> {
+    fs::copy(root.join("panel/README.md"), stage.join("README.md"))?;
+    copy_tree(&root.join("panel/docs"), &stage.join("docs"), &["images", "releases"])?;
+    fs::copy(root.join("panel/frontend/THEME.md"), stage.join("docs/THEME.md"))?;
+    Ok(())
+}
+
 pub async fn build(args: &Options) -> Result<()> {
     let root = repository();
     let ver = version(&root)?;
@@ -251,7 +258,7 @@ pub async fn build(args: &Options) -> Result<()> {
         "tests/fixtures",
         "reality-candidates",
     ] {
-        copy_tree(&root.join("panel").join(name), &project.join(name))?;
+        copy_tree(&root.join("panel").join(name), &project.join(name), &[])?;
     }
     work.env.insert(
         "CHAIN_WEB_ASSETS".into(),
@@ -341,9 +348,7 @@ pub async fn build(args: &Options) -> Result<()> {
         root.join("panel/reality-candidates/university-domains-LICENSE.txt"),
         stage.join("share/university-domains-LICENSE.txt"),
     )?;
-    fs::copy(root.join("panel/README.md"), stage.join("README.md"))?;
-    copy_tree(&root.join("panel/docs"), &stage.join("docs"))?;
-    fs::copy(root.join("panel/frontend/THEME.md"), stage.join("docs/THEME.md"))?;
+    stage_docs(&root, &stage)?;
     let mut entries = serde_json::Map::new();
     for path in files(&stage)? {
         let name = path

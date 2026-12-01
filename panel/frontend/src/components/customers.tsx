@@ -1,4 +1,4 @@
-import { useState, type ReactNode } from "react";
+import { useState } from "react";
 import { ArrowDownLeft, ArrowUpRight, Download, Edit3, Plus, Receipt, Search, Wallet } from "lucide-react";
 import { api } from "../api";
 import type { Customer, PanelState } from "../types";
@@ -25,6 +25,11 @@ import { beijingTime, money, terms } from "../lib/business";
 import { CustomerPlans } from "./customer-plans";
 import { adjustmentRights } from "./rental-shared";
 
+type CustomerDialog =
+  | { kind: "edit"; id?: string }
+  | { kind: "contact" }
+  | { kind: "delete" | "order" | "cancel" | "adjust"; id: string };
+
 export function Customers({
   state,
   saved,
@@ -33,56 +38,161 @@ export function Customers({
   saved: () => Promise<void>;
 }) {
   const [search, setSearch] = useState("");
-  const [modal, setModal] = useState<ReactNode>(null);
+  const [modal, setModal] = useState<CustomerDialog | null>(null);
   const [customerId, setCustomerId] = useState("");
   const [from, setFrom] = useState("");
   const [to, setTo] = useState("");
   const close = () => setModal(null);
 
   function edit(customer?: Customer) {
-    setModal(
-      <Modal
-        title={customer ? "编辑客户" : "新建客户"}
-        submit="保存客户"
-        close={close}
-        action={async (data) => {
-          await api("/customers", "POST", {
-            id: customer?.id,
-            name: field(data, "name"),
-            contact: field(data, "contact"),
-            notes: field(data, "notes"),
-          });
-          await saved();
-          close();
-        }}
-      >
-        <Field label="客户名称">
-          <Input
-            name="name"
-            required
-            maxLength={120}
-            defaultValue={customer?.name || ""}
-          />
-        </Field>
-        <Field label="联系方式">
-          <Input
-            name="contact"
-            maxLength={500}
-            defaultValue={customer?.contact || ""}
-            placeholder="微信、Telegram、邮箱等"
-          />
-        </Field>
-        <Field label="内部备注" hint="仅后台可见">
-          <textarea
-            className="textarea"
-            name="notes"
-            rows={3}
-            maxLength={4000}
-            defaultValue={customer?.notes || ""}
-          />
-        </Field>
-      </Modal>,
-    );
+    setModal({ kind: "edit", id: customer?.id });
+  }
+
+  function renderDialog() {
+    if (!modal) return null;
+    const customer = (modal.kind === "edit" || modal.kind === "delete") ? state.customers.find((c) => c.id === modal.id) : undefined;
+    const order = (modal.kind === "order" || modal.kind === "cancel") ? orders.find((o) => o.id === modal.id) : undefined;
+    switch (modal.kind) {
+    case "edit":
+      return (!modal.id || customer) && (
+        <Modal
+          title={customer ? "编辑客户" : "新建客户"}
+          submit="保存客户"
+          close={close}
+          action={async (data) => {
+            await api("/customers", "POST", {
+              id: customer?.id,
+              name: field(data, "name"),
+              contact: field(data, "contact"),
+              notes: field(data, "notes"),
+            });
+            await saved();
+            close();
+          }}
+        >
+          <Field label="客户名称">
+            <Input
+              name="name"
+              required
+              maxLength={120}
+              defaultValue={customer?.name || ""}
+            />
+          </Field>
+          <Field label="联系方式">
+            <Input
+              name="contact"
+              maxLength={500}
+              defaultValue={customer?.contact || ""}
+              placeholder="微信、Telegram、邮箱等"
+            />
+          </Field>
+          <Field label="内部备注" hint="仅后台可见">
+            <textarea
+              className="textarea"
+              name="notes"
+              rows={3}
+              maxLength={4000}
+              defaultValue={customer?.notes || ""}
+            />
+          </Field>
+        </Modal>
+      );
+    case "delete":
+      return customer && (
+        <Modal
+          title="删除客户档案"
+          description={`确定删除「${customer.name}」的客户档案吗？历史收款记录仍会保留。`}
+          submit="确认删除"
+          close={close}
+          action={async () => {
+            await api(
+              `/customers/${customer.id}`,
+              "DELETE",
+            );
+            await saved();
+            close();
+          }}
+        />
+      );
+    case "contact":
+      return (
+        <Modal
+          title="设置续费联系入口"
+          submit="保存"
+          close={close}
+          action={async (data) => {
+            await api("/rentals/contact", "POST", {
+              renewal_contact: field(data, "contact"),
+            });
+            await saved();
+            close();
+          }}
+        >
+          <Field label="统一续费联系方式">
+            <textarea
+              className="textarea"
+              name="contact"
+              rows={3}
+              maxLength={2000}
+              defaultValue={state.renewal_contact}
+              placeholder="例如：微信 example，续费时请附上查询页服务编号。"
+            />
+          </Field>
+        </Modal>
+      );
+    case "order":
+      return order && (
+        <OrderDialog
+          order={order}
+          close={close}
+          saved={saved}
+        />
+      );
+    case "cancel":
+      return order && !order.confirmed_at && !order.cancelled_at && (
+        <Modal
+          title="取消待收款订单"
+          description={`订单 ${order.id} 取消后不改变现有代理权益。`}
+          submit="确认尚未收款并取消"
+          close={close}
+          action={async () => {
+            await api(
+              `/rentals/orders/${encodeURIComponent(order.id)}/cancel`,
+              "POST",
+              {},
+            );
+            clearOrderStorage(order);
+            await saved();
+            close();
+          }}
+        />
+      );
+    case "adjust": {
+      const payment = state.payments.find((p) => p.id === modal.id);
+      if (!payment) return null;
+      const plan = state.customer_plans?.find(
+        (plan) => `plan:${plan.id}` === payment.line_id,
+      );
+      const ids = plan
+        ? plan.members.flatMap((member) => member.line_ids)
+        : payment.line_id.startsWith("plan:")
+          ? []
+          : [payment.line_id];
+      const affectedLines = ids.map((id) => ({
+        id,
+        name: state.lines.find((line) => line.id === id)?.name || id,
+      }));
+      return (
+        <PaymentAdjustmentDialog
+          payment={payment}
+          adjustments={adjustments}
+          affectedLines={affectedLines}
+          close={close}
+          saved={saved}
+        />
+      );
+    }
+    }
   }
 
   const customers = state.customers.filter((customer) =>
@@ -271,31 +381,7 @@ export function Customers({
             size="sm"
             variant="outline"
             onClick={() =>
-              setModal(
-                <Modal
-                  title="设置续费联系入口"
-                  submit="保存"
-                  close={close}
-                  action={async (data) => {
-                    await api("/rentals/contact", "POST", {
-                      renewal_contact: field(data, "contact"),
-                    });
-                    await saved();
-                    close();
-                  }}
-                >
-                  <Field label="统一续费联系方式">
-                    <textarea
-                      className="textarea"
-                      name="contact"
-                      rows={3}
-                      maxLength={2000}
-                      defaultValue={state.renewal_contact}
-                      placeholder="例如：微信 example，续费时请附上查询页服务编号。"
-                    />
-                  </Field>
-                </Modal>,
-              )
+              setModal({ kind: "contact" })
             }
           >
             <Edit3 />
@@ -399,22 +485,7 @@ export function Customers({
                                     : undefined
                                 }
                                 onClick={() =>
-                                  setModal(
-                                    <Modal
-                                      title="删除客户档案"
-                                      description={`确定删除「${customer.name}」的客户档案吗？历史收款记录仍会保留。`}
-                                      submit="确认删除"
-                                      close={close}
-                                      action={async () => {
-                                        await api(
-                                          `/customers/${customer.id}`,
-                                          "DELETE",
-                                        );
-                                        await saved();
-                                        close();
-                                      }}
-                                    />,
-                                  )
+                                  setModal({ kind: "delete", id: customer.id })
                                 }
                               >
                                 删除
@@ -564,13 +635,7 @@ export function Customers({
                             : "primary"
                         }
                         onClick={() =>
-                          setModal(
-                            <OrderDialog
-                              order={order}
-                              close={close}
-                              saved={saved}
-                            />,
-                          )
+                          setModal({ kind: "order", id: order.id })
                         }
                       >
                         {order.confirmed_at || order.cancelled_at
@@ -582,24 +647,7 @@ export function Customers({
                           size="sm"
                           variant="ghost"
                           onClick={() =>
-                            setModal(
-                              <Modal
-                                title="取消待收款订单"
-                                description={`订单 ${order.id} 取消后不改变现有代理权益。`}
-                                submit="确认尚未收款并取消"
-                                close={close}
-                                action={async () => {
-                                  await api(
-                                    `/rentals/orders/${order.id}/cancel`,
-                                    "POST",
-                                    {},
-                                  );
-                                  clearOrderStorage(order);
-                                  await saved();
-                                  close();
-                                }}
-                              />,
-                            )
+                            setModal({ kind: "cancel", id: order.id })
                           }
                         >
                           取消订单
@@ -623,29 +671,7 @@ export function Customers({
                 payments={payments}
                 adjustments={adjustments}
                 orders={orders}
-                adjust={(payment) => {
-                  const plan = state.customer_plans?.find(
-                    (plan) => `plan:${plan.id}` === payment.line_id,
-                  );
-                  const ids = plan
-                    ? plan.members.flatMap((member) => member.line_ids)
-                    : payment.line_id.startsWith("plan:")
-                      ? []
-                      : [payment.line_id];
-                  const affectedLines = ids.map((id) => ({
-                    id,
-                    name: state.lines.find((line) => line.id === id)?.name || id,
-                  }));
-                  setModal(
-                    <PaymentAdjustmentDialog
-                      payment={payment}
-                      adjustments={adjustments}
-                      affectedLines={affectedLines}
-                      close={close}
-                      saved={saved}
-                    />,
-                  );
-                }}
+                adjust={(payment) => setModal({ kind: "adjust", id: payment.id })}
               />
             </div>
           </div>
@@ -697,7 +723,7 @@ export function Customers({
         </CardContent>
       </Card>
 
-      {modal}
+      {renderDialog()}
     </div>
   );
 }

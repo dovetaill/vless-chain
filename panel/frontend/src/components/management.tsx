@@ -1,4 +1,6 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { Pagination, Empty, Field, InfoTip, errorText, stamp } from "./shared";
+import { pollWhileVisible } from "../lib/utils";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   Activity,
   Bell,
@@ -14,17 +16,8 @@ import type { Check } from "../types";
 import { Button } from "./ui/button";
 import { Badge } from "./ui/badge";
 import { Input } from "./ui/input";
-import {
-  Card,
-  CardContent,
-  CardFooter,
-  CardHeader,
-  CardHeading,
-  CardTable,
-  CardTitle,
-  CardToolbar,
-} from "./ui/card";
-import { Empty, Field, InfoTip, errorText, stamp } from "./shared";
+import { Card, CardContent, CardHeader, CardHeading, CardTable, CardTitle, CardToolbar } from "./ui/card";
+
 
 export type Policy = {
   enabled: boolean;
@@ -83,6 +76,39 @@ export const defaultPolicy: Policy = {
   quota: [80, 95, 100],
   expiry_days: [7, 3, 1, 0],
 };
+
+function ThresholdField({ label, values, change }: {
+  label: string; values: number[]; change: (values: number[]) => void;
+}) {
+  const source = values.join(",");
+  const [draft, setDraft] = useState({ source, text: source });
+  const input = useRef<HTMLInputElement>(null);
+  const text = draft.source === source ? draft.text : source;
+  useEffect(() => {
+    if (draft.source !== source) {
+      setDraft({ source, text: source });
+      input.current?.setCustomValidity("");
+    }
+  }, [draft.source, source]);
+  return (
+    <Field label={label}>
+      <Input ref={input} value={text} required pattern={String.raw`\s*\d+\s*(?:[,，]\s*\d+\s*)*`}
+        title="请用逗号分隔非负整数"
+        onChange={(e) => {
+          const text = e.target.value;
+          const numbers = text.split(/[,，]/).map((part) => Number(part.trim()));
+          e.target.setCustomValidity(numbers.every(Number.isSafeInteger) ? "" : "请填写有效的整数。");
+          if (e.target.validity.valid) {
+            setDraft({ source: numbers.join(","), text });
+            change(numbers);
+          } else {
+            setDraft({ source, text });
+          }
+        }}
+      />
+    </Field>
+  );
+}
 
 export function PolicyFields({
   value,
@@ -148,35 +174,11 @@ export function PolicyFields({
             />
           </Field>
         ))}
-        <Field label="流量提醒百分比（逗号分隔）">
-          <Input
-            defaultValue={value.quota.join(",")}
-            onChange={(e) =>
-              change({
-                ...value,
-                quota: e.target.value
-                  .split(",")
-                  .filter((v) => v.trim())
-                  .map(Number),
-              })
-            }
-          />
-        </Field>
+        <ThresholdField label="流量提醒百分比（逗号分隔）" values={value.quota}
+          change={(quota) => change({ ...value, quota })} />
         <div className={compact ? "sm:col-span-2" : ""}>
-          <Field label="到期提醒天数（0 表示到期当天）">
-            <Input
-              defaultValue={value.expiry_days.join(",")}
-              onChange={(e) =>
-                change({
-                  ...value,
-                  expiry_days: e.target.value
-                    .split(",")
-                    .filter((v) => v.trim())
-                    .map(Number),
-                })
-              }
-            />
-          </Field>
+          <ThresholdField label="到期提醒天数（0 表示到期当天）" values={value.expiry_days}
+            change={(expiry_days) => change({ ...value, expiry_days })} />
         </div>
       </div>
     </div>
@@ -330,22 +332,21 @@ export function Monitoring({
   const [noticePage, setNoticePage] = useState(1);
   const [expandedNoticeId, setExpandedNoticeId] = useState<string | null>(null);
 
+  const initialized = useRef(false);
   const refresh = useCallback(async (initial = false) => {
     const value = await api<Monitor>("/monitoring");
     setData(value);
-    if (initial) {
+    if (initial || !initialized.current) {
+      initialized.current = true;
       setPolicy(value.local);
       setChannels(value.channels);
     }
   }, []);
 
   useEffect(() => {
-    void refresh(true).catch((e) => setError(errorText(e)));
-    const timer = setInterval(
-      () => void refresh().catch((e) => setError(errorText(e))),
-      10000,
-    );
-    return () => clearInterval(timer);
+    return pollWhileVisible((initial) => {
+      void refresh(initial).catch((e) => setError(errorText(e)));
+    }, 10000);
   }, [refresh]);
 
   const checkEntries = useMemo(() => {
@@ -843,29 +844,7 @@ export function Monitoring({
         )}
 
         {checkEntries.length > LOG_PAGE_SIZE && (
-          <CardFooter className="flex flex-wrap items-center justify-between gap-2 py-3 text-xs text-muted-foreground">
-            <span className="tabular-nums">
-              共 {checkEntries.length} 条 · 第 {currentCheckPage} / {checkPages} 页
-            </span>
-            <div className="flex gap-1.5">
-              <Button
-                size="sm"
-                variant="outline"
-                disabled={currentCheckPage <= 1}
-                onClick={() => setCheckPage((p) => p - 1)}
-              >
-                上一页
-              </Button>
-              <Button
-                size="sm"
-                variant="outline"
-                disabled={currentCheckPage >= checkPages}
-                onClick={() => setCheckPage((p) => p + 1)}
-              >
-                下一页
-              </Button>
-            </div>
-          </CardFooter>
+          <Pagination total={checkEntries.length} page={currentCheckPage} pageSize={LOG_PAGE_SIZE} change={setCheckPage} />
         )}
       </Card>
 
@@ -982,29 +961,7 @@ export function Monitoring({
         )}
 
         {notices.length > LOG_PAGE_SIZE && (
-          <CardFooter className="flex flex-wrap items-center justify-between gap-2 py-3 text-xs text-muted-foreground">
-            <span className="tabular-nums">
-              共 {notices.length} 条 · 第 {currentNoticePage} / {noticePages} 页
-            </span>
-            <div className="flex gap-1.5">
-              <Button
-                size="sm"
-                variant="outline"
-                disabled={currentNoticePage <= 1}
-                onClick={() => setNoticePage((p) => p - 1)}
-              >
-                上一页
-              </Button>
-              <Button
-                size="sm"
-                variant="outline"
-                disabled={currentNoticePage >= noticePages}
-                onClick={() => setNoticePage((p) => p + 1)}
-              >
-                下一页
-              </Button>
-            </div>
-          </CardFooter>
+          <Pagination total={notices.length} page={currentNoticePage} pageSize={LOG_PAGE_SIZE} change={setNoticePage} />
         )}
       </Card>
     </div>

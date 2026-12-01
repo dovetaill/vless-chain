@@ -46,6 +46,25 @@ fn version_updates_four_manifests_and_rejects_invalid_input_before_writing() {
     );
 }
 #[test]
+fn server_release_docs_exclude_repository_images_and_release_notes() {
+    let root = tempfile::tempdir().unwrap();
+    let stage = tempfile::tempdir().unwrap();
+    for name in ["README.md", "docs/advanced.md", "docs/images/overview.png", "docs/releases/v1.md", "frontend/THEME.md"] {
+        let file = root.path().join("panel").join(name);
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        fs::write(&file, name).unwrap();
+    }
+    release::stage_docs(root.path(), stage.path()).unwrap();
+    for (source, dest) in [("README.md", "README.md"), ("docs/advanced.md", "docs/advanced.md"), ("frontend/THEME.md", "docs/THEME.md")] {
+        assert_eq!(fs::read_to_string(stage.path().join(dest)).unwrap(), source);
+    }
+    for name in ["docs/images", "docs/releases"] {
+        assert!(root.path().join("panel").join(name).is_dir());
+        assert!(!stage.path().join(name).exists());
+    }
+}
+
+#[test]
 fn release_keeps_the_pre_native_verifier_and_manager_entrypoints() {
     let entries = release::LEGACY_ENTRIES.iter().copied().collect::<std::collections::BTreeSet<_>>();
     // v0.2.61 verifies four modules, copies ingress, and requires maintenance for web upgrades.

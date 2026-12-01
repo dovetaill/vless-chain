@@ -204,6 +204,11 @@ pub struct Grant {
     pub rate: Option<f64>,
     pub valid_for: u64,
 }
+impl Grant {
+    fn usable(&self, expiry: Instant) -> bool {
+        (expiry > Instant::now() || self.rate.is_none()) && self.end > now()
+    }
+}
 
 pub fn allocate(doc: &mut Document, node: &str, input: &Request, at: u64) -> Result<Grant> {
     uuid::Uuid::parse_str(&input.epoch).context("账本标识无效")?;
@@ -320,6 +325,8 @@ pub fn allocate(doc: &mut Document, node: &str, input: &Request, at: u64) -> Res
 struct UsageRow {
     cycle: u64,
     used: u64,
+    grant_end: u64,
+    grant_cap: u64,
     dirty: bool,
 }
 
@@ -337,7 +344,7 @@ enum FlushCommand {
 }
 
 fn flush_usage_rows(
-    db: &mut rusqlite::Connection,
+    db: &Mutex<rusqlite::Connection>,
     usage: &Mutex<BTreeMap<String, UsageRow>>,
     truncate: bool,
 ) -> Result<()> {
@@ -350,17 +357,18 @@ fn flush_usage_rows(
             .collect()
     };
     if !dirty.is_empty() {
-        let tx = db.transaction()?;
         {
+            let mut db = db.lock().unwrap();
+            let tx = db.transaction()?;
             let mut stmt = tx.prepare_cached(
-                "INSERT INTO consumption(resource,cycle,used) VALUES(?1,?2,?3) \
-                 ON CONFLICT(resource) DO UPDATE SET cycle=excluded.cycle,used=excluded.used",
+                "UPDATE consumption SET used=max(used,?3) WHERE resource=?1 AND cycle=?2",
             )?;
             for (resource, cycle, used) in &dirty {
                 stmt.execute((resource, cycle, used))?;
             }
+            drop(stmt);
+            tx.commit()?;
         }
-        tx.commit()?;
         let mut state = usage.lock().unwrap();
         for (resource, cycle, used) in dirty {
             if let Some(row) = state.get_mut(&resource) {
@@ -371,12 +379,13 @@ fn flush_usage_rows(
         }
     }
     let mode = if truncate { "TRUNCATE" } else { "PASSIVE" };
-    let _ = db.execute_batch(&format!("PRAGMA wal_checkpoint({mode});"));
+    db.lock().unwrap().execute_batch(&format!("PRAGMA wal_checkpoint({mode});"))?;
     Ok(())
 }
 
 pub struct Client {
     epoch: String,
+    db: Arc<Mutex<rusqlite::Connection>>,
     quota: Arc<crate::quota::Journal>,
     usage: Arc<Mutex<BTreeMap<String, UsageRow>>>,
     grants: Mutex<BTreeMap<String, GrantEntry>>,
@@ -396,8 +405,16 @@ impl Client {
         db.execute_batch(
             "PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA wal_autocheckpoint=0; \
              CREATE TABLE IF NOT EXISTS identity(epoch TEXT NOT NULL); \
-             CREATE TABLE IF NOT EXISTS consumption(resource TEXT PRIMARY KEY,cycle INTEGER NOT NULL,used INTEGER NOT NULL);",
+             CREATE TABLE IF NOT EXISTS consumption(resource TEXT PRIMARY KEY,cycle INTEGER NOT NULL,used INTEGER NOT NULL, \
+                 grant_end INTEGER NOT NULL DEFAULT 0,grant_cap INTEGER NOT NULL DEFAULT 0);",
         )?;
+        let tx = db.transaction()?;
+        for column in ["grant_end", "grant_cap"] {
+            if !tx.query_row("SELECT EXISTS(SELECT 1 FROM pragma_table_info('consumption') WHERE name=?1)", [column], |r| r.get::<_, bool>(0))? {
+                tx.execute_batch(&format!("ALTER TABLE consumption ADD COLUMN {column} INTEGER NOT NULL DEFAULT 0"))?;
+            }
+        }
+        tx.commit()?;
         use rusqlite::OptionalExtension;
         let epoch = db
             .query_row("SELECT epoch FROM identity LIMIT 1", [], |r| {
@@ -409,19 +426,27 @@ impl Client {
             [&epoch],
         )?;
         let mut initial = BTreeMap::new();
+        let mut grants = BTreeMap::new();
         {
-            let mut stmt = db.prepare("SELECT resource,cycle,used FROM consumption")?;
-            let rows = stmt.query_map([], |r| {
-                Ok((r.get::<_, String>(0)?, r.get::<_, u64>(1)?, r.get::<_, u64>(2)?))
-            })?;
-            for row in rows {
-                let (resource, cycle, used) = row?;
+            let mut stmt = db.prepare("SELECT resource,cycle,used,grant_end,grant_cap FROM consumption")?;
+            let mut rows = stmt.query([])?;
+            while let Some(row) = rows.next()? {
+                let resource: String = row.get(0)?;
+                let (cycle, used, end, cap): (u64, u64, u64, u64) = (row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?);
                 let recovered = quota.recovered(&resource, cycle);
+                if end > now() {
+                    grants.insert(resource.clone(), GrantEntry {
+                        grant: Grant { cycle, end, cap, rate: None, valid_for: 0 }, expiry: Instant::now(),
+                        window: MIN_GRANT_WANT, window_used: 0, granted_delta: cap.saturating_sub(used.max(recovered)),
+                    });
+                }
                 initial.insert(
                     resource,
                     UsageRow {
                         cycle,
                         used: used.max(recovered),
+                        grant_end: end,
+                        grant_cap: cap,
                         dirty: recovered > used,
                     },
                 );
@@ -429,6 +454,8 @@ impl Client {
         }
         let usage = Arc::new(Mutex::new(initial));
         let writer_usage = usage.clone();
+        let db = Arc::new(Mutex::new(db));
+        let writer_db = db.clone();
         let (flusher, rx) = mpsc::channel::<FlushCommand>();
         let writer = std::thread::Builder::new()
             .name("chain-resources".into())
@@ -436,15 +463,19 @@ impl Client {
                 loop {
                     match rx.recv_timeout(FLUSH_INTERVAL) {
                         Ok(FlushCommand::Sync(done)) => {
-                            let _ = done.send(flush_usage_rows(&mut db, &writer_usage, false));
+                            if done.send(flush_usage_rows(&writer_db, &writer_usage, false)).is_err() {
+                                eprintln!("资源账本刷盘结果接收端已退出");
+                            }
                         }
                         Err(mpsc::RecvTimeoutError::Timeout) => {
-                            if let Err(e) = flush_usage_rows(&mut db, &writer_usage, false) {
+                            if let Err(e) = flush_usage_rows(&writer_db, &writer_usage, false) {
                                 eprintln!("资源账本定期刷盘失败: {e}");
                             }
                         }
                         Err(mpsc::RecvTimeoutError::Disconnected) => {
-                            let _ = flush_usage_rows(&mut db, &writer_usage, true);
+                            if let Err(e) = flush_usage_rows(&writer_db, &writer_usage, true) {
+                                eprintln!("资源账本退出刷盘失败: {e:#}");
+                            }
                             break;
                         }
                     }
@@ -452,9 +483,10 @@ impl Client {
             })?;
         Ok(Arc::new(Self {
             epoch,
+            db,
             quota,
             usage,
-            grants: Mutex::new(BTreeMap::new()),
+            grants: Mutex::new(grants),
             refreshing: Mutex::new(BTreeSet::new()),
             budgets: Mutex::new(BTreeMap::new()),
             http: reqwest::Client::builder()
@@ -534,30 +566,39 @@ impl Client {
         Ok((grant, expiry))
     }
     fn apply_grant(&self, resource: &str, grant: Grant, expiry: Instant, requested_window: u64,
-        expected_cycle: Option<u64>) {
-        if grant.end <= now() {
-            return;
+        expected_cycle: Option<u64>) -> Result<()> {
+        // Serialize grant replacement with the writer, leaving cached debits available during SQLite I/O.
+        let db = self.db.lock().unwrap();
+        ensure!(grant.usable(expiry), "资源带宽租约已过期");
+        if self.grants.lock().unwrap().get(resource).is_some_and(|old| {
+            old.grant.cycle == grant.cycle && old.expiry > expiry && old.grant.cap >= grant.cap && old.grant.end >= grant.end
+        }) {
+            return Ok(());
+        }
+        let previous = self.usage.lock().unwrap().get(resource).copied();
+        if expected_cycle.is_some_and(|cycle| previous.is_none_or(|row| cycle != row.cycle)) {
+            return Ok(());
+        }
+        // A rate lease needs fresh approval after restart. Clear any older byte-only grant.
+        let (end, cap) = if grant.rate.is_none() { (grant.end, grant.cap) } else { (0, 0) };
+        let changed = previous.is_none_or(|row| (row.cycle, row.grant_end, row.grant_cap) != (grant.cycle, end, cap));
+        let used = previous.filter(|row| row.cycle == grant.cycle).map(|row| row.used)
+            .unwrap_or_else(|| self.quota.ceiling(resource, grant.cycle));
+        if changed {
+            db.execute(
+                "INSERT INTO consumption(resource,cycle,used,grant_end,grant_cap) VALUES(?1,?2,?3,?4,?5)
+                 ON CONFLICT(resource) DO UPDATE SET cycle=excluded.cycle,used=excluded.used,grant_end=excluded.grant_end,grant_cap=excluded.grant_cap",
+                (resource, grant.cycle, used, end, cap),
+            ).context("保存资源授权失败")?;
         }
         let mut grants = self.grants.lock().unwrap();
-        if grants.get(resource).is_some_and(|old| {
-            old.grant.cycle == grant.cycle && old.expiry > expiry && old.grant.cap >= grant.cap
-        }) {
-            return;
-        }
         let base_used = {
             let mut usage = self.usage.lock().unwrap();
-            let entry = usage.entry(resource.into()).or_default();
-            if expected_cycle.is_some_and(|cycle| cycle != entry.cycle) {
-                return;
+            let latest = usage.get(resource).filter(|row| row.cycle == grant.cycle).map_or(used, |row| row.used);
+            if changed {
+                usage.insert(resource.into(), UsageRow {cycle:grant.cycle, used:latest, grant_end:end, grant_cap:cap, dirty:latest != used});
             }
-            if entry.cycle != grant.cycle {
-                *entry = UsageRow {
-                    cycle: grant.cycle,
-                    used: self.quota.ceiling(resource, grant.cycle),
-                    dirty: true,
-                };
-            }
-            entry.used
+            latest
         };
         let next_window = match grants.get(resource) {
             Some(old) if old.grant.cycle == grant.cycle => {
@@ -581,22 +622,22 @@ impl Client {
                 window_used: 0,
             },
         );
+        Ok(())
     }
-    fn maybe_prefetch(self: &Arc<Self>, resource: &str) {
+    fn maybe_prefetch(self: &Arc<Self>, resource: &str, used: u64) {
         let now = Instant::now();
         let prefetch_args = {
             let grants = self.grants.lock().unwrap();
             let Some(entry) = grants.get(resource) else {
                 return;
             };
-            let (_, used) = self.used(resource).unwrap_or_default();
             if entry.grant.cycle == 0 || entry.grant.end <= crate::model::now() + 3 {
                 return;
             }
             let low_bytes = entry.granted_delta >= 1024 * 1024
                 && entry.window_used >= (entry.granted_delta * 3) / 4
                 && entry.grant.cap.saturating_sub(used) <= entry.granted_delta / 4;
-            let low_time = entry.expiry.saturating_duration_since(now) <= Duration::from_secs(2)
+            let low_time = entry.grant.rate.is_some() && entry.expiry.saturating_duration_since(now) <= Duration::from_secs(2)
                 && (entry.window_used > 0 || now >= entry.expiry);
             if !low_bytes && !low_time {
                 return;
@@ -617,8 +658,13 @@ impl Client {
             let (cycle, used, want) = prefetch_args;
             if let Ok((grant, expiry)) = client.fetch_grant(&name, cycle, used, want).await {
                 // A delayed prefetch must never change the charging cycle seen by a foreground debit.
-                if grant.cycle == cycle && expiry > Instant::now() && grant.rate != Some(0.0) {
-                    client.apply_grant(&name, grant, expiry, want, Some(cycle));
+                if grant.cycle == cycle && grant.rate != Some(0.0) {
+                    let writer = client.clone();
+                    let resource = name.clone();
+                    let stored = tokio::task::spawn_blocking(move || writer.apply_grant(&resource, grant, expiry, want, Some(cycle))).await;
+                    if let Err(e) = stored.map_err(anyhow::Error::from).and_then(|v| v) {
+                        eprintln!("保存预取资源授权 {name} 失败: {e:#}");
+                    }
                 }
             }
             client.refreshing.lock().unwrap().remove(&name);
@@ -636,20 +682,23 @@ impl Client {
             } else {
                 entry.window
             };
-            if (entry.expiry > Instant::now() || entry.grant.rate.is_none())
-                && entry.grant.end > now()
+            if entry.grant.usable(entry.expiry)
                 && entry.grant.cycle == cycle
                 && entry.grant.cap.saturating_sub(used) >= need
             {
                 ensure!(entry.grant.rate != Some(0.0), "资源带宽正在重新分配，请稍后重试");
-                self.maybe_prefetch(resource);
+                self.maybe_prefetch(resource, used);
                 return Ok(entry.grant);
             }
         }
         let want = desired_window.max(need);
         let (grant, expiry) = self.fetch_grant(resource, cycle, used, want).await?;
-        ensure!(expiry > Instant::now() && grant.end > now(), "资源带宽租约已过期");
-        self.apply_grant(resource, grant.clone(), expiry, want, None);
+        let writer = self.clone();
+        let name = resource.to_owned();
+        let grant = tokio::task::spawn_blocking(move || {
+            writer.apply_grant(&name, grant.clone(), expiry, want, None)?;
+            Ok::<_, anyhow::Error>(grant)
+        }).await??;
         ensure!(grant.rate != Some(0.0), "资源带宽正在重新分配，请稍后重试");
         Ok(grant)
     }
@@ -783,12 +832,8 @@ impl Client {
                     "共享资源额度不足"
                 );
             }
-            for (resource, debit, grant) in &grants {
-                let row = usage_guard.entry((*resource).clone()).or_insert(UsageRow {
-                    cycle: grant.cycle,
-                    used: 0,
-                    dirty: true,
-                });
+            for (resource, debit, _) in &grants {
+                let row = usage_guard.get_mut(*resource).unwrap();
                 row.used = row.used.saturating_add(*debit);
                 row.dirty = true;
                 if let Some(entry) = grants_guard.get_mut(*resource) {
@@ -815,13 +860,70 @@ impl Drop for Client {
 mod tests {
     use super::*;
     #[tokio::test]
+    async fn batch3_one_second_reply_grants_bytes_but_never_an_expired_rate_lease() {
+        let dir = tempfile::tempdir().unwrap();
+        let client = Client::open(dir.path(), "offline-fixture".into(), "test".into()).unwrap();
+        let bytes: Grant = serde_json::from_value(serde_json::json!({"cycle":1,"end":now()+60,"cap":1024,"rate":null,"valid_for":1})).unwrap();
+        let paced = Grant {rate:Some(1.0), ..bytes.clone()};
+        let ended = Grant {end:now(), ..bytes.clone()};
+        let expiry = Instant::now()-Duration::from_millis(200);
+        client.apply_grant("bytes", bytes, expiry, MIN_GRANT_WANT, None).unwrap();
+        client.charge_weighted(&["bytes".into()], 64, 1).await.unwrap();
+        for (name, grant) in [("paced",paced),("ended",ended)] {
+            let error = client.apply_grant(name, grant, expiry, MIN_GRANT_WANT, None).unwrap_err();
+            assert!(error.to_string().contains("资源带宽租约已过期"));
+            assert!(!client.usage.lock().unwrap().contains_key(name));
+        }
+    }
+
+    #[tokio::test]
+    async fn batch3_byte_only_grants_survive_restart_and_only_prefetch_on_low_bytes() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = rusqlite::Connection::open(dir.path().join("resources.db")).unwrap();
+        db.execute_batch("CREATE TABLE consumption(resource TEXT PRIMARY KEY,cycle INTEGER NOT NULL,used INTEGER NOT NULL);
+            INSERT INTO consumption VALUES('legacy',7,19)").unwrap();
+        let open = || Client::open(dir.path(), "offline-fixture".into(), "fixture".into()).unwrap();
+        let client = open();
+        assert_eq!(client.used("legacy").unwrap(), (7, 19));
+        assert!(!client.grants.lock().unwrap().contains_key("legacy"));
+        let pool = vec!["plan:test".to_owned()];
+        let grant = Grant { cycle: 7, end: now()+120, cap: MIN_GRANT_WANT, rate: None, valid_for: 1 };
+        let past = Instant::now() - Duration::from_secs(9);
+        client.apply_grant(&pool[0], grant.clone(), past, MIN_GRANT_WANT, None).unwrap();
+        client.charge_weighted(&pool, 64, 1).await.unwrap();
+        client.maybe_prefetch(&pool[0], 64);
+        assert!(client.refreshing.lock().unwrap().is_empty(), "充足的纯字节授权不应发起时间预取");
+        let stored: (u64, u64) = db.query_row("SELECT grant_end,grant_cap FROM consumption WHERE resource='plan:test'", [], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
+        assert_eq!(stored, (grant.end, grant.cap), "授权须在首次统计刷盘前持久化");
+        client.db.lock().unwrap().execute_batch("PRAGMA query_only=ON").unwrap();
+        let larger = Grant { cap: grant.cap+100, ..grant.clone() };
+        assert!(client.apply_grant(&pool[0], larger, past, MIN_GRANT_WANT, None).unwrap_err().to_string().contains("保存资源授权失败"));
+        assert_eq!(client.grants.lock().unwrap()[&pool[0]].grant.cap, grant.cap);
+        client.db.lock().unwrap().execute_batch("PRAGMA query_only=OFF").unwrap();
+        client.apply_grant("limited", grant.clone(), past, MIN_GRANT_WANT, None).unwrap();
+        client.apply_grant("limited", Grant {rate:Some(1.0), ..grant.clone()}, Instant::now()+Duration::from_secs(9), MIN_GRANT_WANT, None).unwrap();
+        db.execute("INSERT INTO consumption VALUES('expired',7,2,?1,100)", [now()-1]).unwrap();
+        drop(client);
+        let reopened = open();
+        assert_eq!(reopened.used(&pool[0]).unwrap(), (7, 64));
+        assert!(!reopened.grants.lock().unwrap().contains_key("limited"));
+        assert!(!reopened.grants.lock().unwrap().contains_key("expired"));
+        reopened.charge_weighted(&pool, (grant.cap-64) as usize, 1).await.unwrap();
+        assert_eq!(reopened.used(&pool[0]).unwrap(), (7, grant.cap));
+        reopened.maybe_prefetch(&pool[0], grant.cap);
+        assert!(reopened.refreshing.lock().unwrap().contains(&pool[0]), "字节余量低时仍须预取");
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while !reopened.refreshing.lock().unwrap().is_empty() { tokio::task::yield_now().await; }
+        }).await.unwrap();
+    }
+    #[tokio::test]
     async fn delayed_prefetch_and_a_revisited_cycle_preserve_durable_debits() {
         let dir = tempfile::tempdir().unwrap();
         let c = Client::open(dir.path(), "http://127.0.0.1:1".into(), "fixture".into()).unwrap();
         let pool = vec!["plan:fixture".to_owned()];
         let apply = |cycle, expected| {
             c.apply_grant(&pool[0], Grant { cycle, end: now()+120, cap: 128, rate: None, valid_for: 60 },
-                Instant::now()+Duration::from_secs(60), MIN_GRANT_WANT, expected);
+                Instant::now()+Duration::from_secs(60), MIN_GRANT_WANT, expected).unwrap();
         };
         apply(10,None);
         c.charge_weighted(&pool,40,2).await.unwrap();
@@ -842,7 +944,7 @@ mod tests {
         let ids = vec!["a".to_owned(),"b".to_owned(),"other".to_owned()];
         for id in &ids {
             c.apply_grant(id, Grant {cycle:1, end:now()+120, cap:128, rate:None, valid_for:60},
-                Instant::now()+Duration::from_secs(60), MIN_GRANT_WANT, None);
+                Instant::now()+Duration::from_secs(60), MIN_GRANT_WANT, None).unwrap();
         }
         let db = rusqlite::Connection::open(dir.path().join("resource-quota.db")).unwrap();
         db.execute_batch("CREATE TRIGGER reject_b BEFORE INSERT ON reservation WHEN NEW.id='b'
@@ -865,7 +967,7 @@ mod tests {
             let c = Client::open(dir, "http://127.0.0.1:1".into(), "fixture".into()).unwrap();
             for id in &ids {
                 c.apply_grant(id, Grant { cycle: 10, end: now()+120, cap, rate: None, valid_for: 60 },
-                    Instant::now()+Duration::from_secs(60), MIN_GRANT_WANT, None);
+                    Instant::now()+Duration::from_secs(60), MIN_GRANT_WANT, None).unwrap();
             }
             c
         };
@@ -1029,7 +1131,7 @@ mod tests {
             Instant::now() - Duration::from_secs(5),
             MIN_GRANT_WANT,
             None,
-        );
+        ).unwrap();
         client.charge_weighted(&pool, 40, 1).await.unwrap();
         assert_eq!(client.used(&pool[0]).unwrap(), (1, 40));
         assert!(client.charge_weighted(&pool, 25, 1).await.is_err());

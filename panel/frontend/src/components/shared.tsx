@@ -19,7 +19,8 @@ import {
   DialogHeader,
   DialogTitle,
 } from "./ui/dialog";
-import type { Line, PanelState } from "../types";
+import { Progress } from "./ui/progress";
+import type { Line, NodeInfo, PanelState, Preview } from "../types";
 
 export const errorText = (e: unknown) =>
   e instanceof Error ? e.message : "操作失败，请重试";
@@ -157,7 +158,7 @@ export function Modal({
   description?: string;
   children?: ReactNode;
   submit?: string;
-  secondarySubmit?: { name: string; label: string };
+  secondarySubmit?: { name: string; label: string; formNoValidate?: boolean };
   action?: (data: FormData) => Promise<void>;
   close: () => void;
   wide?: boolean;
@@ -197,6 +198,18 @@ export function Modal({
       setPending(false);
     }
   }
+  const secondaryButton = secondarySubmit && (
+    <Button
+      type="submit"
+      name={secondarySubmit.name}
+      formNoValidate={secondarySubmit.formNoValidate}
+      value="true"
+      variant="outline"
+      disabled={pending}
+    >
+      {secondarySubmit.label}
+    </Button>
+  );
   return (
     <Dialog
       open
@@ -247,22 +260,13 @@ export function Modal({
             >
               关闭
             </Button>
-            {secondarySubmit && (
-              <Button
-                type="submit"
-                name={secondarySubmit.name}
-                value="true"
-                variant="outline"
-                disabled={pending}
-              >
-                {secondarySubmit.label}
-              </Button>
-            )}
+            {!secondarySubmit?.formNoValidate && secondaryButton}
             {submit && (
               <Button type="submit" disabled={pending}>
                 {pending ? "处理中…" : submit}
               </Button>
             )}
+            {secondarySubmit?.formNoValidate && secondaryButton}
           </DialogFooter>
         </form>
       </DialogContent>
@@ -399,4 +403,66 @@ export function download(
   a.download = name;
   a.click();
   setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+
+export function Pagination({ total, page, pageSize, change, showPageSize = false }: {
+  total: number; page: number; pageSize: number; change: (page: number) => void; showPageSize?: boolean;
+}) {
+  if (!total) return null;
+  const pages = Math.ceil(total / pageSize);
+  return (
+    <div className={showPageSize ? "fleet-pagination" : "flex flex-wrap items-center justify-between gap-2 border-t border-border px-5 py-3 text-xs text-muted-foreground"}>
+      <span className="muted tabular-nums">
+        共 {total} 条 · {showPageSize && `每页 ${pageSize} 条 · `}第 {page} / {pages} 页
+      </span>
+      <div className="flex gap-2">
+        <Button type="button" size="sm" variant="outline" disabled={page <= 1} onClick={() => change(page - 1)}>上一页</Button>
+        <Button type="button" size="sm" variant="outline" disabled={page >= pages} onClick={() => change(page + 1)}>下一页</Button>
+      </div>
+    </div>
+  );
+}
+
+export function SystemResources({ system, fresh, inline = false }: {
+  system: NonNullable<NodeInfo["report"]["system"]>; fresh: boolean; inline?: boolean;
+}) {
+  const capacity = (used?: number, total?: number) => ({
+    value: fresh && used != null && total ? `${bytes(used)} / ${bytes(total)}` : "—",
+    percent: fresh && used != null && total ? Math.min(100, 100 * used / total) : null,
+  });
+  const cpu = fresh ? system.cpu_percent : null;
+  const cards = [
+    { label: "CPU", value: cpu != null ? `${cpu.toFixed(1)}%` : "—", percent: cpu != null ? Math.min(100, Math.max(0, cpu)) : null },
+    { label: "内存", ...capacity(system.memory_used, system.memory_total) },
+    { label: inline ? "磁盘" : "系统磁盘", ...capacity(system.disk_used, system.disk_total) },
+  ];
+  return (
+    <dl className="grid grid-cols-1 gap-3 text-xs sm:grid-cols-3">
+      {cards.map(({ label, value, percent }) => (
+        <div key={label} className="space-y-1.5 rounded-lg border border-border/70 bg-card p-3">
+          {inline ? (
+            <p className="font-medium tabular-nums">{label}：{value}</p>
+          ) : (
+            <div className="flex items-center justify-between gap-1">
+              <dt className="text-muted-foreground">{label}</dt>
+              <dd className="truncate font-semibold tabular-nums text-foreground">{value}</dd>
+            </div>
+          )}
+          {(!inline || percent != null) && <Progress aria-label={label} value={percent} />}
+        </div>
+      ))}
+    </dl>
+  );
+}
+
+export function PublishPreview({ preview }: { preview: Preview }) {
+  return (
+    <>
+      <div className="flex max-h-60 flex-wrap gap-1.5 overflow-auto">
+        {preview.affected_lines.map((name, i) => <Status key={i} tone="info">{name}</Status>)}
+        {preview.affected_legacy_configs?.map((name, i) => <Status key={`legacy-${i}`} tone="warn">迁移配置：{name}</Status>)}
+      </div>
+      {preview.message && <p className="muted">{preview.message}</p>}
+    </>
+  );
 }

@@ -76,10 +76,29 @@ export function LineEditor({
     !/[\s:/?#@]/.test(address) &&
     !/^[\d.]+$/.test(address) &&
     !address.includes(":");
+  // Walk reverse references once: a dependent of the edited line cannot be its exit.
+  const dependents = new Map<string, string[]>();
+  for (const item of state.lines) {
+    for (const hop of item.chain || []) {
+      if (!hop.startsWith("line:")) continue;
+      const parent = hop.slice(5);
+      const list = dependents.get(parent) || [];
+      list.push(item.id);
+      dependents.set(parent, list);
+    }
+  }
+  const excluded = new Set<string>();
+  const pending = line ? [line.id] : [];
+  while (pending.length) {
+    const id = pending.pop()!;
+    if (excluded.has(id)) continue;
+    excluded.add(id);
+    pending.push(...(dependents.get(id) || []));
+  }
   const choices = [
     ...state.externals.map((e) => ({ id: `external:${e.id}`, name: e.name })),
     ...state.lines
-      .filter((l) => l.id !== line?.id && l.enabled && l.published)
+      .filter((l) => !excluded.has(l.id) && !l.customer_plan_id && l.enabled && l.published)
       .map((l) => ({ id: `line:${l.id}`, name: `${l.name}（本机代理）` })),
   ];
   const available = choices.find((c) => !chain.includes(c.id));
@@ -124,6 +143,10 @@ export function LineEditor({
   const [sni, setSni] = useState(
     line ? line.access.reality?.server_name || existing?.server_name || "" : "",
   );
+  const [manualDomain, setManualDomain] = useState(line?.access.tls.domain || "");
+  const tlsDomain = domain ? address : manualDomain.trim();
+  const [port, setPort] = useState(String(line?.hops[0]?.port || ""));
+  const [certOpen, setCertOpen] = useState(protocol === "vless");
   const [shared, setShared] = useState(line?.access.shared_port || false);
   const [checking, setChecking] = useState(false);
   const [check, setCheck] = useState("");
@@ -158,11 +181,26 @@ export function LineEditor({
           (combinations.filter((c) => c.endsWith("tls")).length > 1 ||
             combinations.filter((c) => c.endsWith("reality")).length > 1)
         ? "相同 SNI 无法同时分流 TCP 和 XHTTP；请选择一种传输，或使用独立端口。"
+        : shared && usesReality && usesTls && sni.trim() &&
+            sni.trim().toLowerCase() === tlsDomain.toLowerCase()
+          ? "统一 443 入口的 REALITY SNI 与 TLS 证书域名不能相同。"
         : !shared && combinations.filter((c) => c.endsWith("reality")).length > 1
           ? "两种 REALITY 方案都默认使用 443，不能同批创建。请保留一种，另一种单独创建并指定不同端口。"
           : "";
 
+  function changeHost(value: string) {
+    setHost(value);
+    const next = connectionHost(value);
+    const bareIp = /^(?:\d{1,3}\.){3}\d{1,3}$/.test(next) ||
+      (next.includes(":") && /^\[?[0-9a-f:.]+\]?$/i.test(next));
+    if (bareIp && certificate === "auto" && (usesTls || protocol !== "vless" && supportsTls)) {
+      setCertificate("manual");
+      setCertOpen(true);
+    }
+  }
+
   function selectCombination(value: string) {
+    if (value.endsWith("tls")) setCertOpen(true);
     setTransport(value.startsWith("tcp") ? "tcp" : "xhttp");
     setCertificate(
       value.endsWith("reality")
@@ -204,7 +242,7 @@ export function LineEditor({
           throw new Error("请输入有效的本机 IP、域名或完整的 HTTP/HTTPS 地址。");
         if (batchError) throw new Error(batchError);
         const tlsMode = certificate === "manual" ? "manual" : "auto";
-        if ((usesTls ? tlsMode === "auto" : tls === "auto") && !domain)
+        if ((batch ? usesTls && tlsMode === "auto" : tls === "auto") && !domain)
           throw new Error(
             "自动申请证书需要解析到本机的域名；使用 IP 地址请改选「手动粘贴 PEM 证书」。",
           );
@@ -220,7 +258,6 @@ export function LineEditor({
         const changedProtocol = line && line.access.protocol !== protocol;
         const uuid = usesUuid ? field(data, "uuid") : "";
         const credential = uuid ? { uuid } : {};
-        const tlsDomain = domain ? address : line?.access.tls.domain || "";
         const payload = {
           pending_import_id: pendingImport?.id,
           id: line?.id,
@@ -429,8 +466,10 @@ export function LineEditor({
                           e.target.checked &&
                           value.endsWith("tls") &&
                           certificate === "off"
-                        )
+                        ) {
                           setCertificate(domain ? "auto" : "manual");
+                          setCertOpen(true);
+                        }
                       }
                     }}
                   />
@@ -485,13 +524,13 @@ export function LineEditor({
       >
         <Input
           value={host}
-          onChange={(e) => setHost(e.target.value)}
+          onChange={(e) => changeHost(e.target.value)}
           onBlur={() => setHost(address)}
           onPaste={(e) => {
             const text = e.clipboardData.getData("text");
             if (/^https?:\/\//i.test(text.trim())) {
               e.preventDefault();
-              setHost(connectionHost(text));
+              changeHost(connectionHost(text));
               setButtonChanges(true);
             }
           }}
@@ -502,7 +541,7 @@ export function LineEditor({
 
       <details className="details">
         <summary>
-          {usesReality ? "监听端口 · REALITY 默认 443" : "监听端口 · 自动分配"}
+          {shared ? "监听端口 · 统一 443" : !batch && port ? `监听端口 · ${port}` : usesReality ? "监听端口 · REALITY 默认 443" : "监听端口 · 自动分配"}
         </summary>
         <div className="mt-3.5 space-y-3.5">
           {protocol === "vless" && (
@@ -539,7 +578,8 @@ export function LineEditor({
                 type="number"
                 min={1}
                 max={65535}
-                defaultValue={line?.hops[0]?.port}
+                value={port}
+                onChange={(e) => setPort(e.target.value)}
                 placeholder={usesReality ? "443" : "自动分配"}
               />
             </Field>
@@ -747,7 +787,7 @@ export function LineEditor({
       )}
 
       {showTls && (protocol !== "vless" || usesTls) && (
-        <details className="details" open={protocol === "vless" || undefined}>
+        <details className="details" open={certOpen} onToggle={(e) => setCertOpen(e.currentTarget.open)}>
           <summary>
             {protocol === "vless"
               ? "TLS 证书设置"
@@ -786,6 +826,11 @@ export function LineEditor({
                 )}
               </select>
             </Field>
+            {tls === "manual" && !domain && (
+              <Field label="证书域名（SNI）">
+                <Input value={manualDomain} onChange={(e) => setManualDomain(e.target.value)} />
+              </Field>
+            )}
             {tls === "manual" && (
               <div className="grid gap-3.5 sm:grid-cols-2">
                 <Field label="证书 PEM">

@@ -550,7 +550,13 @@ impl ServiceMigration {
                     text.contains(OWNER) || text.contains("# chain-ingress managed v1"),
                     "统一入口 path 归属不符"
                 );
-                result.push(manager, "agent", path, text.clone(), text)?;
+                let default = format!("PathChanged={}", manager.path("/var/lib/chain-agent/ingress-request.json").display());
+                let request = super::ingress::request_path(manager)?.display().to_string().replace('%', "%%");
+                let configured = format!("PathChanged={request}");
+                let after = text.split('\n')
+                    .map(|line| if line == default { configured.as_str() } else { line })
+                    .collect::<Vec<_>>().join("\n");
+                result.push(manager, "agent", path, text, after)?;
             }
         }
         Ok(result)
@@ -612,37 +618,42 @@ impl ServiceMigration {
         Ok(())
     }
     pub fn request(&self, manager: &Manager) -> Result<Option<Value>> {
-        if !self.ingress
-            || !manager.live()
-            || !manager.path("/var/lib/chain-agent/active.json").exists()
-        {
+        if !self.ingress || !manager.live() {
             return Ok(None);
         }
-        let path = manager.path("/var/lib/chain-agent/ingress-request.json");
-        Ok(Some(if path.exists() {
-            serde_json::from_slice::<Value>(&fs::read(path)?)?["id"].clone()
-        } else {
-            Value::Null
-        }))
-    }
-    pub fn applied(&self, manager: &Manager, old: Option<Value>) -> Result<()> {
-        if let Some(old) = old {
-            let request: Value = serde_json::from_slice(&fs::read(
-                manager.path("/var/lib/chain-agent/ingress-request.json"),
-            )?)?;
-            let status: Value = serde_json::from_slice(&fs::read(
-                manager.path("/var/lib/chain-ingress/status.json"),
-            )?)?;
-            ensure!(
-                request["id"].is_string()
-                    && request["id"] != old
-                    && status["id"] == request["id"]
-                    && status["applied"] == true,
-                "升级后统一入口新请求未应用：{}",
-                status["error"].as_str().unwrap_or("状态未更新")
-            );
+        let path = super::ingress::request_path(manager)?;
+        if !path.with_file_name("active.json").try_exists()? {
+            return Ok(None);
         }
-        Ok(())
+        Ok(Some(Self::ingress_record(&path)?["id"].clone()))
+    }
+    fn ingress_record(path: &Path) -> Result<Value> {
+        match fs::read(path) {
+            Ok(bytes) => serde_json::from_slice(&bytes)
+                .with_context(|| format!("统一入口记录格式无效：{}", path.display())),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(Value::Null),
+            Err(e) => Err(e).with_context(|| format!("读取统一入口记录失败：{}", path.display())),
+        }
+    }
+    pub async fn applied(&self, manager: &Manager, old: Option<Value>) -> Result<()> {
+        let Some(old) = old else { return Ok(()) };
+        let path = super::ingress::request_path(manager)?;
+        let status_path = manager.path("/var/lib/chain-ingress/status.json");
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+        loop {
+            let request = Self::ingress_record(&path)?;
+            let status = Self::ingress_record(&status_path)?;
+            if request["id"].is_string() && request["id"] != old && status["id"] == request["id"] {
+                match status["applied"].as_bool() {
+                    Some(true) => return Ok(()),
+                    Some(false) => anyhow::bail!("统一入口新请求应用失败：{}", status["error"].as_str().context("失败回执缺少错误原因")?),
+                    None => anyhow::bail!("统一入口新请求回执缺少 applied 布尔值"),
+                }
+            }
+            let now = tokio::time::Instant::now();
+            ensure!(now < deadline, "等待统一入口新回执超时，原请求 {old}，当前请求 {}，回执 {}", request["id"], status["id"]);
+            tokio::time::sleep_until(deadline.min(now + Duration::from_millis(200))).await;
+        }
     }
 }
 
@@ -809,7 +820,7 @@ pub async fn finish_update(manager: &Manager) -> Result<()> {
     let _lock = manager.lock()?;
     handoff(manager)?;
     maintenance(manager).await?;
-    manager.prune_locked().await
+    manager.prune_if_idle_locked().await
 }
 
 pub async fn maintenance(manager: &Manager) -> Result<()> {
@@ -1083,6 +1094,43 @@ pub async fn local_agent(manager: &Manager, source: &Path, host: &str, target: &
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn ingress_acceptance_waits_for_the_new_request_and_its_own_status() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let manager = open(root.path())?;
+        let data = root.path().join("custom-agent");
+        fs::create_dir(&data)?;
+        let env = manager.path("/etc/chain-agent/agent.env");
+        fs::create_dir_all(env.parent().unwrap())?;
+        fs::write(env, format!("CHAIN_AGENT_DIR={}\n", data.display()))?;
+        let status = manager.path("/var/lib/chain-ingress/status.json");
+        fs::create_dir_all(status.parent().unwrap())?;
+        let request = data.join("ingress-request.json");
+        let services = ServiceMigration { files: vec![], ingress: true };
+        for applied in [true, false] {
+            fs::write(&request, r#"{"id":"old"}"#)?;
+            fs::write(&status, r#"{"id":"old","applied":false,"error":"stale"}"#)?;
+            let update = async {
+                tokio::time::sleep(Duration::from_secs(6)).await;
+                fs::write(&request, r#"{"id":"new"}"#)?;
+                tokio::time::sleep(Duration::from_millis(600)).await;
+                fs::write(&status, json!({"id":"new","applied":applied,"error":"nginx validation"}).to_string())
+            };
+            let started = tokio::time::Instant::now();
+            let (result, written) = tokio::join!(services.applied(&manager, Some(json!("old"))), update);
+            written?;
+            assert!(started.elapsed() < Duration::from_secs(7));
+            if applied { result?; } else { assert!(result.unwrap_err().to_string().contains("nginx validation")); }
+        }
+        fs::remove_file(&request)?;
+        fs::remove_file(&status)?;
+        let started = tokio::time::Instant::now();
+        let err = services.applied(&manager, Some(json!("new"))).await.unwrap_err();
+        assert!(err.to_string().contains("超时"));
+        assert_eq!(started.elapsed(), Duration::from_secs(20));
+        Ok(())
+    }
 
     #[cfg(target_os = "linux")]
     #[test]

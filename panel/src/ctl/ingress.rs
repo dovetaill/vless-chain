@@ -123,6 +123,12 @@ fn directory(m: &Manager) -> PathBuf {
 fn config(m: &Manager) -> PathBuf {
     m.path("/etc/chain-ingress")
 }
+pub(super) fn request_path(m: &Manager) -> Result<PathBuf> {
+    let env = m.environment("agent")?;
+    let dir = env.get("CHAIN_AGENT_DIR").map(PathBuf::from)
+        .unwrap_or_else(|| m.path("/var/lib/chain-agent"));
+    Ok(dir.join("ingress-request.json"))
+}
 fn state(m: &Manager) -> Result<Value> {
     let p = directory(m).join("state.json");
     ordinary(&p)?;
@@ -208,8 +214,7 @@ async fn units(m: &Manager) -> Result<()> {
                 m.path("/etc/systemd/system/chain-ingress.path"),
                 format!(
                     "{OWNER}\n[Path]\nPathChanged={}\nUnit=chain-ingress.service\n[Install]\nWantedBy=multi-user.target\n",
-                    m.path("/var/lib/chain-agent/ingress-request.json")
-                        .display()
+                    request_path(m)?.display().to_string().replace('%', "%%")
                 ),
                 0o644,
             ),
@@ -464,7 +469,7 @@ async fn apply(m: &Manager) -> Result<()> {
     let s = state(m)?;
     let mut id = String::new();
     let result: Result<()> = async {
-        let path = m.path("/var/lib/chain-agent/ingress-request.json");
+        let path = request_path(m)?;
         ordinary(&path)?;
         let file = fs::OpenOptions::new()
             .read(true)
@@ -484,10 +489,17 @@ async fn apply(m: &Manager) -> Result<()> {
         let text = routes(&request["routes"], &s["blocked"])?;
         let target = config(m).join("routes.conf");
         let old = fs::read_to_string(&target)?;
+        if old == text {
+            if m.service_active("nginx").await? {
+                nginx::validate(m).await?;
+                return Ok(());
+            }
+            return nginx::reload(m).await;
+        }
         write_existing(&target, &old, &text)?;
         if let Err(e) = nginx::reload(m).await {
             write_existing(&target, &text, &old)?;
-            let _ = nginx::reload(m).await;
+            nginx::reload(m).await.with_context(|| format!("应用路由失败（{e:#}），恢复原路由后重载失败"))?;
             return Err(e);
         }
         Ok(())
@@ -592,8 +604,8 @@ async fn disable(m: &Manager) -> Result<()> {
 }
 pub async fn watch(m: &Manager) -> Result<()> {
     let mut previous = String::new();
+    let p = request_path(m)?;
     loop {
-        let p = m.path("/var/lib/chain-agent/ingress-request.json");
         if p.exists() {
             match super::package::digest(&p) {
                 Ok(digest) if digest != previous => match operate(m, "apply").await {

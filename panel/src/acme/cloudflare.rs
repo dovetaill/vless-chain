@@ -8,34 +8,34 @@ pub(super) struct Challenges {
     base: String,
     records: Vec<(String, String)>,
 }
+pub fn token(path: &Path) -> Result<String> {
+    use std::{io::Read, os::unix::fs::OpenOptionsExt};
+    let mut file = fs::File::options().read(true).custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK).open(path)?;
+    let metadata = file.metadata()?;
+    ensure!(metadata.is_file() && metadata.mode() & 0o077 == 0, "Cloudflare 凭据必须仅属主可读");
+    let mut body = String::new();
+    file.read_to_string(&mut body)?;
+    let raw = body.lines().map(|line| line.split('#').next().unwrap().trim())
+        .filter_map(|line| line.split_once('=')).find(|(k, _)| k.trim() == "dns_cloudflare_api_token")
+        .map(|(_, value)| value.trim()).context("缺少 Cloudflare API token")?;
+    let value = match raw.as_bytes().first() {
+        Some(b'\'' | b'"') => raw[1..].strip_suffix(&raw[..1]).context("Cloudflare 凭据引号未闭合")?,
+        _ => raw,
+    };
+    ensure!(!value.is_empty() && value.bytes().all(|c| c.is_ascii_alphanumeric() || b"_-".contains(&c)), "Cloudflare API token 格式无效");
+    Ok(value.into())
+}
+
 impl Challenges {
     pub fn new(path: &Path) -> Result<Self> {
-        let metadata = fs::metadata(path)?;
-        ensure!(
-            metadata.is_file() && metadata.mode() & 0o077 == 0,
-            "Cloudflare 凭据必须仅属主可读"
-        );
-        let body = fs::read_to_string(path)?;
-        let token = body
-            .lines()
-            .filter_map(|l| l.split_once('='))
-            .find(|(k, _)| k.trim() == "dns_cloudflare_api_token")
-            .map(|(_, v)| v.trim())
-            .context("缺少 Cloudflare API token")?;
-        ensure!(
-            !token.is_empty()
-                && token
-                    .bytes()
-                    .all(|c| c.is_ascii_alphanumeric() || b"_-".contains(&c)),
-            "Cloudflare API token 格式无效"
-        );
+        let token = token(path)?;
         Ok(Self {
             client: reqwest::Client::builder()
                 .https_only(true)
                 .redirect(reqwest::redirect::Policy::none())
                 .timeout(Duration::from_secs(12))
                 .build()?,
-            token: token.into(),
+            token,
             base: "https://api.cloudflare.com/client/v4".into(),
             records: vec![],
         })
@@ -65,7 +65,7 @@ impl Challenges {
         let bytes = response.bytes().await?;
         ensure!(bytes.len() <= 1024 * 1024, "Cloudflare 响应过大");
         let value: Value = serde_json::from_slice(&bytes)
-            .unwrap_or_else(|_| json!({"success": false}));
+            .with_context(|| format!("Cloudflare 返回无效 JSON（HTTP {status}）"))?;
         let detail: Vec<String> = value["errors"]
             .as_array()
             .into_iter()
@@ -223,6 +223,17 @@ mod tests {
             Json(json!({"success":true,"result":{"id":id}})),
         )
     }
+    #[test]
+    fn batch5_credentials_support_comments_and_matching_quotes() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        for value in ["bare_token", "'bare_token'", "\"bare_token\""] {
+            fs::write(file.path(), format!(" # dns_cloudflare_api_token = ignored\ndns_cloudflare_api_token = {value} # saved token\n")).unwrap();
+            assert_eq!(token(file.path()).unwrap(), "bare_token");
+        }
+        fs::write(file.path(), "dns_cloudflare_api_token = 'unfinished").unwrap();
+        assert!(token(file.path()).is_err());
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn creates_exact_txt_and_cleans_on_success_and_cancellation() {
         let root = tempfile::tempdir().unwrap();

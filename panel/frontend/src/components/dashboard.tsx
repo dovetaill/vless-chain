@@ -1,3 +1,4 @@
+import { SystemResources, bytes, Empty, InfoTip, Status } from "./shared";
 import { Activity, AlertTriangle, Database, Waypoints } from "lucide-react";
 import type { Line, PanelState } from "../types";
 import {
@@ -8,8 +9,6 @@ import {
   CardTable,
   CardTitle,
 } from "./ui/card";
-import { Progress } from "./ui/progress";
-import { bytes, Empty, InfoTip, Status } from "./shared";
 import { TrafficChart } from "./traffic-chart";
 import {
   RentalDates,
@@ -134,17 +133,6 @@ export function Dashboard({
                 const fresh =
                   node.online &&
                   Boolean(system.sampled_at && state.time - system.sampled_at <= 30);
-                const cpuPct =
-                  fresh && system.cpu_percent != null ? Math.min(100, system.cpu_percent) : null;
-                const memPct =
-                  fresh && system.memory_used != null && system.memory_total
-                    ? Math.min(100, (system.memory_used / system.memory_total) * 100)
-                    : null;
-                const diskPct =
-                  fresh && system.disk_used != null && system.disk_total
-                    ? Math.min(100, (system.disk_used / system.disk_total) * 100)
-                    : null;
-
                 return (
                   <section
                     key={node.id}
@@ -165,41 +153,7 @@ export function Dashboard({
                       </Status>
                     </div>
 
-                    <dl className="grid grid-cols-1 gap-3 text-xs sm:grid-cols-3">
-                      <div className="space-y-1.5 rounded-lg border border-border/70 bg-card p-3">
-                        <div className="flex items-center justify-between">
-                          <dt className="text-muted-foreground">CPU</dt>
-                          <dd className="font-semibold tabular-nums text-foreground">
-                            {fresh && system.cpu_percent != null
-                              ? `${system.cpu_percent.toFixed(1)}%`
-                              : "—"}
-                          </dd>
-                        </div>
-                        <Progress aria-label="CPU" value={cpuPct} />
-                      </div>
-                      <div className="space-y-1.5 rounded-lg border border-border/70 bg-card p-3">
-                        <div className="flex items-center justify-between gap-1">
-                          <dt className="text-muted-foreground">内存</dt>
-                          <dd className="truncate font-semibold tabular-nums text-foreground">
-                            {fresh && system.memory_used != null && system.memory_total
-                              ? `${bytes(system.memory_used)} / ${bytes(system.memory_total)}`
-                              : "—"}
-                          </dd>
-                        </div>
-                        <Progress aria-label="内存" value={memPct} />
-                      </div>
-                      <div className="space-y-1.5 rounded-lg border border-border/70 bg-card p-3">
-                        <div className="flex items-center justify-between gap-1">
-                          <dt className="text-muted-foreground">系统磁盘</dt>
-                          <dd className="truncate font-semibold tabular-nums text-foreground">
-                            {fresh && system.disk_used != null && system.disk_total
-                              ? `${bytes(system.disk_used)} / ${bytes(system.disk_total)}`
-                              : "—"}
-                          </dd>
-                        </div>
-                        <Progress aria-label="系统磁盘" value={diskPct} />
-                      </div>
-                    </dl>
+                    <SystemResources system={system} fresh={fresh} />
 
                     <dl className="grid gap-3 border-t border-border pt-3 text-xs sm:grid-cols-2">
                       <div>

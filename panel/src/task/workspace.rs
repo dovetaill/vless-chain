@@ -30,7 +30,7 @@ pub fn files(root: &Path) -> Result<Vec<PathBuf>> {
     Ok(result)
 }
 
-pub fn copy_tree(source: &Path, destination: &Path) -> Result<()> {
+pub fn copy_tree(source: &Path, destination: &Path, skip_dirs: &[&str]) -> Result<()> {
     fs::create_dir_all(destination)?;
     for item in fs::read_dir(source)? {
         let item = item?;
@@ -52,7 +52,9 @@ pub fn copy_tree(source: &Path, destination: &Path) -> Result<()> {
         let kind = item.file_type()?;
         ensure!(kind.is_dir() || kind.is_file(), "源码含链接或特殊文件");
         if kind.is_dir() {
-            copy_tree(&item.path(), &destination.join(name))?;
+            if !skip_dirs.iter().any(|dir| name == *dir) {
+                copy_tree(&item.path(), &destination.join(name), &[])?;
+            }
         } else {
             fs::copy(item.path(), destination.join(name))?;
         }

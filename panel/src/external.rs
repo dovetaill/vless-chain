@@ -7,6 +7,14 @@ use serde_json::{Value, json};
 use url::Url;
 mod native;
 
+pub fn is_share_link(input: &str) -> bool {
+    const PREFIXES: &[&str] = &[
+        "vless://", "vmess://", "hysteria2://", "hy2://", "tuic://", "ss://",
+        "trojan://", "http://", "https://", "socks://", "socks5://", "mihomo://",
+    ];
+    PREFIXES.iter().any(|prefix| input.starts_with(prefix))
+}
+
 fn text<'a>(node: &'a Value, key: &str, fallback: &'a str) -> Result<&'a str> {
     match node.get(key) {
         None | Some(Value::Null) => Ok(fallback),
@@ -26,34 +34,15 @@ pub fn import(input: &str) -> Result<(String, String)> {
     let input = input.trim();
     if input.starts_with("mihomo://") {
         let node = native::decode(input)?;
-        return Ok((native::encode(&node)?, text(&node,"name",text(&node,"server","代理")?)?.into()));
+        return native::stored(&node);
     }
     if let Some(node) = native::share_node(input)? {
-        return Ok((native::encode(&node)?,text(&node,"name",text(&node,"server","代理")?)?.into()));
+        return native::stored(&node);
     }
-    if [
-        "vless://",
-        "vmess://",
-        "hysteria2://",
-        "hy2://",
-        "tuic://",
-        "ss://",
-        "trojan://",
-        "http://",
-        "https://",
-        "socks://",
-        "socks5://",
-    ]
-    .iter()
-    .any(|p| input.starts_with(p))
-    {
+    if is_share_link(input) {
         external_outbound(input, "check")?;
-        if input.starts_with("vmess://") {
-            let encoded = input.trim_start_matches("vmess://").trim_end_matches('=');
-            let bytes = base64::engine::general_purpose::STANDARD_NO_PAD
-                .decode(encoded)
-                .or_else(|_| URL_SAFE_NO_PAD.decode(encoded))?;
-            let data: Value = serde_json::from_slice(&bytes)?;
+        if let Some(encoded) = input.strip_prefix("vmess://") {
+            let data: Value = serde_json::from_str(&crate::access::b64(encoded)?)?;
             return Ok((input.into(), data["ps"].as_str().unwrap_or_default().into()));
         }
         let url = Url::parse(input)?;
@@ -71,6 +60,7 @@ pub fn import(input: &str) -> Result<(String, String)> {
         ensure!(nodes.len() == 1, "一次导入一个代理，请粘贴单个 Mihomo 节点");
         node = nodes.remove(0);
     }
+    native::normalize(&mut node)?;
     let fields = node.as_object().context("Mihomo 节点必须是对象")?;
     let kind = text(&node, "type", "")?;
     ensure!(
@@ -82,15 +72,14 @@ pub fn import(input: &str) -> Result<(String, String)> {
         "不支持此代理协议"
     );
     // Preserve the complete Mihomo node so plugin and transport fields reach the sidecar intact.
-    if matches!(kind, "ssr" | "snell" | "wireguard" | "shadowquic" | "anytls" | "hysteria") {
-        return Ok((native::encode(&node)?, text(&node, "name", text(&node,"server","代理")?)?.into()));
-    }
-    if node.get("plugin").is_some() || node.get("plugin-opts").is_some()
+    if matches!(kind, "ssr" | "snell" | "wireguard" | "shadowquic" | "anytls" | "hysteria")
+        || node.get("plugin").is_some() || node.get("plugin-opts").is_some()
         || matches!(text(&node,"network","tcp")?, "ws" | "grpc" | "h2" | "http")
         || kind == "hysteria2" && fields.keys().any(|k| ["obfs","ports","hop-interval","up","down","udp-mtu","handshake-timeout"].contains(&k.as_str()))
         || kind == "socks5" && flag(&node,"tls",false)?
         || matches!(kind, "vless" | "vmess" | "trojan") && flag(&node, "skip-cert-verify", false)? {
-        return Ok((native::encode(&node)?,text(&node,"name",text(&node,"server","代理")?)?.into()));
+        native::validate(&node)?;
+        return native::stored(&node);
     }
     // Reject unsupported settings instead of silently changing how the proxy connects.
     let common = ["name", "type", "server", "port", "udp", "tfo", "ip-version"];
@@ -101,7 +90,6 @@ pub fn import(input: &str) -> Result<(String, String)> {
             "flow",
             "network",
             "servername",
-            "sni",
             "client-fingerprint",
             "skip-cert-verify",
             "reality-opts",
@@ -115,7 +103,6 @@ pub fn import(input: &str) -> Result<(String, String)> {
             "network",
             "tls",
             "sni",
-            "servername",
             "client-fingerprint",
             "skip-cert-verify",
             "alpn",
@@ -245,7 +232,7 @@ pub fn import(input: &str) -> Result<(String, String)> {
     }
     if tls {
         url.query_pairs_mut()
-            .append_pair("sni", text(&node, "servername", text(&node, "sni", host)?)?)
+            .append_pair("sni", text(&node, native::sni_field(kind), host)?)
             .append_pair(
                 "allowInsecure",
                 if flag(&node, "skip-cert-verify", false)? {
@@ -283,7 +270,7 @@ pub fn import(input: &str) -> Result<(String, String)> {
             .keys()
         {
             ensure!(
-                ["public-key", "short-id", "mldsa65-verify"].contains(&key.as_str()),
+                ["public-key", "short-id", "mldsa65-verify", "spider-x"].contains(&key.as_str()),
                 "暂不能转换 reality-opts 参数：{key}"
             );
         }
@@ -291,6 +278,9 @@ pub fn import(input: &str) -> Result<(String, String)> {
             .append_pair("pbk", text(reality, "public-key", "")?)
             .append_pair("sid", text(reality, "short-id", "")?)
             .append_pair("pqv", text(reality, "mldsa65-verify", "")?);
+        if reality.get("spider-x").is_some() {
+            url.query_pairs_mut().append_pair("spx", text(reality, "spider-x", "")?);
+        }
     }
     if let Some(xhttp) = node.get("xhttp-opts") {
         for key in xhttp.as_object().context("xhttp-opts 必须是对象")?.keys() {
@@ -414,11 +404,7 @@ pub fn mihomo(link: &str, name: &str) -> Result<Value> {
         } else {
             &stream["tlsSettings"]
         };
-        node[if matches!(protocol, "vless" | "vmess") {
-            "servername"
-        } else {
-            "sni"
-        }] = settings["serverName"].clone();
+        node[native::sni_field(protocol)] = settings["serverName"].clone();
         if let Some(fp) = settings.get("fingerprint") {
             node["client-fingerprint"] = fp.clone();
         }
@@ -435,10 +421,13 @@ pub fn mihomo(link: &str, name: &str) -> Result<Value> {
             if let Some(pqv) = settings.get("mldsa65Verify") {
                 node["reality-opts"]["mldsa65-verify"] = pqv.clone();
             }
+            if q.contains_key("spx") {
+                node["reality-opts"]["spider-x"] = settings["spiderX"].clone();
+            }
         }
     }
     if let Some(xhttp) = stream.get("xhttpSettings") {
-        node["xhttp-opts"] = xhttp.clone();
+        node["xhttp-opts"] = json!({"path":xhttp["path"],"host":xhttp["host"],"mode":xhttp["mode"]});
     }
     for key in ["tfo", "udp"] {
         if let Some(value) = q.get(key) {
@@ -451,6 +440,65 @@ pub fn mihomo(link: &str, name: &str) -> Result<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn clash_aliases_are_normalized_for_yaml_links_and_stored_nodes() {
+        let uuid = "00000000-0000-4000-8000-000000000001";
+        let node = json!({"name":"alias","type":"trojan","server":"proxy.example","port":443,"password":"test",
+            "servername":"cover.example","tls":true,"network":"ws","ws-opts":{"early-data":512}});
+        let encoded = format!("mihomo://{}", URL_SAFE_NO_PAD.encode(node.to_string()));
+        for input in [node.to_string(), encoded] {
+            let (stored, name) = import(&input).unwrap();
+            let exported = mihomo(&stored, &name).unwrap();
+            assert_eq!(exported["sni"], "cover.example");
+            assert_eq!(exported["ws-opts"]["max-early-data"], 512);
+            assert!(exported.get("servername").is_none() && exported.get("tls").is_none());
+        }
+        let mut conflicting = node.clone();
+        conflicting["sni"] = json!("other.example");
+        assert!(import(&conflicting.to_string()).is_err());
+        conflicting = node;
+        conflicting["tls"] = json!(false);
+        assert!(import(&conflicting.to_string()).is_err());
+        for network in ["ws", "tcp"] {
+            let input = json!({"name":"v","type":"vless","server":"proxy.example","port":443,"tls":true,"uuid":uuid,
+                "sni":"cover.example","network":network,"reality-opts":{"public-key":"public","short-id":"01","spider-x":"/crawl"}});
+            let (link, name) = import(&input.to_string()).unwrap();
+            let node = mihomo(&link, &name).unwrap();
+            assert_eq!(node["servername"], "cover.example");
+            assert_eq!(node["reality-opts"]["spider-x"], "/crawl");
+        }
+        let ws = format!("vless://{uuid}@proxy.example:443?security=tls&type=ws&ed=512&eh=Sec-WebSocket-Protocol");
+        let (link, _) = import(&ws).unwrap();
+        let ws_opts = &mihomo(&link, "ws").unwrap()["ws-opts"];
+        assert_eq!(ws_opts["max-early-data"], 512);
+        assert_eq!(ws_opts["early-data-header-name"], "Sec-WebSocket-Protocol");
+        assert!(import(&ws.replace("ed=512", "ed=invalid")).is_err());
+        let xhttp = format!("vless://{uuid}@proxy.example:443?security=tls&type=xhttp&path=/rpc&extra=%7B%22scMaxEachPostBytes%22%3A1234%7D");
+        assert_eq!(external_outbound(&xhttp, "x").unwrap()["streamSettings"]["xhttpSettings"]["extra"]["scMaxEachPostBytes"], 1234);
+        assert_eq!(mihomo(&xhttp, "x").unwrap()["xhttp-opts"], json!({"path":"/rpc","host":"","mode":"auto"}));
+    }
+
+    #[test]
+    fn wireguard_peer_endpoints_and_whole_ss_link_queries() {
+        let key = "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=";
+        let mut wg = json!({"type":"wireguard","ip":"10.0.0.2","private-key":key,
+            "peers":[{"server":"peer.example","port":51820,"public-key":key,"allowed-ips":["0.0.0.0/0"]}]});
+        assert!(import(&wg.to_string()).is_ok());
+        for peers in [json!([]), json!([{}]), json!([{"server":"","port":1}]),
+            json!([{"server":"peer.example","port":0}]), json!([{"server":"peer.example","port":65536}])] {
+            wg["peers"] = peers;
+            assert!(import(&wg.to_string()).is_err());
+        }
+        let payload = URL_SAFE_NO_PAD.encode("aes-128-gcm:test@proxy.example:8388");
+        let link = format!("ss://{payload}?tfo=true&udp=false#whole");
+        assert_eq!(import(&link).unwrap().1, "whole");
+        let node = mihomo(&link, "whole").unwrap();
+        assert_eq!(node["password"], "test");
+        assert_eq!(node["udp"], false);
+        assert_eq!(external_outbound(&link, "ss").unwrap()["streamSettings"]["sockopt"]["tcpFastOpen"], true);
+        assert!(import(&link.replace("udp=false", "udp=invalid")).is_err());
+    }
+
     #[test]
     fn mihomo_vless_import_and_export_preserve_connection_settings() {
         let input = "- {name: landing-a, server: a.example.com, port: 8443, type: vless, uuid: 00000000-0000-4000-8000-000000000001, tls: true, tfo: false, flow: xtls-rprx-vision, skip-cert-verify: false, servername: a.example.com, client-fingerprint: chrome, network: tcp}";

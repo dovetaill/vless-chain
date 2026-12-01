@@ -20,6 +20,8 @@ struct Args {
     local_target: String,
     domain: Option<String>,
     purge: bool,
+    archive: Option<PathBuf>,
+    all: bool,
 }
 
 impl Args {
@@ -40,6 +42,8 @@ impl Args {
             local_target: String::new(),
             domain: None,
             purge: false,
+            archive: None,
+            all: false,
         };
         let mut words = arguments.into_iter();
         let mut action = false;
@@ -91,6 +95,9 @@ impl Args {
                     args.local_target = words.next().context("--local-target 缺少地址")?
                 }
                 "--domain" => args.domain = Some(words.next().context("--domain 缺少域名")?),
+                "--dns-cloudflare" => args.install.dns_cloudflare = Some(words.next().context("--dns-cloudflare 缺少凭据文件")?.into()),
+                "--archive" => args.archive = Some(words.next().context("--archive 缺少归档路径")?.into()),
+                "--all" => args.all = true,
                 "--follow" | "-f" => args.follow = true,
                 "--log-source" => {
                     args.log_source = words.next().context("--log-source 缺少日志来源")?
@@ -146,6 +153,8 @@ impl Args {
                     | "sync-time"
                     | "logs"
                     | "backup"
+                    | "restore"
+                    | "doctor"
                     | "reset-auth"
             ),
             "不支持的命令，请运行 chainctl help"
@@ -154,6 +163,11 @@ impl Args {
             !args.latest_xray || args.action == "update",
             "--xray-channel latest 仅用于主动 update"
         );
+        ensure!(!args.all || args.action == "backup" && args.component.is_none(), "--all 仅用于全量备份");
+        ensure!(args.archive.is_none() || args.action == "restore", "--archive 仅用于恢复备份");
+        ensure!(args.action != "restore" || args.archive.is_some() && args.component.is_none(),
+            "restore 需要 --archive，并按归档中的组件恢复，不支持 --component");
+        ensure!(args.install.dns_cloudflare.is_none() || matches!(args.action.as_str(), "install" | "setup") && args.component.as_deref() != Some("agent"), "--dns-cloudflare 仅用于面板安装");
         if let Some(domain) = args.domain.as_deref() {
             args.domain = Some(ctl::nginx::domain(domain)?);
         }
@@ -171,6 +185,38 @@ impl Args {
         }
         Ok(args)
     }
+
+    fn panel_access(&mut self, live: bool, installed: bool, existing: &std::collections::BTreeMap<String, String>) -> Result<()> {
+        if self.install.listen.is_none() {
+            self.install.listen = existing.get("CHAIN_LISTEN").cloned();
+        }
+        if installed && self.install.public_url.is_none() {
+            self.install.public_url = existing.get("CHAIN_PUBLIC_URL").cloned();
+        }
+        if self.install.secure_cookie.is_none() {
+            self.install.secure_cookie = if installed {
+                existing.get("CHAIN_SECURE_COOKIE").cloned()
+            } else {
+                // The component installer also merges retained environment values.
+                Some("0".into())
+            };
+        }
+        if live && self.domain.is_none() && self.install.public_url.is_none() && !self.install.allow_http {
+            ensure!(!self.non_interactive,
+                "必须明确指定 --domain 域名（自动配置 HTTPS 443），或显式指定 --public-url / --allow-http");
+            loop {
+                let domain = ctl::lifecycle::prompt("面板域名（使用 HTTPS 443）", "")?;
+                match ctl::nginx::domain(&domain) {
+                    Ok(domain) => {
+                        self.domain = Some(domain);
+                        break;
+                    }
+                    Err(error) => eprintln!("{error}；请输入有效域名。"),
+                }
+            }
+        }
+        Ok(())
+    }
 }
 
 #[tokio::main]
@@ -182,19 +228,6 @@ async fn main() {
 }
 
 async fn run() -> Result<()> {
-    if std::env::args().nth(1).as_deref()==Some("internal-cert-obtain") {
-        let words=std::env::args().skip(2).collect::<Vec<_>>();
-        ensure!(words.len()==5,"证书内部参数无效");
-        let config=std::path::Path::new(&words[1]);
-        let changed=match words[0].as_str(){
-            "http"=>chain_panel::acme::obtain(config,&words[2],&words[3],std::path::Path::new(&words[4])).await?,
-            "cloudflare"=>chain_panel::acme::obtain_dns(config,&words[2],&words[3],std::path::Path::new(&words[4])).await?,
-            _=>bail!("证书验证方式无效"),
-        };
-        println!("{}",if changed{"renewed"}else{"reused"});
-        println!("{}",chain_panel::acme::paths(config,&words[2]).display());
-        return Ok(());
-    }
     if std::env::args().nth(1).as_deref() == Some("internal-core-worker") {
         let words = std::env::args().collect::<Vec<_>>();
         ensure!(words.len() == 3, "内部预检参数无效");
@@ -212,7 +245,7 @@ async fn run() -> Result<()> {
     }
     let mut args = Args::parse(std::env::args().skip(1))?;
     if args.action == "internal-prune" {
-        ctl::upgrade::Manager::open(&args.root)?.prune().await?;
+        ctl::upgrade::Manager::open(&args.root)?.prune_before_update().await?;
         if args.non_interactive {
             return Ok(());
         }
@@ -244,6 +277,8 @@ async fn run() -> Result<()> {
 13 同步系统时间
 14 停止服务
 15 启动服务
+16 从备份恢复
+17 运维自检
 0 退出"
         );
         args.action = match ctl::lifecycle::prompt("选择", "4")?.as_str() {
@@ -266,6 +301,11 @@ async fn run() -> Result<()> {
             "13" => "sync-time",
             "14" => "stop",
             "15" => "start",
+            "16" => {
+                args.archive = Some(ctl::lifecycle::prompt("备份归档路径", "")?.into());
+                "restore"
+            }
+            "17" => "doctor",
             _ => {
                 eprintln!("无效选择");
                 continue;
@@ -330,10 +370,10 @@ async fn dispatch_action(mut args: Args, menu: bool) -> Result<()> {
             "chainctl — Rust 原生安装与运维
 
 install / setup / update / status / start / stop / restart / access / token
-logs / backup / reset-auth / uninstall
+logs / backup [--all | --component panel|agent] / restore --archive 文件.tar.gz / doctor / reset-auth / uninstall
 --component panel|agent  --package 文件.tar.gz  --root 离线安装树
 --connection-code 接入码  --listen IP:端口  --public-url 访问地址  --panel-only
---domain 域名  --allow-http  --non-interactive
+--domain 域名  --dns-cloudflare 私有凭据文件  --allow-http  --non-interactive
 
 指定 --domain 时自动签发证书并配置 Nginx HTTPS 443；修复安装默认复用既有访问配置。
 uninstall 交互选择只删除程序或删除全部数据；非交互删除全部数据使用 --purge。
@@ -342,12 +382,24 @@ update 默认更新本机全部组件；--component panel|agent 仅更新指定�
         return Ok(());
     }
     if matches!(args.action.as_str(), "install" | "setup") {
-        let role = args.component.as_deref().unwrap_or("panel");
-        let manager = ctl::lifecycle::open(&args.root)?;
+        let component = args.component.clone();
+        let role = component.as_deref().unwrap_or("panel");
+        let root = args.root.canonicalize()?;
+        let credential = args.install.dns_cloudflare.as_deref().map(chain_panel::acme::cloudflare_token).transpose()?;
+        let existing_install = root.join("opt/chain/.chain-install.json").try_exists()?;
+        let manager = if existing_install {
+            ctl::upgrade::Manager::open(&root)?
+        } else {
+            if role == "panel" {
+                args.panel_access(root == std::path::Path::new("/"), false, &Default::default())?;
+            }
+            ctl::lifecycle::open(&root)?
+        };
         let state = manager.state()?;
         if args.action == "setup"
             && role == "panel"
             && !manager.live()
+            && credential.is_none()
             && state["roles"]["panel"]["setup_complete"] == true
             && (state["roles"]["panel"]["panel_only"] == true
                 || state["roles"]["agent"].is_object())
@@ -376,39 +428,8 @@ update 默认更新本机全部组件；--component panel|agent 仅更新指定�
             args.panel_only |= state["roles"]["panel"]["panel_only"] == true
                 || state["retained_roles"]["panel"]["panel_only"] == true;
         }
-        if role == "panel" {
-            args.install.listen = args
-                .install
-                .listen
-                .or_else(|| existing.get("CHAIN_LISTEN").cloned());
-            args.install.public_url = args
-                .install
-                .public_url
-                .or_else(|| existing.get("CHAIN_PUBLIC_URL").cloned());
-            args.install.secure_cookie = args
-                .install
-                .secure_cookie
-                .or_else(|| existing.get("CHAIN_SECURE_COOKIE").cloned());
-            if manager.live()
-                && args.domain.is_none()
-                && args.install.public_url.is_none()
-                && !args.install.allow_http
-            {
-                ensure!(
-                    !args.non_interactive,
-                    "面板安装请指定 --domain 域名（自动配置 HTTPS 443），或显式指定 --public-url / --allow-http"
-                );
-                loop {
-                    let domain = ctl::lifecycle::prompt("面板域名（使用 HTTPS 443）", "")?;
-                    match ctl::nginx::domain(&domain) {
-                        Ok(domain) => {
-                            args.domain = Some(domain);
-                            break;
-                        }
-                        Err(error) => eprintln!("{error}；请输入有效域名。"),
-                    }
-                }
-            }
+        if role == "panel" && existing_install {
+            args.panel_access(manager.live(), state["roles"]["panel"].is_object(), &existing)?;
         }
         if role == "panel" && args.install.listen.is_none() {
             let socket = std::net::TcpListener::bind("127.0.0.1:0")?;
@@ -444,6 +465,12 @@ update 默认更新本机全部组件；--component panel|agent 仅更新指定�
                 .unwrap_or_else(|_| args.domain.clone().unwrap_or_else(|| "127.0.0.1".into())),
             None => "127.0.0.1".into(),
         };
+        let credentials = temporary.path().join("cloudflare.ini");
+        if let Some(token) = credential {
+            let content = format!("dns_cloudflare_api_token = {token}\n");
+            ctl::upgrade::atomic(&credentials, content.as_bytes(), 0o600)?;
+            args.install.dns_cloudflare = Some(credentials);
+        }
         let mut https_previous = None;
         if let Some(domain) = args.domain.as_deref() {
             let listen: std::net::SocketAddr = args
@@ -453,7 +480,7 @@ update 默认更新本机全部组件；--component panel|agent 仅更新指定�
                 .context("缺少监听")?
                 .parse()?;
             if manager.live() {
-                let previous = ctl::https::activate(&manager, domain, listen.port()).await?;
+                let previous = ctl::https::activate(&manager, domain, listen.port(), args.install.dns_cloudflare.as_deref()).await?;
                 let path = ctl::nginx::site_directory(&ctl::nginx::main_path(&manager))?
                     .join("chain-panel.conf");
                 https_previous = Some((path, previous));
@@ -580,7 +607,12 @@ update 默认更新本机全部组件；--component panel|agent 仅更新指定�
     }
 
     let state = manager.state()?;
+    if args.action == "restore" {
+        return ctl::operations::restore(&manager, args.archive.as_deref().context("restore 需要 --archive 文件路径")?, args.non_interactive).await;
+    }
     let roles = manager.roles(&state, args.component.as_deref())?;
+    if args.action == "doctor" { return ctl::operations::doctor(&manager, &roles).await; }
+    if args.action == "backup" { return ctl::operations::backup_stopped(&manager, args.component.as_deref().unwrap_or("all")).await; }
     if args.action == "update" {
         manager.prune_before_update().await?;
         ctl::time::prepare(&manager).await;
@@ -616,7 +648,7 @@ update 默认更新本机全部组件；--component panel|agent 仅更新指定�
     }
     let selected = args.component.as_deref().unwrap_or("panel");
     ensure!(
-        menu && matches!(
+        args.action == "status" || menu && matches!(
             args.action.as_str(),
             "status" | "start" | "stop" | "restart"
         ) || state["roles"][selected].is_object(),
@@ -626,16 +658,15 @@ update 默认更新本机全部组件；--component panel|agent 仅更新指定�
         "logs" => {
             return ctl::operations::logs(&manager, selected, &args.log_source, args.follow).await;
         }
-        "backup" => return ctl::operations::backup_stopped(&manager, selected).await,
         "reset-auth" => {
             ensure!(selected == "panel", "登录恢复仅用于控制台");
             return ctl::operations::reset_auth(&manager, args.non_interactive).await;
         }
         _ => (),
     }
-    let _lock = manager.lock()?;
+    let _lock = if args.action == "status" { None } else { Some(manager.lock()?) };
     let mut failures = vec![];
-    for role in roles.into_iter().filter(|role| menu || args.component.is_some() || role == selected) {
+    for role in roles.into_iter().filter(|role| args.action == "status" || menu || args.component.is_some() || role == selected) {
         if args.action == "status" {
             println!(
                 "chain-{role} · {} · {}",
@@ -652,6 +683,7 @@ update 默认更新本机全部组件；--component panel|agent 仅更新指定�
             failures.push(format!("chain-{role}: {error:#}"));
         }
     }
+    if args.action == "status" { ctl::operations::status_summary(&manager, &state)?; }
     ensure!(failures.is_empty(), "{}", failures.join("；"));
     Ok(())
 }
@@ -659,6 +691,38 @@ update 默认更新本机全部组件；--component panel|agent 仅更新指定�
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn batch5_cli_accepts_backup_restore_doctor_and_dns_credentials() {
+        for args in [vec!["backup"], vec!["backup","--all"], vec!["backup","--component","agent"],
+            vec!["doctor"],vec!["restore","--archive","saved.tar.gz","--non-interactive"],
+            vec!["setup","--domain","panel.test","--dns-cloudflare","account.ini"]] {
+            Args::parse(args.into_iter().map(str::to_string)).unwrap();
+        }
+        assert!(Args::parse(["backup","--component","agent","--all"].map(str::to_string)).is_err());
+        assert!(Args::parse(["restore","--archive","all.tar.gz","--component","agent"].map(str::to_string)).is_err());
+        assert!(Args::parse(["install","--component","agent","--dns-cloudflare","token"].map(str::to_string)).is_err());
+    }
+
+    #[test]
+    fn retained_panel_requires_a_new_endpoint_before_reinstall() {
+        let old = [
+            ("CHAIN_PUBLIC_URL".into(), "https://old.test".into()),
+            ("CHAIN_SECURE_COOKIE".into(), "1".into()),
+            ("CHAIN_LISTEN".into(), "127.0.0.1:8088".into()),
+        ].into();
+        let mut args = Args::parse(["setup", "--non-interactive"].map(str::to_owned)).unwrap();
+        let mut repair = args.clone();
+        let err = args.panel_access(true, false, &old).unwrap_err();
+        assert!(err.to_string().contains("必须明确指定 --domain"));
+        assert!(args.install.public_url.is_none());
+        args.install.allow_http = true;
+        args.panel_access(true, false, &old).unwrap();
+        assert_eq!(args.install.secure_cookie.as_deref(), Some("0"));
+        assert_eq!(args.install.listen.as_deref(), Some("127.0.0.1:8088"));
+        repair.panel_access(true, true, &old).unwrap();
+        assert_eq!(repair.install.public_url.as_deref(), Some("https://old.test"));
+        assert_eq!(repair.install.secure_cookie.as_deref(), Some("1"));
+    }
     #[test]
     fn install_validates_domains_and_public_urls_without_locking_topology() {
         for words in [

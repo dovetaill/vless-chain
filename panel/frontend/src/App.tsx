@@ -1,13 +1,8 @@
-import { Resources, RulesLibrary, AutoGroups, ManualGroup, BatchImport } from "./components/sharing";
+import { ExternalNodes } from "./components/external-nodes";
+import { safeStorage, pollWhileVisible } from "./lib/utils";
+import { Resources, RulesLibrary, AutoGroups } from "./components/sharing";
 import { Diagnostics } from "./components/diagnostics";
-import {
-  useCallback,
-  useEffect,
-  useRef,
-  useState,
-  type ReactNode,
-  type FormEvent,
-} from "react";
+import { useCallback, useEffect, useRef, useState, type FormEvent } from "react";
 import {
   Activity,
   ArrowRight,
@@ -16,7 +11,6 @@ import {
   ChevronRight,
   FileText,
   Fingerprint,
-  FolderKanban,
   Gauge,
   Globe,
   Layers,
@@ -25,15 +19,12 @@ import {
   Menu,
   Moon,
   MoreHorizontal,
-  Pencil,
   Plus,
-  Search,
   Server,
   Settings,
   ShieldCheck,
   SlidersHorizontal,
   Sun,
-  Trash2,
   UserCheck,
   Users,
   Waypoints,
@@ -41,15 +32,7 @@ import {
 } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
-import {
-  Card,
-  CardContent,
-  CardHeader,
-  CardHeading,
-  CardTable,
-  CardTitle,
-  CardToolbar,
-} from "@/components/ui/card";
+import { Card, CardContent } from "@/components/ui/card";
 import { Input } from "@/components/ui/input";
 import { Switch } from "@/components/ui/switch";
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
@@ -71,7 +54,7 @@ import { api, ApiError } from "./api";
 import { LineEditor } from "./components/line-editor";
 import { AccessDialog } from "./components/access-dialog";
 import { SecuritySettings } from "./components/security-settings";
-import { Maintenance } from "./components/maintenance";
+import { Maintenance, activeMaintenanceKey } from "./components/maintenance";
 import { Dashboard } from "./components/dashboard";
 import { Customers } from "./components/customers";
 import { ProxyList } from "./components/proxy-list";
@@ -82,15 +65,13 @@ import { ProbeEditor } from "./components/probe-editor";
 import {
   Modal,
   Field,
-  Status,
   CopyButton,
-  Empty,
+  PublishPreview,
   stamp,
   field,
   errorText,
   roleNames,
 } from "./components/shared";
-import { parseExternalSummary } from "./lib/business";
 import { loginPasskey } from "./passkey";
 import { usePreferences, workspaceModes, type WorkspaceMode } from "./lib/preferences";
 import type {
@@ -119,9 +100,9 @@ const remotePanel = new URLSearchParams(location.search).get("remote");
 const visiblePages = remotePanel
   ? pages.filter((p) => ["lines", "nodes", "resources", "rules"].includes(p.id))
   : pages;
-const pageFromHash = (): Page =>
-  visiblePages.find((p) => p.id === location.hash.slice(1))?.id ||
-  (remotePanel ? "lines" : "dashboard");
+const routeAliases: Record<string, Page> = { overview: "dashboard", plans: "customers", diagnostics: "monitoring" };
+const pageFromHash = (hash: string): Page =>
+  visiblePages.find((p) => p.id === (routeAliases[hash] || hash))?.id || (remotePanel ? "lines" : "dashboard");
 
 const jobNames: Record<string, string> = {
   publishing: "正在下发配置",
@@ -131,20 +112,27 @@ const jobNames: Record<string, string> = {
   degraded: "部分节点待恢复确认",
 };
 
+type AppDialog =
+  | { kind: "diagnostics" }
+  | { kind: "share" | "rental" | "probe" | "external" | "autoGroup"; id: string }
+  | { kind: "import"; done?: (external?: External) => void }
+  | { kind: "publish"; preview: Preview; shareId?: string };
+
 export function App() {
   const { resolvedTheme, toggleTheme, mode, setMode } = usePreferences();
   const [state, setState] = useState<PanelState | null>(null);
   const [loading, setLoading] = useState(true);
-  const [connected, setConnected] = useState(true);
-  const [page, setPage] = useState<Page>(pageFromHash);
+  const [connectionError, setConnectionError] = useState("");
+  const connected = !connectionError;
+  const [route, setRoute] = useState(() => location.hash.slice(1));
+  const page = pageFromHash(route);
   const [mobile, setMobile] = useState(false);
   const [collapsed, setCollapsed] = useState(
-    () => localStorage.getItem("chain-sidebar") === "collapsed",
+    () => safeStorage.getItem("chain-sidebar") === "collapsed",
   );
-  const [externalSearch, setExternalSearch] = useState("");
-  const [modal, setModal] = useState<ReactNode>(null);
+  const [modal, setModal] = useState<AppDialog | null>(null);
   const [editor, setEditor] = useState<{
-    line?: Line;
+    lineId?: string;
     initialChain?: string[];
     pendingImport?: { id: string; name: string };
   } | null>(null);
@@ -152,43 +140,47 @@ export function App() {
   const [pendingShare, setPendingShare] = useState<string | null>(null);
   const [loginError, setLoginError] = useState("");
   const [loggingIn, setLoggingIn] = useState(false);
-  const [loginNotice, setLoginNotice] = useState("");
+  const [loginNotice, setLoginNotice] = useState<{ message: string; token?: string }>();
   const [options, setOptions] = useState({ totp: false, passkey: false });
   const [optionsError, setOptionsError] = useState("");
   const polling = useRef(false);
   const close = () => setModal(null);
 
-  const refresh = useCallback(async () => {
+  const refresh = useCallback(async (background = false) => {
     try {
       const data = await api<PanelState>("/state");
       setState(data);
-      setConnected(true);
+      setConnectionError("");
     } catch (e) {
       if (e instanceof ApiError && e.status === 401) {
+        if (!remotePanel && safeStorage.getItem(activeMaintenanceKey)) {
+          setLoginNotice((notice) => notice ?? { message: "面板已完成重启，请重新登录以继续查看原维护任务结果" });
+        }
+        setPendingShare(null);
         setState(null);
         setModal(null);
         setEditor(null);
-      } else setConnected(false);
+      } else setConnectionError(errorText(e));
+      if (!background) throw e;
     } finally {
       setLoading(false);
     }
   }, []);
 
   useEffect(() => {
-    void refresh();
-    const timer = setInterval(() => {
+    const stop = pollWhileVisible(() => {
       if (polling.current) return;
       polling.current = true;
-      void refresh().finally(() => {
+      void refresh(true).finally(() => {
         polling.current = false;
       });
     }, 3000);
     const change = () => {
-      setPage(pageFromHash());
+      setRoute(location.hash.slice(1));
     };
     window.addEventListener("hashchange", change);
     return () => {
-      clearInterval(timer);
+      stop();
       window.removeEventListener("hashchange", change);
     };
   }, [refresh]);
@@ -231,11 +223,22 @@ export function App() {
     const line = state.lines.find((item) => item.id === pendingShare);
     if (state.jobs[0]?.state === "applied" && line?.published && line.enabled) {
       setPendingShare(null);
-      setModal(<AccessDialog line={line} state={state} close={() => setModal(null)} />);
-    } else if (["rolled_back", "degraded"].includes(state.jobs[0]?.state)) {
+      setModal({ kind: "share", id: line.id });
+    } else if (line?.enabled === false || ["rolled_back", "degraded"].includes(state.jobs[0]?.state)) {
       setPendingShare(null);
     }
   }, [pendingShare, state]);
+
+  const authenticated = Boolean(state);
+  const viewerRole = state?.viewer?.role || "admin";
+  useEffect(() => {
+    if (!authenticated || remotePanel) return;
+    if (route === "diagnostics" && ["admin", "ops"].includes(viewerRole)) {
+      setModal({ kind: "diagnostics" });
+      return () => setModal((open) => open?.kind === "diagnostics" ? null : open);
+    }
+    if (route === "plans") document.getElementById("plans")?.scrollIntoView();
+  }, [route, authenticated, viewerRole]);
 
   const navigate = (next: string) => {
     location.hash = next;
@@ -250,8 +253,8 @@ export function App() {
     }
   };
 
-  const sessionEnded = (message = "") => {
-    setLoginNotice(message);
+  const sessionEnded = (token?: string) => {
+    setLoginNotice(token ? { message: `新的管理员密钥（仅本次显示）：\n${token}`, token } : undefined);
     setState(null);
     setEditor(null);
     setPendingShare(null);
@@ -264,47 +267,23 @@ export function App() {
       (n) => n !== id && !created.includes(n),
     );
     if (otherLines.length || preview.affected_legacy_configs?.length) {
-      setModal(
-        <Modal
-          title="应用这些修改"
-          description="以下同机代理在配置重载期间可能短暂重连。"
-          submit="确认并应用"
-          close={close}
-          action={async () => {
-            await api("/publish", "POST", {});
-            await refresh();
-            if (share && id) setPendingShare(id);
-            close();
-            setToast("正在下发配置，请在当前页面查看同步状态。");
-          }}
-        >
-          <div className="flex flex-wrap gap-1.5">
-            {preview.affected_lines.map((n) => (
-              <Status key={n} tone="info">
-                {n}
-              </Status>
-            ))}
-            {preview.affected_legacy_configs?.map((n) => (
-              <Status key={`legacy-${n}`} tone="warn">
-                迁移配置：{n}
-              </Status>
-            ))}
-          </div>
-          {preview.message && <p className="muted">{preview.message}</p>}
-        </Modal>,
-      );
+      setModal({ kind: "publish", preview, shareId: share ? id : undefined });
     } else {
-      await api("/publish", "POST", {});
-      await refresh();
-      if (share && id) setPendingShare(id);
-      close();
-      setToast("正在下发配置，请在当前页面查看同步状态。");
+      await publish(share ? id : undefined);
     }
+  }
+
+  async function publish(shareId?: string) {
+    await api("/publish", "POST", {});
+    await refresh();
+    setPendingShare(shareId || null);
+    close();
+    setToast("正在下发配置，请在当前页面查看同步状态。");
   }
 
   function editLine(line?: Line, initialChain?: string[]) {
     if (!state) return;
-    setEditor({ line, initialChain });
+    setEditor({ lineId: line?.id, initialChain });
   }
 
   async function ensureLocalServer(host: string): Promise<NodeInfo> {
@@ -326,58 +305,7 @@ export function App() {
   }
 
   function importExternal(done?: (external?: External) => void) {
-    setModal(
-      <Modal
-        title="导入外部代理"
-        description="支持粘贴分享链接或单条 Mihomo / Clash 节点配置。"
-        submit="导入"
-        close={() => {
-          close();
-          done?.();
-        }}
-        action={async (data) => {
-          const value = await api<External>("/externals", "POST", {
-            name: field(data, "name"),
-            url: field(data, "url"),
-          });
-          await refresh();
-          if (done) {
-            close();
-            done(value);
-            return;
-          }
-          if (data.has("group")) {
-            setModal(
-              <AutoGroups
-                state={{ ...state!, externals: [...state!.externals, value] }}
-                ids={[value.id]}
-                close={close}
-                saved={refresh}
-              />,
-            );
-            return;
-          }
-          setModal(<AccessDialog external={value} state={state!} close={close} />);
-        }}
-      >
-        <Field label="名称" hint="留空则沿用节点自带名称">
-          <Input name="name" maxLength={80} placeholder="自动识别" />
-        </Field>
-        <Field label="链接或 Mihomo 节点">
-          <textarea
-            className="textarea mono"
-            name="url"
-            rows={6}
-            placeholder={"vless://…\n或 - {name: 落地 A, type: vless, server: …}"}
-            required
-          />
-        </Field>
-        <label className="flex items-center gap-2 text-xs text-muted-foreground">
-          <input type="checkbox" name="group" />
-          导入后按相同地址自动归组
-        </label>
-      </Modal>,
-    );
+    setModal({ kind: "import", done });
   }
 
   async function login(event: FormEvent<HTMLFormElement>) {
@@ -391,7 +319,7 @@ export function App() {
         token: field(data, "token"),
         code: field(data, "code"),
       });
-      setLoginNotice("");
+      setLoginNotice(undefined);
       await refresh();
     } catch (e) {
       setLoginError(errorText(e));
@@ -444,13 +372,9 @@ export function App() {
                 {loginNotice && (
                   <div className="mb-5 space-y-3 rounded-lg border border-amber-500/30 bg-amber-500/10 p-3.5">
                     <pre className="whitespace-pre-wrap break-all text-xs leading-relaxed text-foreground">
-                      {loginNotice}
+                      {loginNotice.message}
                     </pre>
-                    <CopyButton
-                      size="sm"
-                      value={loginNotice.split("\n").at(-1) || ""}
-                      label="复制新密钥"
-                    />
+                    {loginNotice.token && <CopyButton size="sm" value={loginNotice.token} label="复制新密钥" />}
                   </div>
                 )}
                 <form onSubmit={login} className="space-y-4">
@@ -501,6 +425,7 @@ export function App() {
                         setLoggingIn(true);
                         try {
                           await loginPasskey();
+                          setLoginNotice(undefined);
                           await refresh();
                         } catch (e) {
                           setLoginError(errorText(e));
@@ -532,7 +457,7 @@ export function App() {
                 )}
                 {!connected && (
                   <p className="mt-3 text-xs text-destructive">
-                    暂时无法连接面板服务，请稍后重试。
+                    暂时无法连接面板服务，请稍后重试。{connectionError}
                   </p>
                 )}
               </CardContent>
@@ -727,7 +652,7 @@ export function App() {
         aria-label={collapsed ? "展开侧栏" : "收起侧栏"}
         onClick={() =>
           setCollapsed((old) => {
-            localStorage.setItem("chain-sidebar", old ? "expanded" : "collapsed");
+            safeStorage.setItem("chain-sidebar", old ? "expanded" : "collapsed");
             return !old;
           })
         }
@@ -741,17 +666,76 @@ export function App() {
     </>
   );
 
+  function renderDialog(current: PanelState) {
+    if (!modal) return null;
+    const line = "id" in modal ? current.lines.find((l) => l.id === modal.id) : undefined;
+    switch (modal.kind) {
+      case "share": return line && <AccessDialog line={line} state={current} saved={refresh} close={close} />;
+      case "probe": return line && <ProbeEditor line={line} state={current} saved={refresh} close={close} />;
+      case "rental": return line && <RentalEditor line={line} state={current} saved={refresh} close={close} />;
+      case "diagnostics": return <Diagnostics nodes={current.nodes} canSyncTime={admin} close={close} />;
+      case "external": {
+        const external = current.externals.find((e) => e.id === modal.id);
+        return external && <AccessDialog external={external} state={current} close={close} />;
+      }
+      case "autoGroup": return <AutoGroups state={current} ids={[modal.id]} saved={refresh} close={close} />;
+      case "publish": return (
+        <Modal title="应用这些修改" description="以下同机代理在配置重载期间可能短暂重连。"
+          submit="确认并应用" close={close} action={() => publish(modal.shareId)}>
+          <PublishPreview preview={modal.preview} />
+        </Modal>
+      );
+      case "import": {
+        const { done } = modal;
+        return (
+          <Modal
+            title="导入外部代理"
+            description="支持粘贴分享链接或单条 Mihomo / Clash 节点配置。"
+            submit="导入"
+            close={() => {
+              close();
+              done?.();
+            }}
+            action={async (data) => {
+              const value = await api<External>("/externals", "POST", {
+                name: field(data, "name"),
+                url: field(data, "url"),
+              });
+              await refresh();
+              if (done) {
+                close();
+                done(value);
+                return;
+              }
+              setModal({ kind: data.has("group") ? "autoGroup" : "external", id: value.id });
+            }}
+          >
+            <Field label="名称" hint="留空则沿用节点自带名称">
+              <Input name="name" maxLength={80} placeholder="自动识别" />
+            </Field>
+            <Field label="链接或 Mihomo 节点">
+              <textarea
+                className="textarea mono"
+                name="url"
+                rows={6}
+                placeholder={"vless://…\n或 - {name: 落地 A, type: vless, server: …}"}
+                required
+              />
+            </Field>
+            <label className="flex items-center gap-2 text-xs text-muted-foreground">
+              <input type="checkbox" name="group" />
+              导入后按相同地址自动归组
+            </label>
+          </Modal>
+        );
+      }
+    }
+  }
+
   const rawViewerName = state.viewer?.name || "管理员";
   const displayViewerName =
     rawViewerName === "内置管理员" ? "管理员" : rawViewerName;
   const showRoleSuffix = displayViewerName !== roleNames[role];
-
-  const externalQuery = externalSearch.trim().toLowerCase();
-  const filteredExternals = page === "nodes" && pageAllowed ? state.externals
-    .map(external => ({ external, ...parseExternalSummary(external.url) }))
-    .filter(({ external, protocol, target }) =>
-      `${external.name} ${protocol} ${target}`.toLowerCase().includes(externalQuery),
-    ) : [];
 
   return (
     <Dialog open={mobile} onOpenChange={setMobile}>
@@ -974,6 +958,7 @@ export function App() {
                     <Switch
                       size="sm"
                       checked={resolvedTheme === "dark"}
+                      onClick={(event) => event.stopPropagation()}
                       onCheckedChange={toggleTheme}
                     />
                   </DropdownMenuItem>
@@ -1026,13 +1011,7 @@ export function App() {
                     <Button
                       variant="outline"
                       onClick={() =>
-                        setModal(
-                          <Diagnostics
-                            nodes={state.nodes}
-                            canSyncTime={admin}
-                            close={close}
-                          />,
-                        )
+                        setModal({ kind: "diagnostics" })
                       }
                     >
                       <FileText />
@@ -1048,7 +1027,7 @@ export function App() {
                 role="alert"
                 className="mb-5 rounded-lg border border-destructive/25 bg-destructive/10 px-4 py-3 text-xs font-medium text-destructive"
               >
-                与控制台的连接暂时中断，当前展示最近一次同步的数据。
+                与控制台的连接暂时中断，当前展示最近一次同步的数据。{connectionError}
               </div>
             )}
 
@@ -1106,14 +1085,7 @@ export function App() {
                         ? (line) =>
                             line.customer_plan_id
                               ? navigate("customers")
-                              : setModal(
-                                  <RentalEditor
-                                    line={line}
-                                    state={state}
-                                    close={close}
-                                    saved={refresh}
-                                  />,
-                                )
+                              : setModal({ kind: "rental", id: line.id })
                         : undefined
                     }
                   />
@@ -1135,17 +1107,10 @@ export function App() {
                     create={() => editLine()}
                     edit={(line) => editLine(line)}
                     share={(line) =>
-                      setModal(<AccessDialog line={line} state={state} close={close} />)
+                      setModal({ kind: "share", id: line.id })
                     }
                     probe={(line) =>
-                      setModal(
-                        <ProbeEditor
-                          line={line}
-                          state={state}
-                          close={close}
-                          saved={refresh}
-                        />,
-                      )
+                      setModal({ kind: "probe", id: line.id })
                     }
                     apply={(line) => void run(() => apply(line?.id))}
                   />
@@ -1154,250 +1119,8 @@ export function App() {
                 {page === "rules" && <RulesLibrary />}
 
                 {page === "nodes" && (
-                  <Card>
-                    <CardHeader className="gap-3">
-                      <CardHeading className="flex items-center gap-2 space-y-0">
-                        <CardTitle>已导入落地节点</CardTitle>
-                        <Badge variant="secondary" appearance="light" size="sm">
-                          {filteredExternals.length} / {state.externals.length}
-                        </Badge>
-                      </CardHeading>
-                      <CardToolbar className="flex-wrap">
-                        {state.externals.length > 0 && (
-                          <div className="relative w-full sm:w-56">
-                            <Search className="pointer-events-none absolute left-3 top-1/2 size-3.5 -translate-y-1/2 text-muted-foreground" />
-                            <Input
-                              className="pl-8.5"
-                              aria-label="搜索外部代理"
-                              placeholder="搜索节点名称或地址"
-                              value={externalSearch}
-                              onChange={(event) => setExternalSearch(event.target.value)}
-                            />
-                          </div>
-                        )}
-                        <Button
-                          variant="outline"
-                          onClick={() =>
-                            setModal(
-                              <BatchImport state={state} close={close} saved={refresh} />,
-                            )
-                          }
-                        >
-                          批量导入
-                        </Button>
-                        <Button
-                          variant="outline"
-                          onClick={() =>
-                            setModal(
-                              <AutoGroups state={state} close={close} saved={refresh} />,
-                            )
-                          }
-                        >
-                          自动分组
-                        </Button>
-                        <Button onClick={() => importExternal()}>
-                          <Plus />
-                          导入外部代理
-                        </Button>
-                      </CardToolbar>
-                    </CardHeader>
-
-                    {filteredExternals.length ? (
-                      <CardTable>
-                        <div className="overflow-x-auto fleet-responsive" role="region" aria-label="外部代理表">
-                          <table className="data-table">
-                            <thead>
-                              <tr>
-                                <th>节点名称</th>
-                                <th>协议 / 地址</th>
-                                <th>资源分组</th>
-                                <th className="text-right">操作</th>
-                              </tr>
-                            </thead>
-                            <tbody>
-                              {filteredExternals.map(({ external: e, protocol, target }) => {
-                                const groupName = state.resources?.find((r) =>
-                                  r.members.includes(`external:${e.id}`),
-                                )?.name;
-                                return (
-                                  <tr key={e.id}>
-                                    <td data-label="节点名称">
-                                      <p className="break-all font-semibold text-foreground">
-                                        {e.name}
-                                      </p>
-                                    </td>
-                                    <td data-label="协议 / 地址">
-                                      <div className="flex flex-wrap items-center gap-2">
-                                        <Badge variant="primary" appearance="light" size="sm">
-                                          {protocol}
-                                        </Badge>
-                                        <span className="mono break-all text-xs text-muted-foreground">
-                                          {target}
-                                        </span>
-                                      </div>
-                                    </td>
-                                    <td data-label="资源分组">
-                                      {groupName ? (
-                                        <Badge variant="info" appearance="light" size="sm">
-                                          {groupName}
-                                        </Badge>
-                                      ) : (
-                                        <span className="text-xs text-muted-foreground">
-                                          未分组
-                                        </span>
-                                      )}
-                                    </td>
-                                    <td data-label="操作">
-                                      <div className="flex flex-wrap items-center justify-start gap-1.5 md:justify-end">
-                                        <Button
-                                          size="sm"
-                                          variant="outline"
-                                          onClick={() =>
-                                            setModal(
-                                              <AccessDialog
-                                                external={e}
-                                                state={state}
-                                                close={close}
-                                              />,
-                                            )
-                                          }
-                                        >
-                                          链接 / Mihomo
-                                        </Button>
-                                        <Button
-                                          size="sm"
-                                          variant="outline"
-                                          onClick={() =>
-                                            editLine(undefined, [`external:${e.id}`])
-                                          }
-                                        >
-                                          用于新建代理
-                                        </Button>
-                                        <DropdownMenu>
-                                          <DropdownMenuTrigger asChild>
-                                            <Button
-                                              variant="ghost"
-                                              size="sm"
-                                              mode="icon"
-                                              aria-label={`${e.name} 更多操作`}
-                                            >
-                                              <MoreHorizontal className="size-4" />
-                                            </Button>
-                                          </DropdownMenuTrigger>
-                                          <DropdownMenuContent
-                                            align="end"
-                                            collisionPadding={8}
-                                            className="min-w-50"
-                                          >
-                                            <DropdownMenuItem
-                                              onSelect={() =>
-                                                setModal(
-                                                  <ManualGroup
-                                                    external={e}
-                                                    state={state}
-                                                    close={close}
-                                                    saved={refresh}
-                                                  />,
-                                                )
-                                              }
-                                            >
-                                              <FolderKanban />
-                                              设置资源组
-                                            </DropdownMenuItem>
-                                            <DropdownMenuItem
-                                              onSelect={() =>
-                                                setModal(
-                                                  <Modal
-                                                    title="编辑外部代理"
-                                                    description="保存后将预览并同步受影响的链式代理。"
-                                                    submit="保存"
-                                                    close={close}
-                                                    action={async (data) => {
-                                                      await api(`/externals/${e.id}`, "POST", {
-                                                        name: field(data, "name"),
-                                                        url: field(data, "url"),
-                                                      });
-                                                      await refresh();
-                                                      close();
-                                                      await apply();
-                                                    }}
-                                                  >
-                                                    <Field label="名称">
-                                                      <Input
-                                                        name="name"
-                                                        defaultValue={e.name}
-                                                        required
-                                                      />
-                                                    </Field>
-                                                    <Field label="分享链接或单节点配置">
-                                                      <textarea
-                                                        className="textarea mono"
-                                                        name="url"
-                                                        rows={6}
-                                                        defaultValue={e.url}
-                                                        required
-                                                      />
-                                                    </Field>
-                                                  </Modal>,
-                                                )
-                                              }
-                                            >
-                                              <Pencil />
-                                              编辑配置
-                                            </DropdownMenuItem>
-                                            <DropdownMenuSeparator />
-                                            <DropdownMenuItem
-                                              variant="destructive"
-                                              onSelect={() =>
-                                                setModal(
-                                                  <Modal
-                                                    title="删除外部代理"
-                                                    description={`确定移除「${e.name}」吗？`}
-                                                    submit="删除"
-                                                    close={close}
-                                                    action={async () => {
-                                                      await api(
-                                                        `/externals/${e.id}`,
-                                                        "DELETE",
-                                                      );
-                                                      await refresh();
-                                                      close();
-                                                    }}
-                                                  />,
-                                                )
-                                              }
-                                            >
-                                              <Trash2 />
-                                              删除节点
-                                            </DropdownMenuItem>
-                                          </DropdownMenuContent>
-                                        </DropdownMenu>
-                                      </div>
-                                    </td>
-                                  </tr>
-                                );
-                              })}
-                            </tbody>
-                          </table>
-                        </div>
-                      </CardTable>
-                    ) : (
-                      <Empty
-                        icon={Globe}
-                        title={state.externals.length ? "没有匹配的外部代理" : "尚未导入外部代理"}
-                        action={
-                          !state.externals.length && (
-                            <Button onClick={() => importExternal()}>
-                              <Plus />
-                              导入外部代理
-                            </Button>
-                          )
-                        }
-                      >
-                        导入第三方节点链接或 Mihomo 配置，即可作为链式代理的出口落地。
-                      </Empty>
-                    )}
-                  </Card>
+                  <ExternalNodes state={state} saved={refresh} apply={() => apply()}
+                    createLine={(id) => editLine(undefined, [`external:${id}`])} importExternal={() => importExternal()} />
                 )}
 
                 {page === "settings" && (
@@ -1427,9 +1150,10 @@ export function App() {
           </main>
         </div>
 
-        {editor && (
+        {editor && (!editor.lineId || state.lines.some((l) => l.id === editor.lineId)) && (
           <LineEditor
             {...editor}
+            line={state.lines.find((l) => l.id === editor.lineId)}
             state={state}
             defaultHost={
               remotePanel
@@ -1441,6 +1165,7 @@ export function App() {
             close={() => setEditor(null)}
             saved={async (value, publish = true) => {
               setEditor(null);
+              if (!publish || !value[0].enabled) setPendingShare(null);
               await refresh();
               if (!publish) {
                 setToast(
@@ -1451,7 +1176,7 @@ export function App() {
               try {
                 await apply(
                   value[0].id,
-                  value.length === 1,
+                  value.length === 1 && value[0].enabled,
                   value.map((line) => line.id),
                 );
               } catch (e) {
@@ -1463,7 +1188,7 @@ export function App() {
           />
         )}
 
-        {modal}
+        {renderDialog(state)}
 
         <DialogContent
           showCloseButton={false}

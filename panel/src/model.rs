@@ -701,6 +701,24 @@ pub struct PaymentAdjustment {
     pub operator: Option<crate::security::Actor>,
 }
 impl Document {
+    pub fn applied_view(&self) -> Self {
+        Self {
+            nodes: self.applied_nodes.clone(),
+            lines: self.applied_lines.clone(),
+            externals: self.applied_externals.clone(),
+            legacy_configs: self.applied_legacy_configs.clone(),
+            resources: crate::resources::State {
+                resources: self.resources.resources.clone(),
+                ..Default::default()
+            },
+            customer_plans: self.customer_plans.clone(),
+            rentals: self.rentals.clone(),
+            access_policies: self.access_policies.clone(),
+            rule_sources: self.rule_sources.clone(),
+            ..Default::default()
+        }
+    }
+
     pub fn busy(&self) -> bool {
         self.jobs
             .iter()

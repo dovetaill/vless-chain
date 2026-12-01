@@ -27,6 +27,7 @@ pub struct Options {
     pub token_file: Option<PathBuf>,
     pub node_token: Option<String>,
     pub allow_http: bool,
+    pub dns_cloudflare: Option<PathBuf>,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -501,11 +502,12 @@ pub async fn component(
             manager.publish_stage(&stage, &manifest)?.0
         }
     };
-    let paths = [
+    let mut paths = vec![
         etc.join(format!("{role}.env")),
         etc.join("token"),
         service_path.clone(),
     ];
+    if options.dns_cloudflare.is_some() { paths.push(manager.path(super::https::CLOUDFLARE_FILE)); }
     let snapshots = paths
         .iter()
         .map(|path| -> Result<_> {
@@ -530,6 +532,10 @@ pub async fn component(
         owned_write(&paths[0], &environment(&env)?, 0o600, uid, gid)?;
         if let Some(secret) = &secret {
             owned_write(&paths[1], format!("{secret}\n").as_bytes(), 0o600, uid, gid)?;
+        }
+        if let Some(source) = &options.dns_cloudflare {
+            let (owner, group) = snapshots.last().and_then(Option::as_ref).map_or((uid, gid), |s| (s.1, s.2));
+            owned_write(&manager.path(super::https::CLOUDFLARE_FILE), &fs::read(source)?, 0o600, owner, group)?;
         }
         fs::create_dir_all(service_path.parent().unwrap())?;
         atomic(

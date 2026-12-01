@@ -29,10 +29,10 @@ import {
   errorText,
   roleNames,
 } from "./shared";
-import { QR, SubscriptionFields, SubscriptionRecords, subscriptionPolicy } from "./access-dialog";
+import { QR, SubscriptionFields, SubscriptionRecords, subscriptionSettings } from "./access-dialog";
 import { api } from "../api";
 import { registerPasskey } from "../passkey";
-import type { PanelState } from "../types";
+import type { PanelState, SecurityAudit } from "../types";
 
 type Member = {
   id: string;
@@ -313,6 +313,44 @@ function Members({ otp }: { otp: boolean }) {
   );
 }
 
+function AuditPanel({ sessionEnded }: { sessionEnded: () => void }) {
+  const [audit, setAudit] = useState<SecurityAudit>();
+  const [error, setError] = useState("");
+  const load = useCallback(async () => {
+    try { setAudit(await api<SecurityAudit>("/security/audit")); setError(""); }
+    catch (e) { setError(errorText(e)); }
+  }, []);
+  useEffect(() => { void load(); }, [load]);
+  const kick = async (session: SecurityAudit["sessions"][number]) => {
+    if (!window.confirm(`结束${session.current ? "当前" : session.name + " 的"}会话？`)) return;
+    try {
+      await api(`/security/sessions/${session.id}`, "DELETE");
+      if (session.current) sessionEnded();
+      else await load();
+    } catch (e) { setError(errorText(e)); }
+  };
+  return <Card>
+    <CardHeader><CardTitle>活跃会话与操作审计</CardTitle>
+      <CardToolbar><Button size="sm" variant="outline" onClick={() => void load()}>刷新</Button></CardToolbar>
+    </CardHeader>
+    <CardContent className="space-y-3 text-xs">
+      {error && <p role="alert" className="text-destructive">{error}</p>}
+      {audit && <>
+        <h3>活跃会话（{audit.sessions.length}）</h3>
+        <ul className="max-h-52 overflow-y-auto">{audit.sessions.map((s) => <li key={s.id} className="flex items-center justify-between gap-2 py-1">
+          <span>{s.name} · {roleNames[s.role]}{s.current && " · 当前会话"}{s.delegated && " · 总控委托"} · {stamp(s.expires_at)} 到期</span>
+          <Button size="sm" variant="ghost" onClick={() => void kick(s)}>踢出</Button>
+        </li>)}</ul>
+        <details><summary>最近操作审计（{audit.events.length}）</summary>
+          <ul className="mt-2 max-h-64 space-y-1 overflow-y-auto">{audit.events.map((e) => <li key={e.id}>
+            {stamp(e.at)} · {e.actor.name} · {e.method} {e.path} {e.target} · {e.response_status}
+          </li>)}</ul>
+        </details>
+      </>}
+    </CardContent>
+  </Card>;
+}
+
 export function SecuritySettings({
   state,
   saved,
@@ -320,7 +358,7 @@ export function SecuritySettings({
 }: {
   state: PanelState;
   saved: () => Promise<void>;
-  sessionEnded: (message?: string) => void;
+  sessionEnded: (token?: string) => void;
 }) {
   const [modal, setModal] = useState<ReactNode>(null);
   const close = () => setModal(null);
@@ -335,6 +373,7 @@ export function SecuritySettings({
 
   return (
     <div className="space-y-6">
+      <AuditPanel sessionEnded={sessionEnded} />
       <div className="grid gap-5 xl:grid-cols-3">
         <Card>
           <CardHeader>
@@ -368,9 +407,7 @@ export function SecuritySettings({
                             new_token: field(data, "new_token"),
                           },
                         );
-                        sessionEnded(
-                          `新的管理员密钥（仅本次显示）：\n${result.token}`,
-                        );
+                        sessionEnded(result.token);
                       }}
                     >
                       <Proof otp={security.totp_enabled} />
@@ -600,19 +637,16 @@ export function SecuritySettings({
                     {!!s.policy?.allowed_ua?.length && <Badge variant="secondary" className="max-w-full whitespace-normal break-all">允许 UA · {s.policy.allowed_ua.join(", ")}</Badge>}
                     {!!s.policy?.blocked_ua?.length && <Badge variant="secondary" className="max-w-full whitespace-normal break-all">屏蔽 UA · {s.policy.blocked_ua.join(", ")}</Badge>}
                   </div>
-                  <SubscriptionRecords subscription={s} />
+                  <SubscriptionRecords subscription={s} saved={saved} onEdit={() => setModal(
+                    <Modal title="编辑订阅" close={close} submit="保存设置" action={async (data) => {
+                      await api(`/subscriptions/${s.id}`, "PUT", subscriptionSettings(data));
+                      await saved();
+                      close();
+                    }}>
+                      <SubscriptionFields name={s.name} policy={s.policy} lines={state.lines} selected={s.line_ids} />
+                    </Modal>
+                  )} />
                   <div className="flex flex-wrap gap-2">
-                    <Button size="sm" variant="outline" onClick={() => setModal(
-                      <Modal title="限制设置" close={close} submit="保存设置" action={async (data) => {
-                        await api(`/subscriptions/${s.id}`, "POST", {
-                          name: field(data, "subscription_name"), policy: subscriptionPolicy(data),
-                        });
-                        await saved();
-                        close();
-                      }}>
-                        <SubscriptionFields name={s.name} policy={s.policy} />
-                      </Modal>
-                    )}>限制设置</Button>
                     <Button size="sm" variant="outline" disabled={!s.clients?.length && !s.rejected?.length}
                       onClick={() => setModal(
                         <Modal title="重置设备" description={`清除「${s.name}」的设备绑定和拦截记录，允许客户端重新绑定。`}

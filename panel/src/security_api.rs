@@ -42,8 +42,25 @@ pub async fn revoke_member(State(app): State<App>, headers: HeaderMap, Path(id):
     app.sessions.lock().unwrap().retain(|_, session| session.actor.id != id);
     Ok(Json(json!({"ok":true})))
 }
-pub async fn audit(State(app): State<App>) -> Json<Value> {
-    Json(json!({"events":app.store.lock().unwrap().doc.operator_audit.iter().rev().take(100).collect::<Vec<_>>()}))
+pub async fn audit(State(app): State<App>, headers: HeaderMap) -> Json<Value> {
+    let current = digest(&cookie(&headers));
+    let store = app.store.lock().unwrap();
+    let at = now();
+    let mut sessions: Vec<_> = app.sessions.lock().unwrap().iter().filter_map(|(key, s)| {
+        let actor = s.actor(&store.doc.operator_members, &store.doc.fleet.controller_hash, at)?;
+        Some(json!({"id":digest(key),"role":actor.role,"name":actor.name,"expires_at":s.expires,
+            "current":key == &current,"delegated":s.delegated_by.is_some()}))
+    }).collect();
+    sessions.sort_by_cached_key(|s| (std::cmp::Reverse(s["expires_at"].as_u64()), s["id"].to_string()));
+    Json(json!({"events":store.doc.operator_audit.iter().rev().take(100).collect::<Vec<_>>(),"sessions":sessions}))
+}
+
+pub async fn kick_session(State(app): State<App>, Path(id): Path<String>) -> ApiResult<Json<Value>> {
+    let mut sessions = app.sessions.lock().unwrap();
+    let key = sessions.keys().find(|k| digest(k) == id).cloned()
+        .ok_or_else(|| error(StatusCode::NOT_FOUND, "会话不存在或已退出"))?;
+    sessions.remove(&key);
+    Ok(Json(json!({"ok":true})))
 }
 pub async fn options(State(app): State<App>) -> Json<Value> {
     let s = &app.store.lock().unwrap().doc.security;
@@ -71,27 +88,11 @@ fn reauthenticate_edit<T>(
         app.auth.record_failure(&bucket);
         return Err(error(StatusCode::UNAUTHORIZED, "当前管理员密钥不正确"));
     }
-    let mut store = app.store.lock().unwrap();
-    if store.doc.busy() {
-        return Err(error(StatusCode::CONFLICT, "正在发布或恢复配置，请等待完成"));
-    }
-    let previous = store.doc.clone();
-    if let Err(e) = security::second_factor(&mut store.doc.security, &proof.code) {
-        store.doc = previous;
-        app.auth.record_failure(&bucket);
-        return Err(e.into());
-    }
-    let outcome = f(&mut store.doc).and_then(|value| {
-        store.save()?;
-        Ok(value)
-    });
-    match outcome {
-        Ok(value) => Ok(value),
-        Err(e) => {
-            store.doc = previous;
-            Err(e.into())
-        }
-    }
+    edit(app, |doc| {
+        security::second_factor(&mut doc.security, &proof.code)
+            .inspect_err(|_| app.auth.record_failure(&bucket))?;
+        f(doc)
+    })
 }
 #[derive(Deserialize)]
 pub struct Rotate {
@@ -185,10 +186,11 @@ pub async fn totp_finish(
             store.doc.security.totp_secret.is_empty(),
             "TOTP 已启用，请重新登录"
         );
-        store.doc.security.totp_secret = setup.totp_secret;
-        store.doc.security.totp_step = setup.totp_step;
-        store.doc.security.recovery_hashes = setup.recovery_hashes;
-        store.save()?;
+        let mut next = store.doc.clone();
+        next.security.totp_secret = setup.totp_secret;
+        next.security.totp_step = setup.totp_step;
+        next.security.recovery_hashes = setup.recovery_hashes;
+        store.commit(next)?;
     }
     app.auth.enroll.lock().unwrap().remove(&session);
     app.sessions.lock().unwrap().retain(|k, _| k == &session);
@@ -254,6 +256,8 @@ pub async fn register_start(
             },
         )?;
         Ok(options)
+    }).inspect_err(|_| {
+        app.auth.challenges.lock().unwrap().remove(&challenge);
     })?;
     Ok(Json(json!({"challenge_id":challenge,"options":options})))
 }
@@ -295,14 +299,15 @@ pub async fn register_finish(
         store.doc.security.passkeys.is_empty() || store.doc.security.origin == origin,
         "认证域名已变化，请重新开始"
     );
-    store.doc.security.origin = origin;
-    store.doc.security.passkeys.push(StoredPasskey {
+    let mut next = store.doc.clone();
+    next.security.origin = origin;
+    next.security.passkeys.push(StoredPasskey {
         id: id(),
         name,
         created: now(),
         credential: passkey,
     });
-    store.save()?;
+    store.commit(next)?;
     Ok(Json(json!({"ok":true})))
 }
 pub async fn login_start(State(app): State<App>, request: Request) -> ApiResult<Json<Value>> {
@@ -351,15 +356,16 @@ pub async fn login_finish(
             "认证配置已变化，请重新登录"
         );
         let mut matched = false;
-        for entry in &mut store.doc.security.passkeys {
+        let mut next = store.doc.clone();
+        for entry in &mut next.security.passkeys {
             if entry.credential.update_credential(&result).is_some() {
                 matched = true;
             }
         }
         ensure!(matched, "该 Passkey 已被撤销");
-        store.save()?;
+        store.commit(next)?;
     }
-    Ok(session_response(&app))
+    member_session_response(&app, Actor::admin(), None)
 }
 #[derive(Deserialize)]
 pub struct Remove {
@@ -385,6 +391,141 @@ pub async fn remove_passkey(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn batch5_active_sessions_filter_and_revoke_one_login() {
+        let root = tempfile::tempdir().unwrap();
+        let app = fleet_api::tests::app(root.path());
+        let owner = digest("controller-key");
+        app.store.lock().unwrap().doc.fleet.controller_hash = owner.clone();
+        let response = member_session_response(&app, Actor::admin(), None).unwrap();
+        let mut headers = HeaderMap::new();
+        headers.insert("cookie", response.headers()["set-cookie"].clone());
+        let delegated = member_session_response(&app, Actor::admin(), Some(owner)).unwrap();
+        let mut other = HeaderMap::new();
+        other.insert("cookie", delegated.headers()["set-cookie"].clone());
+        app.sessions.lock().unwrap().insert("expired".into(), Session {expires:now(),actor:Actor::admin(),delegated_by:None});
+        record_operator_audit(&app, Actor::admin(), "POST".into(), "/api/test".into(), None, 200).unwrap();
+        let Json(view) = audit(State(app.clone()), headers.clone()).await;
+        assert_eq!(view["events"][0]["path"], "/api/test");
+        let sessions = view["sessions"].as_array().unwrap();
+        assert_eq!(sessions.len(), 2);
+        let target = sessions.iter().find(|s| s["delegated"] == true).unwrap();
+        assert_eq!(target["current"], false);
+        assert!(sessions.iter().any(|s| s["current"] == true && s["delegated"] == false));
+        assert!(!view.to_string().contains(&cookie(&headers)));
+        let Json(_) = kick_session(State(app.clone()), Path(target["id"].as_str().unwrap().into())).await.unwrap();
+        let remaining = app.sessions.lock().unwrap();
+        assert!(!remaining.contains_key(&digest(&cookie(&other))));
+        assert!(remaining.contains_key(&digest(&cookie(&headers))));
+        for role in [Role::Ops, Role::Finance, Role::Viewer] {
+            assert!(!role.allows("GET", "/api/security/audit"));
+            assert!(!role.allows("DELETE", "/api/security/sessions/test"));
+        }
+    }
+
+    #[tokio::test]
+    async fn batch3_full_failure_and_challenge_pools_allow_admin_password_passkey_and_reauth() {
+        use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD as b64};
+        use openssl::{bn::BigNumContext, ec::{EcGroup, EcKey, PointConversionForm}, ecdsa::EcdsaSig, nid::Nid, sha::sha256};
+        let dir = tempfile::tempdir().unwrap();
+        let app = fleet_api::tests::app(dir.path());
+        for _ in 0..30 { app.auth.record_failure("login:192.0.2.7"); }
+        for n in 0..4100 {
+            app.auth.record_failure(&format!("login:{}", std::net::Ipv4Addr::from(0x0a000000 + n)));
+        }
+        let peer = |ip: &str| Some(Extension(axum::extract::ConnectInfo(std::net::SocketAddr::from((ip.parse::<std::net::IpAddr>().unwrap(), 80)))));
+        let proof = || Json(Login { token: "test".into(), code: String::new() });
+        assert_eq!(login(State(app.clone()), HeaderMap::new(), peer("192.0.2.7"), proof()).await.unwrap_err().0, StatusCode::TOO_MANY_REQUESTS);
+        let password = login(State(app.clone()), HeaderMap::new(), peer("192.0.2.8"), proof()).await.unwrap();
+        let mut headers = HeaderMap::new();
+        headers.insert("cookie", password.headers()["set-cookie"].clone());
+        reauthenticate_edit(&app, &headers, &Proof { token:"test".into(), code:String::new() }, |_| Ok(())).unwrap();
+
+        let domain = "panel.example.com";
+        let origin = format!("https://{domain}");
+        let group = EcGroup::from_curve_name(Nid::X9_62_PRIME256V1).unwrap();
+        let key = EcKey::generate(&group).unwrap();
+        let point = key.public_key().to_bytes(&group, PointConversionForm::UNCOMPRESSED, &mut BigNumContext::new().unwrap()).unwrap();
+        let cred_id = b64.encode(b"fixture");
+        let passkey: Passkey = serde_json::from_value(json!({"cred":{
+            "cred_id":cred_id,"cred":{"type_":"ES256","key":{"EC_EC2":{"curve":"SECP256R1","x":b64.encode(&point[1..33]),"y":b64.encode(&point[33..])}}},
+            "counter":0,"user_verified":true,"backup_eligible":false,"backup_state":false,"registration_policy":"required",
+            "extensions":{},"attestation":{"data":"None","metadata":"None"},"attestation_format":"none"}})).unwrap();
+        let (engine, _) = security::engine(&origin).unwrap();
+        let (_, auth) = engine.start_passkey_authentication(std::slice::from_ref(&passkey)).unwrap();
+        let (_, registration) = engine.start_passkey_registration(Uuid::new_v4(), "admin", "Admin", None).unwrap();
+        app.auth.insert("registration".into(), Challenge::Register { state:registration, session:"s".into(),
+            origin:origin.clone(), name:"pending".into(), expires:now()+30 }).unwrap();
+        for i in 0..100 {
+            app.auth.insert(i.to_string(), Challenge::Login { state:auth.clone(), origin:origin.clone(),
+                expires:now()+if i == 0 {60} else {300} }).unwrap();
+        }
+        {
+            let mut store = app.store.lock().unwrap();
+            store.doc.security.origin = origin.clone();
+            store.doc.security.passkeys.push(StoredPasskey { id:id(), name:"fixture".into(), created:now(), credential:passkey });
+        }
+        let start = login_start(State(app.clone()), Request::new(axum::body::Body::empty())).await.unwrap().0;
+        {
+            let pending = app.auth.challenges.lock().unwrap();
+            assert_eq!(pending.len(), 101);
+            assert!(!pending.contains_key("0") && pending.contains_key("registration"));
+        }
+        let client = json!({"type":"webauthn.get","origin":origin,"challenge":start["options"]["publicKey"]["challenge"]}).to_string();
+        let mut auth_data = sha256(domain.as_bytes()).to_vec();
+        auth_data.extend([5, 0, 0, 0, 1]);
+        let mut signed = auth_data.clone();
+        signed.extend(sha256(client.as_bytes()));
+        let signature = EcdsaSig::sign(&sha256(&signed), &key).unwrap().to_der().unwrap();
+        let assertion = json!({"id":cred_id,"rawId":cred_id,"type":"public-key",
+            "response":{"authenticatorData":b64.encode(auth_data),"clientDataJSON":b64.encode(client),"signature":b64.encode(signature)}});
+        let response = login_finish(State(app.clone()), Json(CredentialInput {challenge_id:start["challenge_id"].as_str().unwrap().into(), credential:assertion})).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(app.sessions.lock().unwrap().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn batch3_sqlite_busy_keeps_recovery_codes_and_totp_enrollment_retryable() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = fleet_api::tests::app(dir.path());
+        let (secret, _) = security::new_totp().unwrap();
+        {
+            let mut store = app.store.lock().unwrap();
+            store.conn = open_panel_database(&dir.path().join("panel.db")).unwrap();
+            store.conn.busy_timeout(Duration::ZERO).unwrap();
+            store.doc.security.totp_secret = secret.clone();
+            store.doc.security.recovery_hashes = vec![digest("one-use")];
+            store.save().unwrap();
+        }
+        let writer = Connection::open(dir.path().join("panel.db")).unwrap();
+        writer.execute_batch("BEGIN IMMEDIATE").unwrap();
+        let proof = || Json(Login { token:"test".into(), code:"one-use".into() });
+        let err = login(State(app.clone()), HeaderMap::new(), None, proof()).await.unwrap_err();
+        assert!(err.1.contains("locked"), "{err:?}");
+        let auth = Proof { token:"test".into(), code:"one-use".into() };
+        assert!(reauthenticate_edit(&app, &HeaderMap::new(), &auth, |_| Ok(())).unwrap_err().1.contains("locked"));
+        let register = RegisterInput {proof:auth, name:"new".into(), origin:"https://panel.example.com".into()};
+        assert!(register_start(State(app.clone()), HeaderMap::new(), Json(register)).await.unwrap_err().1.contains("locked"));
+        assert!(app.auth.challenges.lock().unwrap().is_empty());
+        assert_eq!(app.store.lock().unwrap().doc.security.recovery_hashes, [digest("one-use")]);
+        assert!(app.sessions.lock().unwrap().is_empty());
+        writer.execute_batch("ROLLBACK").unwrap();
+        assert_eq!(login(State(app.clone()), HeaderMap::new(), None, proof()).await.unwrap().status(), StatusCode::OK);
+        assert_eq!(login(State(app.clone()), HeaderMap::new(), None, proof()).await.unwrap_err().0, StatusCode::UNAUTHORIZED);
+        {
+            let mut store = app.store.lock().unwrap();
+            store.doc.security = Security::default();
+            store.save().unwrap();
+        }
+        app.auth.enroll.lock().unwrap().insert(digest(""), (secret.clone(), now()+300));
+        writer.execute_batch("BEGIN IMMEDIATE").unwrap();
+        let code = || Json(Code {code:security::totp(&secret).unwrap().generate_current().unwrap()});
+        assert!(totp_finish(State(app.clone()), HeaderMap::new(), code()).await.unwrap_err().1.contains("locked"));
+        assert!(app.store.lock().unwrap().doc.security.totp_secret.is_empty());
+        writer.execute_batch("ROLLBACK").unwrap();
+        assert_eq!(totp_finish(State(app.clone()), HeaderMap::new(), code()).await.unwrap().0["recovery_codes"].as_array().unwrap().len(), 10);
+    }
 
     #[tokio::test]
     async fn second_factor_is_checked_before_disabling_totp_or_rotating_token() {

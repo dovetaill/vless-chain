@@ -105,14 +105,53 @@ fn database(path: &Path, query: &str) -> Result<Vec<Value>> {
         .collect::<std::result::Result<Vec<_>, _>>()?)
 }
 pub fn stored(h: &Harness<'_>) -> Result<Value> {
-    Ok(serde_json::from_str(
-        database(
-            &h.root.join("control/panel.db"),
-            "SELECT body FROM state WHERE id=1",
-        )?[0][0]
+    let db = h.root.join("control/panel.db");
+    let mut value: Value = serde_json::from_str(
+        database(&db, "SELECT body FROM state WHERE id=1")?[0][0]
             .as_str()
             .context("状态内容无效")?,
-    )?)
+    )?;
+    let tables = database(&db, "SELECT name FROM sqlite_master WHERE type='table'")?;
+    let has_table = |name: &str| tables.iter().any(|row| row[0].as_str() == Some(name));
+    if has_table("resource_ledgers") {
+        let mut resources = serde_json::Map::new();
+        let mut customers = serde_json::Map::new();
+        for row in database(&db, "SELECT customer, pool_id, body FROM resource_ledgers")? {
+            let key = row[1].as_str().context("账本键无效")?.to_string();
+            let ledger: Value = serde_json::from_str(row[2].as_str().context("账本内容无效")?)?;
+            if row[0].as_i64().unwrap_or(0) != 0 {
+                customers.insert(key, ledger);
+            } else {
+                resources.insert(key, ledger);
+            }
+        }
+        value["resources"]["ledgers"] = Value::Object(resources);
+        value["customer_ledgers"] = Value::Object(customers);
+    }
+    if has_table("subscription_runtime") {
+        let mut runtimes = std::collections::BTreeMap::new();
+        for row in database(&db, "SELECT id, body FROM subscription_runtime")? {
+            let id = row[0].as_str().context("订阅 ID 无效")?.to_string();
+            let runtime: Value = serde_json::from_str(row[1].as_str().context("订阅运行态无效")?)?;
+            runtimes.insert(id, runtime);
+        }
+        for sub in value["subscriptions"].as_array_mut().into_iter().flatten() {
+            if let Some(id) = sub["id"].as_str()
+                && let Some(rt) = runtimes.get(id)
+            {
+                sub["clients"] = rt["clients"].clone();
+                sub["rejected"] = rt["rejected"].clone();
+            }
+        }
+    }
+    if has_table("operator_audit_log") {
+        let mut audits = Vec::new();
+        for row in database(&db, "SELECT body FROM operator_audit_log ORDER BY seq")? {
+            audits.push(serde_json::from_str::<Value>(row[0].as_str().context("审计内容无效")?)?);
+        }
+        value["operator_audit"] = Value::Array(audits);
+    }
+    Ok(value)
 }
 fn consumption(h: &Harness<'_>) -> Result<Vec<Vec<Value>>> {
     (0..2)
