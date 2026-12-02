@@ -15,7 +15,7 @@ import {
   stamp,
 } from "./shared";
 import { api } from "../api";
-import type { Line, PanelState, External, SubscriptionPolicy } from "../types";
+import type { Line, PanelState, External, RoutingProfile, SubscriptionPolicy } from "../types";
 
 const keywords = (text: string) => text.split(/[,，]/).map((word) => word.trim()).filter(Boolean);
 
@@ -63,12 +63,44 @@ function UaField({ name, label, presets, values }: {
 }
 
 export function subscriptionSettings(data: FormData) {
-  return { name: field(data, "subscription_name"), policy: subscriptionPolicy(data), line_ids: data.getAll("line_ids").map(String) };
+  return {
+    name: field(data, "subscription_name"), policy: subscriptionPolicy(data),
+    line_ids: data.getAll("line_ids").map(String), external_ids: data.getAll("external_ids").map(String),
+    ...(data.has("routing_profile_id") && { routing_profile_id: field(data, "routing_profile_id") }),
+  };
 }
 
-export function SubscriptionFields({ name, policy, lines, selected }: {
+function inSubscriptionOrder<T extends { id: string }>(members: T[], selected: string[]) {
+  const order = new Map(selected.map((id, i) => [id, i]));
+  return [...members].sort((a, b) => (order.get(a.id) ?? selected.length) - (order.get(b.id) ?? selected.length));
+}
+
+export async function loadRoutingProfiles(signal?: AbortSignal) {
+  const profiles = await api<RoutingProfile[]>("/routing/profiles", "GET", undefined, signal);
+  if (!Array.isArray(profiles)) throw new Error("面板返回的分流模板列表格式无效。");
+  return profiles;
+}
+
+export function useRoutingProfiles(enabled = true) {
+  const [profiles, setProfiles] = useState<RoutingProfile[]>();
+  const [error, setError] = useState("");
+  useEffect(() => {
+    if (!enabled) return;
+    const controller = new AbortController();
+    loadRoutingProfiles(controller.signal)
+      .then((items) => { if (!controller.signal.aborted) { setProfiles(items); setError(""); } })
+      .catch((e) => { if (!controller.signal.aborted) setError(errorText(e)); });
+    return () => controller.abort();
+  }, [enabled]);
+  return { profiles, error };
+}
+
+export function SubscriptionFields({ name, policy, lines, selected, externals = [], selectedExternals = [], profileId }: {
   name: string; policy?: SubscriptionPolicy; lines: Line[]; selected: string[];
+  externals?: External[]; selectedExternals?: string[]; profileId?: string | null;
 }) {
+  const { profiles, error } = useRoutingProfiles();
+  const [template, setTemplate] = useState(profileId ?? "");
   const expiry = policy?.expires_at ? new Date(policy.expires_at * 1000) : null;
   const localExpiry = expiry && Number.isFinite(expiry.getTime())
     ? new Date(expiry.getTime() - expiry.getTimezoneOffset() * 60_000).toISOString().slice(0, 19) : "";
@@ -77,14 +109,31 @@ export function SubscriptionFields({ name, policy, lines, selected }: {
       <Field label="订阅名称">
         <Input name="subscription_name" defaultValue={name} required maxLength={120} />
       </Field>
-      <fieldset className="space-y-1 text-sm">
+      <Field label="分流规则模板">
+        <select className="select" name="routing_profile_id" value={template} disabled={!profiles}
+          onChange={(e) => setTemplate(e.target.value)}>
+          <option value="">经典基础模板（仅局域网直连 + 节点选择）</option>
+          {template && !profiles?.some((p) => p.id === template) && <option value={template}>{template}</option>}
+          {profiles?.map((p) => <option key={p.id} value={p.id}>{p.name}</option>)}
+        </select>
+      </Field>
+      {error && <p role="alert" className="text-sm text-destructive">{error}</p>}
+      {lines.length > 0 && <fieldset className="space-y-1 text-sm">
         <legend>关联线路</legend>
         <div className="max-h-40 overflow-auto">
-          {lines.map((line) => <label className="flex items-center gap-2" key={line.id}>
+          {inSubscriptionOrder(lines, selected).map((line) => <label className="flex items-center gap-2" key={line.id}>
             <input type="checkbox" name="line_ids" value={line.id} defaultChecked={selected.includes(line.id)} />{line.name}
           </label>)}
         </div>
-      </fieldset>
+      </fieldset>}
+      {externals.length > 0 && <fieldset className="space-y-1 text-sm">
+        <legend>关联外部代理</legend>
+        <div className="max-h-40 overflow-auto">
+          {inSubscriptionOrder(externals, selectedExternals).map((ext) => <label className="flex items-center gap-2" key={ext.id}>
+            <input type="checkbox" name="external_ids" value={ext.id} defaultChecked={selectedExternals.includes(ext.id)} />{ext.name}
+          </label>)}
+        </div>
+      </fieldset>}
       <div className="grid gap-3.5 sm:grid-cols-2">
         <Field label="设备数量上限">
           <Input name="max_devices" type="number" min={1} max={200} defaultValue={policy?.max_devices} placeholder="留空不限" />
@@ -136,7 +185,7 @@ export function SubscriptionRecords({ subscription, saved, onEdit }: {
   return (
     <div className="space-y-2">
     <div className="flex gap-2">
-      <Button type="button" size="sm" variant="outline" onClick={onEdit}>编辑线路与限制</Button>
+      <Button type="button" size="sm" variant="outline" onClick={onEdit}>编辑成员与限制</Button>
       <Button type="button" size="sm" variant="outline" disabled={pending} onClick={() => void update()}>重签链接</Button>
     </div>
     {link && <SubscriptionLinks url={link} />}
@@ -209,6 +258,7 @@ export function AccessDialog({
   line,
   external,
   selected,
+  selectedExternals,
   state,
   close,
   saved,
@@ -218,18 +268,20 @@ export function AccessDialog({
   line?: Line;
   external?: External;
   selected?: string[];
+  selectedExternals?: string[];
   state: PanelState;
   close: () => void;
   saved?: () => Promise<void>;
   request?: typeof api;
   remote?: boolean;
 }) {
-  const [tab, setTab] = useState(selected ? "subscription" : "qr");
+  const batch = Boolean(selected || selectedExternals);
+  const [tab, setTab] = useState(batch ? "subscription" : "qr");
   const [subscription, setSubscription] = useState("");
   const [editId, setEditId] = useState("");
   const editing = state.subscriptions.find((s) => s.id === editId);
-  const localLine =
-    (line || selected) && !remote && !new URLSearchParams(location.search).has("remote");
+  const canSubscribe = Boolean(line || external || selected || selectedExternals)
+    && !remote && !new URLSearchParams(location.search).has("remote");
   const [value, setValue] = useState<{
     share: string;
     node: string;
@@ -257,12 +309,12 @@ export function AccessDialog({
 
   return (
     <Modal
-      title={selected ? "创建合并订阅" : external ? "外部代理配置" : "分享代理"}
+      title={batch ? "创建合并订阅" : external ? "外部代理配置" : "分享代理"}
       description={external?.name || line?.name}
       close={close}
-      submit={tab === "subscription" && !subscription ? editing ? "保存订阅" : "创建订阅链接" : undefined}
+      submit={tab === "subscription" && !subscription && canSubscribe ? editing ? "保存订阅" : "创建订阅链接" : undefined}
       action={
-        tab === "subscription" && !subscription && localLine
+        tab === "subscription" && !subscription && canSubscribe
           ? async (data) => {
               const settings = subscriptionSettings(data);
               if (editing) {
@@ -279,11 +331,11 @@ export function AccessDialog({
     >
       {line && <PathView line={line} state={state} />}
 
-      {!selected && <div className="flex flex-wrap gap-1 rounded-lg bg-muted p-1">
+      {!batch && <div className="flex flex-wrap gap-1 rounded-lg bg-muted p-1">
         {[
           ["qr", "链接 / 二维码"],
           ["node", "Mihomo 节点"],
-          ...(localLine ? [["subscription", "订阅链接"]] : []),
+          ...(canSubscribe ? [["subscription", "订阅链接"]] : []),
         ].map(([id, label]) => (
           <button
             type="button"
@@ -306,7 +358,7 @@ export function AccessDialog({
         </p>
       )}
 
-      {!selected && !value && !error && tab !== "subscription" && <p className="muted">正在读取已生效配置…</p>}
+      {!batch && !value && !error && tab !== "subscription" && <p className="muted">正在读取已生效配置…</p>}
 
       {value && tab === "qr" && (
         <div className="space-y-3.5">
@@ -348,13 +400,15 @@ export function AccessDialog({
         </div>
       )}
 
-      {tab === "subscription" && localLine && (
+      {tab === "subscription" && canSubscribe && (
         <div className="space-y-3.5">
           {subscription ? <SubscriptionLinks url={subscription} /> : (
-            <SubscriptionFields key={editId} lines={state.lines} selected={editing?.line_ids ?? selected ?? [line!.id]}
-              name={editing?.name ?? line?.name ?? "合并订阅"} policy={editing?.policy} />
+            <SubscriptionFields key={editId} lines={state.lines} selected={editing?.line_ids ?? selected ?? (line ? [line.id] : [])}
+              externals={state.externals} selectedExternals={editing?.external_ids ?? selectedExternals ?? (external ? [external.id] : [])}
+              name={editing?.name ?? line?.name ?? external?.name ?? "合并订阅"} policy={editing?.policy} profileId={editing?.routing_profile_id} />
           )}
-          {!subscription && !selected && state.subscriptions.filter((s) => s.line_ids.includes(line!.id)).map((s) => (
+          {!subscription && !batch && state.subscriptions.filter((s) =>
+            (line && s.line_ids.includes(line.id)) || (external && s.external_ids?.includes(external.id))).map((s) => (
             <div key={s.id} className="space-y-1.5 rounded-lg border border-border p-3">
               <p className="text-xs font-medium">{s.name}</p>
               <SubscriptionRecords subscription={s} saved={saved} onEdit={() => setEditId(s.id)} />

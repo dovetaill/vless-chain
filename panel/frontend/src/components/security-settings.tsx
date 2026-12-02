@@ -29,7 +29,7 @@ import {
   errorText,
   roleNames,
 } from "./shared";
-import { QR, SubscriptionFields, SubscriptionRecords, subscriptionSettings } from "./access-dialog";
+import { QR, SubscriptionFields, SubscriptionRecords, subscriptionSettings, useRoutingProfiles } from "./access-dialog";
 import { api } from "../api";
 import { registerPasskey } from "../passkey";
 import type { PanelState, SecurityAudit } from "../types";
@@ -363,6 +363,7 @@ export function SecuritySettings({
   const [modal, setModal] = useState<ReactNode>(null);
   const close = () => setModal(null);
   const security = state.security;
+  const routing = useRoutingProfiles(state.subscriptions.length > 0);
   const passkeyAvailable =
     window.isSecureContext && Boolean(window.PublicKeyCredential);
 
@@ -616,6 +617,7 @@ export function SecuritySettings({
         <CardContent className="space-y-4">
           {state.subscriptions.length ? (
             <div className="space-y-2">
+              {routing.error && <p role="alert" className="text-sm text-destructive">{routing.error}</p>}
               {state.subscriptions.map((s) => (
                 <div
                   key={s.id}
@@ -626,10 +628,13 @@ export function SecuritySettings({
                       {s.name}
                     </p>
                     <p className="mt-0.5 text-[11px] text-muted-foreground tabular-nums">
-                      包含 {s.line_ids.length} 条线路 · 创建于 {stamp(s.created)}
+                      包含 {s.line_ids.length} 条线路 · {s.external_ids?.length ?? 0} 个外部代理 · 创建于 {stamp(s.created)}
                     </p>
                   </div>
                   <div className="flex flex-wrap gap-1.5">
+                    <Badge variant="secondary">{s.routing_profile_id
+                      ? routing.profiles?.find((p) => p.id === s.routing_profile_id)?.name ?? s.routing_profile_id
+                      : "经典基础模板"}</Badge>
                     {s.policy?.max_devices && <Badge variant="secondary">限 {s.policy.max_devices} 台设备</Badge>}
                     {s.policy?.expires_at && <Badge variant={s.policy.expires_at <= state.time ? "destructive" : "secondary"}>
                       {s.policy.expires_at <= state.time ? "已过期" : "到期"} · {stamp(s.policy.expires_at)}
@@ -643,7 +648,8 @@ export function SecuritySettings({
                       await saved();
                       close();
                     }}>
-                      <SubscriptionFields name={s.name} policy={s.policy} lines={state.lines} selected={s.line_ids} />
+                      <SubscriptionFields name={s.name} policy={s.policy} lines={state.lines} selected={s.line_ids}
+                        externals={state.externals} selectedExternals={s.external_ids || []} profileId={s.routing_profile_id} />
                     </Modal>
                   )} />
                   <div className="flex flex-wrap gap-2">

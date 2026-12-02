@@ -1478,4 +1478,30 @@ mod tests {
         assert!(backup(&manager, "agent").is_err());
         assert_eq!(fs::read_dir(archive.parent().unwrap()).unwrap().count(), 1);
     }
+
+    #[tokio::test]
+    async fn client_routing_countries_and_hardlinked_snapshots_backup_and_restore() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let m = installation(root.path())?;
+        let routing = m.path("var/lib/chain-panel/client-routing");
+        let snap1 = routing.join("snapshots/snapshot-one");
+        let snap2 = routing.join("snapshots/snapshot-two");
+        fs::create_dir_all(&snap1)?;
+        fs::create_dir_all(&snap2)?;
+        fs::write(routing.join("countries.yaml"), "overrides:\n  external:e1: US\n")?;
+        fs::write(snap1.join("ls-private.yaml"), "payload:\n  - '+.lan'\n")?;
+        fs::hard_link(snap1.join("ls-private.yaml"), snap2.join("ls-private.yaml"))?;
+        let archive = backup(&m, "panel")?;
+        fs::remove_dir_all(&routing)?;
+        restore(&m, &archive, true).await?;
+        assert_eq!(
+            fs::read_to_string(routing.join("countries.yaml"))?,
+            "overrides:\n  external:e1: US\n"
+        );
+        assert_eq!(
+            fs::read_to_string(snap2.join("ls-private.yaml"))?,
+            "payload:\n  - '+.lan'\n"
+        );
+        Ok(())
+    }
 }

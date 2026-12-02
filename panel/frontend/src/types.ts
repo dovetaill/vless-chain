@@ -16,7 +16,14 @@ export interface Traffic {
   blocked: boolean;
   days: Record<string, [number, number]>;
 }
+export interface CountryTag {
+  code: string | null;
+  name: string;
+  flag: string;
+  source: "manual" | "geoip" | "name" | "unknown";
+}
 export interface NodeInfo {
+  country?: CountryTag;
   id: string;
   name: string;
   host: string;
@@ -46,6 +53,7 @@ export interface NodeInfo {
   };
 }
 export interface External {
+  country?: CountryTag;
   id: string;
   name: string;
   url: string;
@@ -150,6 +158,7 @@ export interface PaymentAdjustment {
   operator?: Operator | null;
 }
 export interface Line {
+  country?: CountryTag;
   plan_eligible?: boolean;
   customer_plan_id?: string | null;
   multiplier?: number;
@@ -220,6 +229,7 @@ export interface SubscriptionRejection {
   reason: string;
 }
 export interface PanelState {
+  countries_error?: string | null;
   resources?: Resource[];
   version?: string;
   agent_version?: string | null;
@@ -243,6 +253,8 @@ export interface PanelState {
     id: string;
     name: string;
     line_ids: string[];
+    external_ids?: string[];
+    routing_profile_id?: string | null;
     created: number;
     policy?: SubscriptionPolicy;
     active_client_count?: number;
@@ -289,3 +301,64 @@ export interface Preview {
 export interface Resource { id:string; name:string; members:string[]; monthly_gib:number|null; mbps:number|null; reset_day:number; reset_hour:number; timezone:string; }
 export interface Source { id:string; name:string; category:string; url:string; auto_apply:boolean; checked_at:number; applied_at:number; error:string; active:{count:number;excluded_count:number;excluded:string[]}|null; pending:{count:number;excluded_count:number;excluded:string[]}|null; added:number|null; removed:number|null; }
 export interface AccessPolicy { restricted:boolean; sources:string[]; domains:string[]; denied_ports:number[]; udp:string; udp_ports:number[]; max_connections:number|null; max_client_ips?:number|null; }
+
+export interface RoutingProfile {
+  id: string;
+  name: string;
+  mode: "Minimal" | "Complex";
+  delivery_mode: "HybridProviders" | "SingleFileInline";
+  region_group_type: "url-test" | "select" | "fallback";
+  base_routing: "Whitelist" | "GfwOnly";
+  enabled_module_ids: string[];
+  enabled_services: string[];
+  custom_rules: string[];
+  auto_test_group: boolean;
+  sticky_claude: boolean;
+  sticky_openai: boolean;
+  sticky_google_ai: boolean;
+  ai_cn_direct: boolean;
+  ai_global_proxy: boolean;
+  clash_rule_patches: boolean;
+  adblock_reject: boolean;
+  apple_icloud_direct: boolean;
+  block_overseas_quic: boolean;
+  enable_geodata_rules: boolean;
+  dns_enabled: boolean;
+  sniffer_enabled: boolean;
+  ipv6: boolean;
+  allow_lan: boolean;
+}
+export interface RoutingModule {
+  id: string;
+  name: string;
+  description: string;
+  stage: "stage1_intranet" | "stage2_direct_keep" | "stage3_block_patch" | "stage4_ai" | "stage5_service";
+  platform: "all" | "desktop_only";
+  default_enabled: boolean;
+  fake_ip_filter: string[];
+  local_proxies: Record<string, unknown>[];
+  allow_rules: string[];
+  rules: string[];
+  when_disabled_allow_rules: string[];
+}
+export interface RoutingPreview {
+  yaml: string;
+  group_names: string[];
+  rule_count: number;
+  provider_count: number;
+  warnings: string[];
+  match_result: { index: number; rule: string; target: string } | null;
+}
+export interface RoutingSource {
+  set_id: string;
+  name: string;
+  behavior: "classical" | "domain" | "ipcidr";
+  url: string;
+}
+export interface RoutingSources {
+  settings: { auto_sync: boolean; interval_hours: number; mirror: "github" | "jsdelivr"; custom_sources: RoutingSource[] };
+  active_snapshot_id: string | null;
+  last_sync_at: number;
+  syncing: boolean;
+  sources: (RoutingSource & { category: string; count: number; checked_at: number; updated_at: number; last_error: string | null; sha256: string | null })[];
+}

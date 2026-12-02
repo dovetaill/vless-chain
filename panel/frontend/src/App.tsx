@@ -53,6 +53,7 @@ import { Dialog, DialogContent, DialogTitle, DialogTrigger } from "@/components/
 import { api, ApiError } from "./api";
 import { LineEditor } from "./components/line-editor";
 import { AccessDialog } from "./components/access-dialog";
+import { ClientRouting } from "./components/client-routing";
 import { SecuritySettings } from "./components/security-settings";
 import { Maintenance, activeMaintenanceKey } from "./components/maintenance";
 import { Dashboard } from "./components/dashboard";
@@ -87,6 +88,7 @@ const pages = [
   { id: "lines", label: "代理", group: "业务概览", icon: Waypoints },
   { id: "customers", label: "客户与收款", group: "业务概览", icon: Users },
   { id: "nodes", label: "外部代理", group: "网络与规则", icon: Globe },
+  { id: "routing", label: "分流订阅", group: "网络与规则", icon: SlidersHorizontal },
   { id: "resources", label: "资源额度", group: "网络与规则", icon: Gauge },
   { id: "rules", label: "网站规则", group: "网络与规则", icon: ShieldCheck },
   { id: "fleet", label: "多机总控", group: "运维与系统", icon: Server },
@@ -1117,6 +1119,7 @@ export function App() {
                 )}
                 {page === "resources" && <Resources state={state} saved={refresh} />}
                 {page === "rules" && <RulesLibrary />}
+                {page === "routing" && admin && !remotePanel && <ClientRouting state={state} saved={refresh} />}
 
                 {page === "nodes" && (
                   <ExternalNodes state={state} saved={refresh} apply={() => apply()}

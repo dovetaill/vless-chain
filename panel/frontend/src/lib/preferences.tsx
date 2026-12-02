@@ -18,21 +18,21 @@ export const workspaceModes = [
     label: "自用精简",
     shortLabel: "自用",
     description: "侧栏优先展示代理、外部落地、总览与设置，其余模块收纳在展开菜单中。",
-    pages: ["lines", "nodes", "dashboard", "settings"],
+    pages: ["lines", "nodes", "routing", "dashboard", "settings"],
   },
   {
     id: "small",
     label: "小型运营",
     shortLabel: "小型运营",
     description: "平铺展示全部 9 个功能模块，按日常开通与运维动线排序。",
-    pages: ["dashboard", "lines", "customers", "nodes", "fleet", "monitoring", "resources", "rules", "settings"],
+    pages: ["dashboard", "lines", "customers", "nodes", "routing", "fleet", "monitoring", "resources", "rules", "settings"],
   },
   {
     id: "business",
     label: "商业运营",
     shortLabel: "商业运营",
     description: "优先置顶客户账务、代理交付与多机总控，适合多节点租赁团队。",
-    pages: ["dashboard", "customers", "lines", "fleet", "monitoring", "nodes", "resources", "rules", "settings"],
+    pages: ["dashboard", "customers", "lines", "fleet", "monitoring", "nodes", "routing", "resources", "rules", "settings"],
   },
 ] as const;
 

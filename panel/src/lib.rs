@@ -1,5 +1,6 @@
 pub mod access;
 pub mod acme;
+pub mod client_routing;
 pub mod ctl;
 pub mod task;
 pub mod compiler;

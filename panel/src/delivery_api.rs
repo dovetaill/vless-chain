@@ -32,7 +32,12 @@ pub async fn external_export(
 #[derive(Deserialize)]
 pub struct SubscriptionInput {
     name: String,
+    #[serde(default)]
     line_ids: Vec<String>,
+    #[serde(default)]
+    external_ids: Vec<String>,
+    #[serde(default)]
+    routing_profile_id: Option<String>,
     #[serde(default)]
     policy: SubscriptionPolicy,
 }
@@ -42,11 +47,18 @@ pub struct SubscriptionSettings {
     name: String,
     policy: SubscriptionPolicy,
     line_ids: Option<Vec<String>>,
+    external_ids: Option<Vec<String>>,
+    routing_profile_id: Option<String>,
 }
 
-fn validate_lines(doc: &Document, ids: &[String]) -> Result<()> {
-    ensure!(!ids.is_empty(), "请至少选择一条代理线路");
-    ensure!(ids.iter().all(|id| doc.lines.iter().any(|line| &line.id == id)), "订阅引用了不存在的代理线路");
+fn normalize_members(sub: &mut Subscription, lines: &[Line], externals: &[External]) -> Result<()> {
+    for ids in [&mut sub.line_ids, &mut sub.external_ids] {
+        let mut seen = BTreeSet::new();
+        ids.retain(|id| seen.insert(id.clone()));
+    }
+    ensure!(!sub.line_ids.is_empty() || !sub.external_ids.is_empty(), "请至少选择一条代理线路或外部代理");
+    ensure!(sub.line_ids.iter().all(|id| lines.iter().any(|l| &l.id == id)), "订阅引用了不存在的代理线路");
+    ensure!(sub.external_ids.iter().all(|id| externals.iter().any(|e| &e.id == id)), "订阅引用了不存在的外部代理");
     Ok(())
 }
 
@@ -69,53 +81,57 @@ fn normalize_policy(policy: &mut SubscriptionPolicy) -> Result<()> {
     Ok(())
 }
 
-impl SubscriptionSettings {
-    fn normalize(&mut self) -> Result<()> {
-        ensure!(!self.name.trim().is_empty() && self.name.len() <= 120, "订阅名称无效");
-        normalize_policy(&mut self.policy)
-    }
+fn normalize_settings(name: &str, policy: &mut SubscriptionPolicy) -> Result<()> {
+    ensure!(!name.trim().is_empty() && name.len() <= 120, "订阅名称无效");
+    normalize_policy(policy)
 }
 
 pub async fn subscribe(
     State(app): State<App>,
-    Json(input): Json<SubscriptionInput>,
+    Json(mut input): Json<SubscriptionInput>,
 ) -> ApiResult<Json<Value>> {
-    let mut settings = SubscriptionSettings { name: input.name, policy: input.policy, line_ids: None };
-    settings.normalize()?;
+    normalize_settings(&input.name, &mut input.policy)?;
     let token = secret();
-    let subscription = Subscription {
-        id: id(),
-        name: settings.name,
+    let id = id();
+    let mut subscription = Subscription {
+        id: id.clone(),
+        name: input.name,
         token_hash: digest(&token),
         line_ids: input.line_ids,
+        external_ids: input.external_ids,
+        routing_profile_id: input.routing_profile_id.and_then(normalize_routing_profile_id),
         created: now(),
-        policy: settings.policy,
+        policy: input.policy,
         clients: Vec::new(),
         rejected: Vec::new(),
     };
-    edit(&app, |d| {
+    edit_with_connection(&app, |d, conn| {
         ensure!(d.subscriptions.len() < 100, "最多创建 100 个订阅");
-        validate_lines(d, &subscription.line_ids)?;
-        d.subscriptions.push(subscription.clone());
+        routing_api::check_binding(conn, subscription.routing_profile_id.as_deref())?;
+        normalize_members(&mut subscription, &d.lines, &d.externals)?;
+        d.subscriptions.push(subscription);
         Ok(())
     })?;
     Ok(Json(
-        json!({"id":subscription.id,"path":format!("/subscription/{token}")}),
+        json!({"id":id,"path":format!("/subscription/{token}")}),
     ))
 }
 
-fn subscription_mut<'a>(doc: &'a mut Document, id: &str) -> Result<&'a mut Subscription> {
-    doc.subscriptions.iter_mut().find(|s| s.id == id).context("订阅不存在或已撤销")
+fn subscription_mut<'a>(subscriptions: &'a mut [Subscription], id: &str) -> Result<&'a mut Subscription> {
+    subscriptions.iter_mut().find(|s| s.id == id).context("订阅不存在或已撤销")
 }
 
 pub async fn update_subscription(
     State(app): State<App>, Path(id): Path<String>, Json(mut settings): Json<SubscriptionSettings>,
 ) -> ApiResult<Json<Value>> {
-    settings.normalize()?;
-    edit(&app, |doc| {
-        if let Some(ids) = &settings.line_ids { validate_lines(doc, ids)?; }
-        let s = subscription_mut(doc, &id)?;
+    normalize_settings(&settings.name, &mut settings.policy)?;
+    edit_with_connection(&app, |doc, conn| {
+        let s = subscription_mut(&mut doc.subscriptions, &id)?;
         if let Some(ids) = settings.line_ids { s.line_ids = ids; }
+        if let Some(ids) = settings.external_ids { s.external_ids = ids; }
+        normalize_members(s, &doc.lines, &doc.externals)?;
+        if let Some(id) = settings.routing_profile_id { s.routing_profile_id = normalize_routing_profile_id(id); }
+        routing_api::check_binding(conn, s.routing_profile_id.as_deref())?;
         s.name = settings.name;
         s.policy = settings.policy;
         trim_clients(s, now());
@@ -129,7 +145,7 @@ pub struct ClientKey { key: String }
 
 pub async fn unbind_client(State(app): State<App>, Path(id): Path<String>, Json(client): Json<ClientKey>) -> ApiResult<Json<Value>> {
     edit(&app, |doc| {
-        let s = subscription_mut(doc, &id)?;
+        let s = subscription_mut(&mut doc.subscriptions, &id)?;
         let index = s.clients.iter().position(|c| c.key == client.key).context("设备绑定不存在")?;
         s.clients.remove(index);
         Ok(())
@@ -140,7 +156,7 @@ pub async fn unbind_client(State(app): State<App>, Path(id): Path<String>, Json(
 pub async fn rotate_subscription(State(app): State<App>, Path(id): Path<String>) -> ApiResult<Json<Value>> {
     let token = secret();
     edit(&app, |doc| {
-        subscription_mut(doc, &id)?.token_hash = digest(&token);
+        subscription_mut(&mut doc.subscriptions, &id)?.token_hash = digest(&token);
         Ok(())
     })?;
     Ok(Json(json!({"path":format!("/subscription/{token}")})))
@@ -148,7 +164,7 @@ pub async fn rotate_subscription(State(app): State<App>, Path(id): Path<String>)
 
 pub async fn reset_subscription_clients(State(app): State<App>, Path(id): Path<String>) -> ApiResult<Json<Value>> {
     edit(&app, |doc| {
-        let s = subscription_mut(doc, &id)?;
+        let s = subscription_mut(&mut doc.subscriptions, &id)?;
         s.clients.clear();
         s.rejected.clear();
         Ok(())
@@ -213,6 +229,7 @@ pub(super) fn normalize_bindings(sub: &mut Subscription) {
 }
 
 fn subscription_userinfo(doc: &Document, sub: &Subscription, at: u64) -> Option<String> {
+    if !sub.external_ids.is_empty() { return None; }
     let id = sub.line_ids.first()?;
     let lease = plans::lease(doc, id);
     let expiry = lease.map(|r| r.expires_at).filter(|&t| t > 0);
@@ -240,18 +257,84 @@ fn subscription_userinfo(doc: &Document, sub: &Subscription, at: u64) -> Option<
 }
 
 #[derive(Deserialize)]
-struct FormatQuery { format: Option<SubscriptionFormat> }
+struct FormatQuery {
+    #[serde(default, deserialize_with = "subscription_format")]
+    format: Option<SubscriptionFormat>,
+}
+
+fn subscription_format<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<SubscriptionFormat>, D::Error> {
+    use serde::de::IntoDeserializer;
+    let value = String::deserialize(d)?;
+    if value == "links" { Ok(Some(SubscriptionFormat::Uri)) }
+    else { SubscriptionFormat::deserialize(value.as_str().into_deserializer()).map(Some) }
+}
+
+pub(super) fn ordered_members<'a, T: 'a>(
+    ids: &'a [String], members: impl Iterator<Item = (&'a String, &'a T)>,
+) -> impl Iterator<Item = &'a T> {
+    let mut available: HashMap<_, _> = if ids.is_empty() { HashMap::new() } else { members.collect() };
+    // Old subscriptions could list the same line more than once.
+    ids.iter().filter_map(move |id| available.remove(id))
+}
+
+fn commit_pull(store: &mut Store, index: usize, next: Subscription) -> ApiResult<()> {
+    write_subscription_runtime(&store.conn, &next).context("保存订阅拉取记录失败").context(StatusCode::INTERNAL_SERVER_ERROR)?;
+    store.doc.subscriptions[index] = next;
+    Ok(())
+}
+
+fn authorize_pull(store: &mut Store, index: usize, client: &SubscriptionClient, ua: &str) -> ApiResult<Subscription> {
+    let at = client.last_seen;
+    let mut next = store.doc.subscriptions[index].clone();
+    trim_clients(&mut next, at);
+    let policy = &next.policy;
+    let matches = |keywords: &[String]| keywords.iter().any(|word| ua.contains(&word.to_lowercase()));
+    let denied = if policy.expires_at.is_some_and(|exp| at >= exp) {
+        Some(("订阅已过期", "此订阅链接已过期"))
+    } else if matches(&policy.blocked_ua) {
+        Some(("禁止的客户端或浏览器", "当前客户端或浏览器被禁止拉取此订阅"))
+    } else if !policy.allowed_ua.is_empty() && !matches(&policy.allowed_ua) {
+        Some(("非允许的客户端", "请使用允许的代理客户端更新订阅"))
+    } else if policy.max_devices.is_some_and(|limit| {
+        let active = next.clients.partition_point(|c| active_client(c, at));
+        active >= limit && !next.clients[..active].iter().any(|c| c.key == client.key)
+    }) {
+        Some(("超出设备数量上限", "订阅绑定设备数量已达上限"))
+    } else {
+        None
+    };
+    if let Some((reason, message)) = denied {
+        next.rejected.insert(0, SubscriptionRejection {
+            at, ip: client.ip.clone(), user_agent: client.user_agent.clone(), device: client.device.clone(), reason: reason.into(),
+        });
+        next.rejected.truncate(16);
+        commit_pull(store, index, next)?;
+        return Err(error(StatusCode::FORBIDDEN, message));
+    }
+    Ok(next)
+}
+
+fn record_pull(store: &mut Store, id: &str, token_hash: &str, mut client: SubscriptionClient, ua: &str) -> ApiResult<()> {
+    let index = store.doc.subscriptions.iter().position(|s| s.id == id && equal(&s.token_hash, token_hash))
+        .ok_or_else(|| error(StatusCode::NOT_FOUND, "订阅不存在或已撤销"))?;
+    client.last_seen = now();
+    let mut next = authorize_pull(store, index, &client, ua)?;
+    if let Some(i) = next.clients.iter().position(|c| c.key == client.key) {
+        let previous = next.clients.remove(i);
+        client.first_seen = previous.first_seen.min(client.first_seen);
+        client.pulls = previous.pulls.saturating_add(1);
+    }
+    let at = client.last_seen;
+    next.clients.insert(0, client);
+    trim_clients(&mut next, at);
+    commit_pull(store, index, next)
+}
 
 pub async fn subscription(State(app): State<App>, Path(token): Path<String>, request: Request) -> ApiResult<Response> {
     let at = now();
     let peer = client_ip_from_request(&request);
     rental_public::count_request(&PULLS, peer, at, 60, "订阅拉取")?;
     let token_hash = digest(&token);
-    let mut store = app.store.lock().unwrap();
-    let index = store.doc.subscriptions.iter().position(|s| equal(&s.token_hash, &token_hash))
-        .ok_or_else(|| error(StatusCode::NOT_FOUND, "订阅不存在或已撤销"))?;
-    let mut next = store.doc.subscriptions[index].clone();
-    trim_clients(&mut next, at);
     let headers = request.headers();
     let ip = peer.to_string();
     let user_agent = client_header(headers, "user-agent", 200);
@@ -269,58 +352,45 @@ pub async fn subscription(State(app): State<App>, Path(token): Path<String>, req
         Some(hash) => format!("hwid:{hash}"),
     };
     let ua = user_agent.to_lowercase();
-    let matches = |keywords: &[String]| keywords.iter().any(|word| ua.contains(&word.to_lowercase()));
-    let policy = &next.policy;
-    let recent = next.clients.iter().position(|c| c.key == key);
-    let already_active = recent.is_some_and(|i| active_client(&next.clients[i], at));
-    let denied = if policy.expires_at.is_some_and(|exp| at >= exp) {
-        Some(("订阅已过期", "此订阅链接已过期"))
-    } else if matches(&policy.blocked_ua) {
-        Some(("禁止的客户端或浏览器", "当前客户端或浏览器被禁止拉取此订阅"))
-    } else if !policy.allowed_ua.is_empty() && !matches(&policy.allowed_ua) {
-        Some(("非允许的客户端", "请使用允许的代理客户端更新订阅"))
-    } else if !already_active && policy.max_devices.is_some_and(|limit|
-        next.clients.iter().filter(|c| active_client(c, at)).count() >= limit) {
-        Some(("超出设备数量上限", "订阅绑定设备数量已达上限"))
-    } else {
-        None
-    };
-
-    let result = if let Some((reason, message)) = denied {
-        next.rejected.insert(0, SubscriptionRejection { at, ip, user_agent, device, reason: reason.into() });
-        next.rejected.truncate(16);
-        Err(error(StatusCode::FORBIDDEN, message))
-    } else {
-        let doc = store.doc.applied_view();
-        let lines = doc.lines.iter().filter(|l| next.line_ids.contains(&l.id) && l.enabled).collect::<Vec<_>>();
+    let client = SubscriptionClient { key, ip, user_agent, device, first_seen: at, last_seen: at, pulls: 1 };
+    let (id, line_ids, doc, externals, userinfo, format, routing) = {
+        let mut store = app.store.lock().unwrap();
+        let index = store.doc.subscriptions.iter().position(|s| equal(&s.token_hash, &token_hash))
+            .ok_or_else(|| error(StatusCode::NOT_FOUND, "订阅不存在或已撤销"))?;
+        let next = authorize_pull(&mut store, index, &client, &ua)?;
         let query = axum::extract::Query::<FormatQuery>::try_from_uri(request.uri())
             .map_err(|e| error(StatusCode::BAD_REQUEST, &e.body_text()))?;
         let format = query.format.unwrap_or_else(|| SubscriptionFormat::for_ua(&ua));
-        let (mime, filename, body) = format.render(&lines, &doc)?;
-        let mut response = body.into_response();
-        let headers = response.headers_mut();
-        headers.insert("content-type", HeaderValue::from_static(mime));
-        headers.insert("content-disposition", HeaderValue::from_static(filename));
-        headers.insert("vary", HeaderValue::from_static("User-Agent"));
-        headers.insert("profile-update-interval", HeaderValue::from_static("24"));
-        if let Some(info) = subscription_userinfo(&store.doc, &next, at) {
-            headers.insert("subscription-userinfo", HeaderValue::from_str(&info).context("订阅用量头无效")?);
-        }
-        let (first_seen, pulls) = recent
-            .map(|i| {
-                let c = next.clients.remove(i);
-                (c.first_seen, c.pulls)
-            })
-            .unwrap_or((at, 0));
-        next.clients.insert(0, SubscriptionClient {
-            key, ip, user_agent, device, first_seen, last_seen: at, pulls: pulls.saturating_add(1),
-        });
-        trim_clients(&mut next, at);
-        Ok(response)
+        let routing = match (&next.routing_profile_id, format) {
+            (Some(pid), SubscriptionFormat::Mihomo) => Some(routing_api::CompileState::load(&mut store, &app, pid, None)?),
+            _ => None,
+        };
+        let externals = ordered_members(&next.external_ids, store.doc.externals.iter().map(|e| (&e.id, e)))
+            .cloned().collect::<Vec<_>>();
+        let userinfo = subscription_userinfo(&store.doc, &next, at);
+        (next.id, next.line_ids, store.doc.applied_view(), externals, userinfo, format, routing)
     };
-    write_subscription_runtime(&store.conn, &next).context("保存订阅拉取记录失败").context(StatusCode::INTERNAL_SERVER_ERROR)?;
-    store.doc.subscriptions[index] = next;
-    result
+
+    let (mime, filename, body) = if let Some(routing) = routing {
+        let base = routing_api::provider_base(&request, &token_hash);
+        let compiled = routing.render(app.clone(), doc, line_ids, externals, base, None).await?;
+        ("application/yaml; charset=utf-8", "attachment; filename=chain-panel.yaml", compiled.yaml)
+    } else {
+        let enabled = doc.lines.iter().filter(|l| l.enabled).map(|l| (&l.id, l));
+        let lines = ordered_members(&line_ids, enabled).collect::<Vec<_>>();
+        format.render_mixed(&lines, &externals, &doc)?
+    };
+    let mut response = body.into_response();
+    let headers = response.headers_mut();
+    headers.insert("content-type", HeaderValue::from_static(mime));
+    headers.insert("content-disposition", HeaderValue::from_static(filename));
+    headers.insert("vary", HeaderValue::from_static("User-Agent"));
+    headers.insert("profile-update-interval", HeaderValue::from_static("24"));
+    if let Some(info) = userinfo {
+        headers.insert("subscription-userinfo", HeaderValue::from_str(&info).context("订阅用量头无效")?);
+    }
+    record_pull(&mut app.store.lock().unwrap(), &id, &token_hash, client, &ua)?;
+    Ok(response)
 }
 pub fn alerts(doc: &Document) -> Vec<Value> {
     let mut alerts = vec![];
@@ -357,10 +427,20 @@ mod tests {
     async fn issued(dir: &std::path::Path) -> (App, String, String) {
         let app = fleet_api::tests::app(dir);
         app.store.lock().unwrap().doc = rental_public::tests::document();
-        let input = serde_json::from_value(json!({"name":"测试订阅","line_ids":["one"]})).unwrap();
-        let Json(result) = subscribe(State(app.clone()), Json(input)).await.unwrap();
+        let (id, token) = issue(&app, json!({"name":"测试订阅","line_ids":["one"]})).await;
+        (app, id, token)
+    }
+
+    async fn issue(app: &App, input: Value) -> (String, String) {
+        let Json(result) = subscribe(State(app.clone()), Json(serde_json::from_value(input).unwrap())).await.unwrap();
         let token = result["path"].as_str().unwrap().strip_prefix("/subscription/").unwrap().to_owned();
-        (app, result["id"].as_str().unwrap().to_owned(), token)
+        (result["id"].as_str().unwrap().to_owned(), token)
+    }
+
+    async fn members(app: &App, id: &str, mut fields: Value) -> ApiResult<Json<Value>> {
+        fields["name"] = json!("订阅");
+        fields["policy"] = json!({});
+        update_subscription(State(app.clone()), Path(id.into()), Json(serde_json::from_value(fields)?)).await
     }
 
     async fn pull(app: &App, token: &str, ip: &str, ua: &str, hwid: &str) -> ApiResult<Response> {
@@ -375,6 +455,150 @@ mod tests {
     async fn policy(app: &App, id: &str, value: Value) {
         let input = serde_json::from_value(json!({"name":"新名称","policy":value})).unwrap();
         let Json(_) = update_subscription(State(app.clone()), Path(id.into()), Json(input)).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn client_routing_external_only_and_mixed_subscriptions_export_in_member_order() -> Result<()> {
+        use base64::{Engine, engine::general_purpose::STANDARD};
+        use percent_encoding::percent_decode_str;
+        let dir = tempfile::tempdir()?;
+        let app = fleet_api::tests::app(dir.path());
+        let mut doc = rental_public::tests::document();
+        for line in &mut doc.applied_lines { line.name = "同名".into(); }
+        let vmess = json!({"v":"2","ps":"旧名称","net":"tcp","add":"vm.example","port":"1443",
+            "id":id(),"aid":0,"scy":"auto","tls":"tls","fp":"firefox","alpn":"h2","udp":false});
+        let https = "https://user:p%40ss@ext.example:8443?sni=tls.example&tfo=true&allowInsecure=true";
+        let mut draft = doc.lines[0].clone();
+        draft.id = "draft".into();
+        let mut disabled = doc.applied_lines[0].clone();
+        disabled.id = "disabled".into();
+        disabled.enabled = false;
+        doc.lines.extend([draft, disabled.clone()]);
+        doc.applied_lines.push(disabled);
+        doc.externals = vec![
+            External { id:"vm".into(), name:"同名".into(), url:format!("vmess://{}", STANDARD.encode(vmess.to_string())) },
+            External { id:"web".into(), name:"REJECT-DROP".into(), url:format!("{https}#old") },
+        ];
+        app.store.lock().unwrap().doc = doc;
+        let (id, token) = issue(&app, json!({"name":"外部订阅","external_ids":["web","vm","web"],"routing_profile_id":" preset-minimal "})).await;
+        for mixed in [false, true] {
+            let expected = if mixed {
+                let Json(_) = members(&app, &id, json!({"line_ids":["draft","two","disabled","one","two"]})).await.unwrap();
+                vec!["同名","同名 · one","REJECT-DROP · web","同名 · vm"]
+            } else {
+                vec!["REJECT-DROP · web","同名"]
+            };
+            let view = &snapshot(&app.store.lock().unwrap())["subscriptions"][0];
+            assert_eq!(view["line_ids"], if mixed { json!(["draft","two","disabled","one"]) } else { json!([]) });
+            assert_eq!(view["external_ids"], json!(["web","vm"]));
+            assert_eq!(view["routing_profile_id"], "preset-minimal");
+            if mixed {
+                let mut store = app.store.lock().unwrap();
+                store.doc.subscriptions[0].line_ids.push("two".into());
+                store.save()?;
+                store.doc = load_document(&store.conn)?;
+            }
+            let web = expected.len() - 2;
+            for ua in ["Mihomo", "Loon", "sing-box"] {
+                let response = pull(&app, &token, "192.0.2.61", ua, "same-device").await.unwrap();
+                assert!(!response.headers().contains_key("subscription-userinfo"));
+                let body = axum::body::to_bytes(response.into_body(), 65536).await?;
+                if ua == "Loon" {
+                    let decoded = String::from_utf8(STANDARD.decode(body)?)?;
+                    let links: Vec<_> = decoded.lines().collect();
+                    assert_eq!(links.len(), expected.len());
+                    for (i, link) in links[..=web].iter().enumerate() {
+                        let (base, name) = link.split_once('#').unwrap();
+                        assert_eq!(percent_decode_str(name).decode_utf8()?, expected[i]);
+                        if i == web { assert_eq!(base, https); }
+                        else { assert_eq!(url::Url::parse(base)?.port(), Some(444 - i as u16)); }
+                    }
+                    let data: Value = serde_json::from_slice(&STANDARD.decode(links[web + 1].strip_prefix("vmess://").unwrap())?)?;
+                    let mut renamed = vmess.clone();
+                    renamed["ps"] = json!(expected[web + 1]);
+                    assert_eq!(data, renamed);
+                } else {
+                    let (nodes, name) = if ua == "Mihomo" {
+                        (serde_yaml_ng::from_slice::<Value>(&body)?["proxies"].clone(), "name")
+                    } else { (serde_json::from_slice::<Value>(&body)?["outbounds"].clone(), "tag") };
+                    let nodes = nodes.as_array().unwrap();
+                    assert_eq!(nodes.iter().map(|n| n[name].as_str().unwrap()).collect::<Vec<_>>(), expected);
+                    assert_eq!(nodes[web]["password"], "p@ss");
+                    if ua == "sing-box" {
+                        assert_eq!(nodes[web]["tls"]["insecure"], true);
+                        assert_eq!(nodes[web]["tcp_fast_open"], true);
+                        assert_eq!(nodes[web + 1]["network"], "tcp");
+                    }
+                }
+            }
+        }
+        let Json(_) = members(&app, &id, json!({"line_ids":["one"],"routing_profile_id":"preset-complex"})).await.unwrap();
+        let response = pull(&app, &token, "192.0.2.61", "Mihomo", "same-device").await.unwrap();
+        assert!(!response.headers().contains_key("subscription-userinfo"));
+        assert_eq!(app.store.lock().unwrap().doc.subscriptions[0].routing_profile_id.as_deref(), Some("preset-complex"));
+        let Json(_) = members(&app, &id, json!({"external_ids":[],"routing_profile_id":"  "})).await.unwrap();
+        assert!(pull(&app, &token, "192.0.2.61", "Mihomo", "same-device").await.unwrap().headers().contains_key("subscription-userinfo"));
+        let sub = &load_document(&app.store.lock().unwrap().conn)?.subscriptions[0];
+        assert_eq!(sub.routing_profile_id, None);
+        assert!(serde_json::to_value(sub)?.get("external_ids").is_none());
+        assert_eq!(sub.clients[0].pulls, 8);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn incompatible_member_fails_the_entire_pull_and_empty_subscription_can_be_repaired() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let (app, mixed, token) = issued(dir.path()).await;
+        let Json(ext) = add_external(State(app.clone()), Json(ExternalInput { name:"上游 SSR".into(),
+            url:"{type: ssr, server: proxy.example, port: 443, cipher: aes-128-cfb, password: test, obfs: plain, protocol: origin}".into() })).await.unwrap();
+        let ext_id = ext["id"].as_str().unwrap();
+        let (only, shell_token) = issue(&app, json!({"name":"外部订阅","external_ids":[ext_id]})).await;
+        let Json(_) = members(&app, &mixed, json!({"external_ids":[ext_id]})).await.unwrap();
+        let Json(single) = external_export(State(app.clone()), Path(ext_id.into())).await.unwrap();
+        assert_eq!(single["share"], ext["url"]);
+        assert!(single["share"].as_str().unwrap().starts_with("mihomo://"));
+        let response = pull(&app, &token, "192.0.2.62", "Mihomo", "device").await.unwrap();
+        let body: Value = serde_yaml_ng::from_slice(&axum::body::to_bytes(response.into_body(), 65536).await?)?;
+        assert_eq!(body["proxies"][1]["type"], "ssr");
+        assert_eq!(body["proxies"][1]["obfs"], "plain");
+        let before = app.store.lock().unwrap().doc.subscriptions.clone();
+        for ua in ["Loon", "sing-box"] {
+            let err = pull(&app, &token, "192.0.2.62", ua, "device").await.unwrap_err();
+            assert_eq!(err.0, StatusCode::BAD_REQUEST);
+            assert!(err.1.contains("上游 SSR") && err.1.contains("Mihomo"));
+        }
+        for (fields, message) in [
+            (json!({"line_ids":["missing"]}), "订阅引用了不存在的代理线路"),
+            (json!({"external_ids":["missing"]}), "订阅引用了不存在的外部代理"),
+            (json!({"line_ids":[],"external_ids":[]}), "请至少选择一条代理线路或外部代理"),
+        ] {
+            let err = members(&app, &mixed, fields.clone()).await.unwrap_err();
+            assert_eq!((err.0, err.1.as_str()), (StatusCode::BAD_REQUEST, message));
+            let mut input = fields;
+            input["name"] = json!("无效订阅");
+            let err = subscribe(State(app.clone()), Json(serde_json::from_value(input)?)).await.unwrap_err();
+            assert_eq!((err.0, err.1.as_str()), (StatusCode::BAD_REQUEST, message));
+        }
+        {
+            let store = app.store.lock().unwrap();
+            assert_eq!(store.doc.subscriptions, before);
+            assert_eq!(load_document(&store.conn)?.subscriptions, before);
+        }
+        let Json(_) = remove_external(State(app.clone()), Path(ext_id.into())).await.unwrap();
+        {
+            let mut store = app.store.lock().unwrap();
+            store.doc = load_document(&store.conn)?;
+            assert!(store.doc.subscriptions.iter().all(|s| s.external_ids.is_empty()));
+            assert!(store.doc.subscriptions[1].line_ids.is_empty());
+        }
+        assert!(pull(&app, &token, "192.0.2.62", "Mihomo", "device").await.is_ok());
+        let err = pull(&app, &shell_token, "192.0.2.62", "Mihomo", "device").await.unwrap_err();
+        assert_eq!((err.0, err.1.as_str()), (StatusCode::BAD_REQUEST, "没有已应用且启用的代理线路或外部代理"));
+        assert!(members(&app, &only, json!({})).await.is_err());
+        assert!(app.store.lock().unwrap().doc.subscriptions[1].clients.is_empty());
+        let Json(_) = members(&app, &only, json!({"line_ids":["two"]})).await.unwrap();
+        pull(&app, &shell_token, "192.0.2.62", "Mihomo", "device").await.unwrap();
+        Ok(())
     }
 
     #[tokio::test]
@@ -633,6 +857,47 @@ mod tests {
         app.store.lock().unwrap().doc.applied_lines.clear();
         assert!(pull(&app, &token, peer, "Mihomo", "a").await.unwrap_err().1.contains("没有已应用且启用的代理线路"));
         assert_eq!(app.store.lock().unwrap().doc.subscriptions[0], before);
+    }
+
+    #[tokio::test]
+    async fn commit_rechecks_device_slots_and_token_after_rendering() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let (app, id, token) = issued(dir.path()).await;
+        let hash = digest(&token);
+        policy(&app, &id, json!({"max_devices":1})).await;
+        let device = |key: &str| SubscriptionClient {
+            key:format!("hwid:{key}"), ip:"192.0.2.63".into(), user_agent:"Mihomo".into(),
+            device:key.into(), first_seen:now(), last_seen:now(), pulls:1,
+        };
+        {
+            let mut store = app.store.lock().unwrap();
+            for key in ["a", "b"] { authorize_pull(&mut store, 0, &device(key), "mihomo").unwrap(); }
+            record_pull(&mut store, &id, &hash, device("a"), "mihomo").unwrap();
+            let before = store.doc.subscriptions.clone();
+            store.conn.execute_batch("PRAGMA query_only=ON")?;
+            assert_eq!(record_pull(&mut store, &id, &hash, device("b"), "mihomo").unwrap_err().0, StatusCode::INTERNAL_SERVER_ERROR);
+            assert_eq!(store.doc.subscriptions, before);
+            store.conn.execute_batch("PRAGMA query_only=OFF")?;
+            assert_eq!(record_pull(&mut store, &id, &hash, device("b"), "mihomo").unwrap_err().0, StatusCode::FORBIDDEN);
+            record_pull(&mut store, &id, &hash, device("a"), "mihomo").unwrap();
+            let sub = &load_document(&store.conn)?.subscriptions[0];
+            assert_eq!(sub.clients.len(), 1);
+            assert_eq!(sub.clients[0].pulls, 2);
+            assert_eq!(sub.rejected[0].reason, "超出设备数量上限");
+        }
+        let Json(_) = rotate_subscription(State(app.clone()), Path(id.clone())).await.unwrap();
+        {
+            let mut store = app.store.lock().unwrap();
+            let before = store.doc.subscriptions.clone();
+            assert_eq!(record_pull(&mut store, &id, &hash, device("a"), "mihomo").unwrap_err().0, StatusCode::NOT_FOUND);
+            assert_eq!(store.doc.subscriptions, before);
+        }
+        let rotated_hash = app.store.lock().unwrap().doc.subscriptions[0].token_hash.clone();
+        let Json(_) = revoke(State(app.clone()), Path(id.clone())).await.unwrap();
+        let mut store = app.store.lock().unwrap();
+        assert_eq!(record_pull(&mut store, &id, &rotated_hash, device("a"), "mihomo").unwrap_err().0, StatusCode::NOT_FOUND);
+        assert!(load_document(&store.conn)?.subscriptions.is_empty());
+        Ok(())
     }
 
     #[tokio::test]

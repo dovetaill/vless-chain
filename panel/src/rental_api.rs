@@ -793,7 +793,7 @@ mod tests {
         doc.applied_lines = doc.lines.clone();
         doc.subscriptions.push(Subscription { id: "original-subscription".into(), name: "旧订阅".into(),
             token_hash: "original-subscription-hash".into(), line_ids: vec!["a".into()], created: 1_800_000_000,
-            policy: Default::default(), clients: vec![], rejected: vec![] });
+            ..Default::default() });
         let before = serde_json::to_value(&doc).unwrap();
         let mut legacy = before.clone();
         legacy.as_object_mut().unwrap().remove("rental_orders");

@@ -1,5 +1,6 @@
 import { AccessPolicyEditor } from "./sharing";
 import { AccessDialog } from "./access-dialog";
+import { BatchCountryDialog, CountriesYamlDialog, CountryBadgePicker } from "./country-picker";
 import { Diagnostics } from "./diagnostics";
 import { useState } from "react";
 import {
@@ -33,7 +34,7 @@ import type { Line, PanelState } from "../types";
 import { expiringSoon, lineEndpoint, lowQuota, matchesLine } from "../lib/business";
 import { Button } from "./ui/button";
 import { Badge } from "./ui/badge";
-import { Card, CardFooter, CardHeader, CardHeading, CardTable, CardTitle } from "./ui/card";
+import { Card, CardFooter, CardHeader, CardHeading, CardTable, CardTitle, CardToolbar } from "./ui/card";
 import { Input } from "./ui/input";
 import { LegacyConfigs } from "./legacy-configs";
 import { CopyButton, Empty, Modal, PathView, Pagination, download, errorText, protocolNames } from "./shared";
@@ -157,7 +158,7 @@ export function ExportDialog({
 
 const PAGE_SIZE = 50;
 type ProxyDialog = {
-  kind: "remove" | "unlimited" | "renew" | "limits" | "export" | "subscription" | "rental" | "query" | "diagnostics";
+  kind: "remove" | "unlimited" | "renew" | "limits" | "export" | "subscription" | "rental" | "query" | "diagnostics" | "countries";
   ids: string[];
   bulk: boolean;
 };
@@ -191,6 +192,7 @@ export function ProxyList({
   const [page, setPage] = useState(1);
   const [selected, setSelected] = useState<string[]>([]);
   const [modal, setModal] = useState<ProxyDialog | null>(null);
+  const [yamlOpen, setYamlOpen] = useState(false);
   const [policyId, setPolicyId] = useState<string>();
   const policyLine = state.lines.find((line) => line.id === policyId);
   const [error, setError] = useState("");
@@ -265,6 +267,7 @@ export function ProxyList({
     if (!line) return null;
     const done = modal.bulk ? completed : saved;
     switch (modal.kind) {
+      case "countries": return <BatchCountryDialog title="批量设置线路地区" targets={modal.ids.map((id) => `line:${id}`)} saved={done} close={close} />;
       case "renew": return <RenewalDialog lines={targets} state={state} saved={done} close={close} />;
       case "limits": return <LimitsDialog lines={targets} saved={done} close={close} />;
       case "subscription": return <AccessDialog selected={modal.ids} state={state} saved={saved} close={close} />;
@@ -308,7 +311,17 @@ export function ProxyList({
             {lines.length} / {all.length}
           </Badge>
         </CardHeading>
+        {admin && !remote && <CardToolbar>
+          <Button size="sm" variant="outline" onClick={() => setYamlOpen(true)}><FileText />地区源码 (YAML)</Button>
+        </CardToolbar>}
       </CardHeader>
+
+      {admin && !remote && state.countries_error && (
+        <div role="alert" className="flex flex-wrap items-center justify-between gap-2 border-b border-amber-500/30 bg-amber-500/10 px-5 py-3 text-sm text-amber-800 dark:text-amber-300">
+          <span className="min-w-0 break-words">地区配置读取失败，当前使用最近有效配置。{state.countries_error}</span>
+          <Button size="sm" variant="outline" onClick={() => setYamlOpen(true)}>打开 YAML 修复</Button>
+        </div>
+      )}
 
       {admin && <LegacyConfigs state={state} saved={saved} apply={() => apply()} />}
 
@@ -448,6 +461,7 @@ export function ProxyList({
           <span className="mr-1 text-xs font-semibold text-primary">
             已选 {chosen.length} 条
           </span>
+          {admin && !remote && <Button variant="outline" size="sm" onClick={() => openDialog("countries", chosen, true)}>设置地区</Button>}
           {admin && (
             <>
               <Button
@@ -617,6 +631,8 @@ export function ProxyList({
                         <p className="break-all text-[13px] font-semibold text-foreground">
                           {line.name}
                         </p>
+                        {admin && !remote && <CountryBadgePicker target={`line:${line.id}`} country={line.country}
+                          saved={saved} openYaml={() => setYamlOpen(true)} />}
                         <Badge variant="secondary" appearance="light" size="xs">
                           {billing
                             ? state.customers.find(
@@ -881,6 +897,7 @@ export function ProxyList({
       </CardFooter>
 
       {renderDialog()}
+      {yamlOpen && <CountriesYamlDialog saved={saved} close={() => setYamlOpen(false)} />}
       {policyLine && <AccessPolicyEditor line={policyLine} now={state.time} close={() => setPolicyId(undefined)} saved={saved} />}
     </Card>
   );

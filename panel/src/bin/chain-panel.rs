@@ -1,13 +1,16 @@
 use anyhow::{Context, Result};
 use axum::{
     Extension, Json, Router,
-    extract::{DefaultBodyLimit, Path, Request, State},
+    extract::{DefaultBodyLimit, Path, Request, State, rejection::JsonRejection},
     http::{HeaderMap, HeaderValue, StatusCode, Uri},
     middleware::{self, Next},
     response::{IntoResponse, Response},
     routing::{delete, get, post},
 };
 use chain_panel::{compiler::*, model::*, runtime::*};
+use chain_panel::client_routing::country::{self, CountriesConfig, CountriesStore};
+use chain_panel::client_routing::{modules::{self, RoutingModule}, sync as routing_sync};
+use routing_sync::{Settings as RoutingSettings, SyncPlan, SyncReport, SyncStatus};
 use chain_panel::security::{Actor, Role, Session, digest, equal};
 use chain_panel::traffic_sync::{self, Heartbeat, Incoming, Page};
 use rusqlite::{Connection, OptionalExtension};
@@ -35,6 +38,8 @@ macro_rules! ensure {
 
 #[path = "../delivery_api.rs"]
 mod delivery_api;
+#[path = "../routing_api.rs"]
+mod routing_api;
 #[path = "../rental_api.rs"]
 mod rental_api;
 #[path = "../plans_api.rs"]
@@ -55,19 +60,36 @@ mod sharing_api;
 struct Store {
     conn: Connection,
     doc: Document,
-    compiled: std::cell::OnceCell<Result<BTreeMap<String, Value>, String>>,
+    compiled: SnapshotCache,
+}
+#[derive(Default)]
+struct SnapshotCache {
+    configs: std::cell::OnceCell<Result<BTreeMap<String, Value>, String>>,
+    // A document edit invalidates compiled node configs independently of the last valid YAML.
+    countries: CountriesStore,
 }
 fn open_panel_database(path: &std::path::Path) -> Result<Connection> {
     let conn = Connection::open(path)?;
     conn.execute_batch(
         "PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA busy_timeout=5000;
          CREATE TABLE IF NOT EXISTS state(id INTEGER PRIMARY KEY,body TEXT NOT NULL);
+         CREATE TABLE IF NOT EXISTS client_routing_state(key TEXT PRIMARY KEY, body TEXT NOT NULL);
          CREATE TABLE IF NOT EXISTS subscription_runtime(id TEXT PRIMARY KEY,body TEXT NOT NULL);
          CREATE TABLE IF NOT EXISTS resource_ledgers(customer INTEGER NOT NULL,pool_id TEXT NOT NULL,body TEXT NOT NULL,PRIMARY KEY(customer,pool_id));
          CREATE TABLE IF NOT EXISTS operator_audit_log(seq INTEGER PRIMARY KEY AUTOINCREMENT,body TEXT NOT NULL);
          DROP TRIGGER IF EXISTS state_preserve_operations_insert;
          DROP TRIGGER IF EXISTS state_preserve_operations_update;",
     )?;
+    let tx = conn.unchecked_transaction()?;
+    for (key, body) in [
+        ("settings", serde_json::to_string(&RoutingSettings::default())?),
+        ("sync_status", serde_json::to_string(&SyncStatus::default())?),
+        ("modules", serde_json::to_string(&modules::presets())?),
+        ("profiles", serde_json::to_string(&chain_panel::client_routing::compiler::preset_profiles())?),
+    ] {
+        tx.execute("INSERT INTO client_routing_state(key,body) VALUES(?1,?2) ON CONFLICT(key) DO NOTHING", (key, body))?;
+    }
+    tx.commit()?;
     Ok(conn)
 }
 fn write_subscription_runtime(conn: &Connection, sub: &Subscription) -> Result<()> {
@@ -154,7 +176,7 @@ fn load_document(conn: &Connection) -> Result<Document> {
 impl Store {
     fn save(&mut self) -> Result<()> {
         Self::save_document(&self.conn, &mut self.doc)?;
-        self.compiled.take();
+        self.compiled.configs.take();
         Ok(())
     }
     fn save_document(conn: &Connection, doc: &mut Document) -> Result<()> {
@@ -175,7 +197,7 @@ impl Store {
     fn commit(&mut self, mut doc: Document) -> Result<()> {
         Self::save_document(&self.conn, &mut doc).context(StatusCode::INTERNAL_SERVER_ERROR)?;
         self.doc = doc;
-        self.compiled.take();
+        self.compiled.configs.take();
         Ok(())
     }
 }
@@ -195,6 +217,11 @@ struct App {
     apply_timeout: u64,
     local_agent: Arc<tokio::sync::Mutex<chain_panel::local_agent::LocalAgent>>,
     local_url: String,
+}
+impl App {
+    fn countries_path(&self) -> PathBuf {
+        self.token_file.parent().unwrap().join("client-routing/countries.yaml")
+    }
 }
 #[derive(Debug)]
 struct ApiError(StatusCode, String);
@@ -378,9 +405,9 @@ async fn guard(State(app): State<App>, mut request: Request, next: Next) -> Resp
         .headers_mut()
         .insert("referrer-policy", HeaderValue::from_static("no-referrer"));
     response.headers_mut().insert("content-security-policy",HeaderValue::from_static("default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'"));
-    response
-        .headers_mut()
-        .insert("cache-control", HeaderValue::from_static("no-store"));
+    if !(path.starts_with("/ruleset/") && matches!(response.status(), StatusCode::OK | StatusCode::NOT_MODIFIED)) {
+        response.headers_mut().insert("cache-control", HeaderValue::from_static("no-store"));
+    }
     response
 }
 
@@ -504,6 +531,9 @@ async fn logout(State(app): State<App>, headers: HeaderMap) -> Response {
     r
 }
 fn edit<T>(app: &App, f: impl FnOnce(&mut Document) -> Result<T>) -> ApiResult<T> {
+    edit_with_connection(app, |doc, _| f(doc))
+}
+fn edit_with_connection<T>(app: &App, f: impl FnOnce(&mut Document, &Connection) -> Result<T>) -> ApiResult<T> {
     let mut store = app.store.lock().unwrap();
     if store.doc.busy() {
         return Err(error(
@@ -512,22 +542,31 @@ fn edit<T>(app: &App, f: impl FnOnce(&mut Document) -> Result<T>) -> ApiResult<T
         ));
     }
     let mut next = store.doc.clone();
-    let result = f(&mut next)?;
+    let result = f(&mut next, &store.conn)?;
     store.commit(next)?;
     Ok(result)
 }
 fn snapshot(store: &Store) -> Value {
     let doc = &store.doc;
-    let compiled = store.compiled.get_or_init(|| compile(doc).map_err(|e| format!("{e:#}")));
+    let countries = &store.compiled.countries;
+    let cfg = countries.config();
+    let compiled = store.compiled.configs.get_or_init(|| compile(doc).map_err(|e| format!("{e:#}")));
     let configs = compiled.as_ref().ok();
     let at = now();
     let nodes:Vec<Value>=doc.nodes.iter().map(|n|json!({"id":n.id,"name":n.name,"host":n.host,"target":n.reality.target,"server_name":n.reality.server_name,
-        "seen":n.seen,"online":now().saturating_sub(n.seen)<15,"report":n.report,"desired_revision":n.desired.as_ref().map(|d|&d.revision)})).collect();
+        "seen":n.seen,"online":now().saturating_sub(n.seen)<15,"report":n.report,"desired_revision":n.desired.as_ref().map(|d|&d.revision),
+        "country":country::resolve_node(n, cfg)})).collect();
+    let externals: Vec<_> = doc.externals.iter().map(|e| {
+        let mut view = json!(e);
+        view["country"] = json!(country::resolve_external(e, cfg));
+        view
+    }).collect();
     let lines: Vec<Value> = doc
         .lines
         .iter()
         .map(|l| {
             let mut v = serde_json::to_value(l).unwrap();
+            v["country"] = json!(country::resolve_line(l, doc, cfg));
             v["share"] = json!(share(l, doc).ok());
             v["plan_eligible"] = json!(chain_panel::plans::lease(doc, &l.id).is_none());
             let rental = chain_panel::rental::view(doc, l, now());
@@ -560,6 +599,7 @@ fn snapshot(store: &Store) -> Value {
         .subscriptions
         .iter()
         .map(|s| json!({"id":s.id,"name":s.name,"line_ids":s.line_ids,"created":s.created,
+            "external_ids":s.external_ids,"routing_profile_id":s.routing_profile_id,
             "policy":s.policy,"clients":s.clients,"rejected":s.rejected,
             "active_client_count":s.clients.iter().filter(|c| delivery_api::active_client(c, at)).count(),"total_client_count":s.clients.len()}))
         .collect();
@@ -569,12 +609,19 @@ fn snapshot(store: &Store) -> Value {
         "published":doc.applied_legacy_configs.contains(p) && doc.nodes.iter().find(|n| n.id == p.node_id).is_some_and(|n|
             n.report.applied && n.desired.as_ref().is_some_and(|d| d.revision == n.report.revision
                 && configs.as_ref().and_then(|c| c.get(&p.node_id)) == Some(&d.config)))})).collect();
-    let mut value = json!({"nodes":nodes,"externals":doc.externals,"lines":lines,"legacy_configs":legacy,"pending_imports":doc.pending_imports,"jobs":jobs,"checks":doc.checks,"busy":doc.busy(),"time":at,"subscriptions":subscriptions,"security":security_api::summary(&doc.security),"alerts":delivery_api::alerts(doc),"customers":doc.customers,"customer_plans":chain_panel::plans::view(doc,at),"payments":doc.payments,"rental_orders":doc.rental_orders,"payment_adjustments":doc.payment_adjustments,"renewal_contact":doc.renewal_contact,"resources":doc.resources.resources});
+    let mut value = json!({"nodes":nodes,"externals":externals,"lines":lines,"legacy_configs":legacy,"pending_imports":doc.pending_imports,"jobs":jobs,"checks":doc.checks,"busy":doc.busy(),"time":at,"subscriptions":subscriptions,"security":security_api::summary(&doc.security),"alerts":delivery_api::alerts(doc),"customers":doc.customers,"customer_plans":chain_panel::plans::view(doc,at),"payments":doc.payments,"rental_orders":doc.rental_orders,"payment_adjustments":doc.payment_adjustments,"renewal_contact":doc.renewal_contact,"resources":doc.resources.resources});
     if let Err(error) = compiled { value["compile_error"] = json!(error); }
+    if let Some(error) = countries.error() { value["countries_error"] = json!(error); }
     value
 }
 async fn state(State(app): State<App>) -> Json<Value> {
-    let mut value = snapshot(&app.store.lock().unwrap());
+    let mut value = {
+        let mut store = app.store.lock().unwrap();
+        let read = store.compiled.countries.refresh(&app.countries_path());
+        let mut view = snapshot(&store);
+        if let Err(error) = read { view["countries_error"] = json!(format!("{error:#}")); }
+        view
+    };
     let id = chain_panel::local_agent::node_id(app.token_file.parent().unwrap());
     value["local_node_id"] = json!(id.filter(|id| {
         value["nodes"]
@@ -616,6 +663,359 @@ async fn state_view(State(app): State<App>, Extension(actor): Extension<Actor>) 
     let Json(value) = state(State(app)).await;
     Json(chain_panel::security::state_for(value, &actor))
 }
+
+#[derive(Deserialize)]
+struct CountriesUpdate {
+    targets: Vec<String>,
+    country: Option<String>,
+}
+
+fn routing_json_error(err: JsonRejection) -> ApiError {
+    error(StatusCode::BAD_REQUEST, &err.body_text())
+}
+
+async fn update_countries(
+    State(app): State<App>,
+    input: Result<Json<CountriesUpdate>, JsonRejection>,
+) -> ApiResult<Json<Value>> {
+    let Json(input) = input.map_err(routing_json_error)?;
+    let path = app.countries_path();
+    let mut store = app.store.lock().unwrap();
+    let countries = &mut store.compiled.countries;
+    countries.refresh(&path).context(StatusCode::INTERNAL_SERVER_ERROR)?;
+    let mut cfg = countries.config().clone();
+    cfg.set_overrides(&input.targets, input.country.as_deref())?;
+    if let Some(err) = countries.error() {
+        return Err(error(StatusCode::CONFLICT, &format!("请先在源码模式修复 YAML 错误：{err}")));
+    }
+    if cfg != *countries.config() {
+        countries.save(&path, cfg.to_yaml()?, cfg).context(StatusCode::INTERNAL_SERVER_ERROR)?;
+    }
+    Ok(Json(json!({"etag":countries.etag()})))
+}
+
+async fn countries_raw(State(app): State<App>) -> ApiResult<Json<Value>> {
+    let path = std::path::absolute(app.countries_path()).context(StatusCode::INTERNAL_SERVER_ERROR)?;
+    let mut store = app.store.lock().unwrap();
+    let countries = &mut store.compiled.countries;
+    countries.refresh(&path).context(StatusCode::INTERNAL_SERVER_ERROR)?;
+    Ok(Json(json!({"path":path, "content":countries.content(), "etag":countries.etag(), "error":countries.error()})))
+}
+
+#[derive(Deserialize)]
+struct CountriesRawUpdate {
+    content: String,
+    expected_etag: Option<String>,
+}
+
+async fn save_countries_raw(
+    State(app): State<App>,
+    input: Result<Json<CountriesRawUpdate>, JsonRejection>,
+) -> ApiResult<Json<Value>> {
+    let Json(input) = input.map_err(routing_json_error)?;
+    ensure!(input.content.len() <= 256 * 1024, "YAML 内容不能超过 256 KiB");
+    let cfg: CountriesConfig = serde_yaml_ng::from_str(&input.content)?;
+    let path = app.countries_path();
+    let mut store = app.store.lock().unwrap();
+    let countries = &mut store.compiled.countries;
+    countries.refresh(&path).context(StatusCode::INTERNAL_SERVER_ERROR)?;
+    if input.expected_etag.as_deref().is_some_and(|tag| tag != countries.etag()) {
+        return Err(error(StatusCode::CONFLICT, "配置文件已在外部修改，请刷新后重试"));
+    }
+    countries.save(&path, input.content, cfg).context(StatusCode::INTERNAL_SERVER_ERROR)?;
+    Ok(Json(json!({"etag":countries.etag()})))
+}
+
+fn countries_routes() -> Router<App> {
+    Router::new()
+        .route("/api/routing/countries", post(update_countries))
+        .route("/api/routing/countries/raw", get(countries_raw).put(save_countries_raw))
+}
+
+type RoutingSyncLock = Arc<tokio::sync::Mutex<()>>;
+
+fn routing_read<T: serde::de::DeserializeOwned>(conn: &Connection, key: &str) -> Result<T> {
+    let body: String = conn
+        .query_row(
+            "SELECT body FROM client_routing_state WHERE key=?1",
+            [key],
+            |row| row.get(0),
+        )
+        .with_context(|| format!("读取客户端分流 {key}"))
+        .context(StatusCode::INTERNAL_SERVER_ERROR)?;
+    serde_json::from_str(&body)
+        .with_context(|| format!("解析客户端分流 {key}"))
+        .context(StatusCode::INTERNAL_SERVER_ERROR)
+}
+
+fn routing_write(conn: &Connection, key: &str, value: &impl serde::Serialize) -> Result<()> {
+    conn.execute(
+        "UPDATE client_routing_state SET body=?2 WHERE key=?1",
+        (key, serde_json::to_string(value)?),
+    )
+    .with_context(|| format!("保存客户端分流 {key}"))
+    .context(StatusCode::INTERNAL_SERVER_ERROR)?;
+    Ok(())
+}
+
+fn routing_sync_state(app: &App) -> Result<(RoutingSettings, SyncStatus)> {
+    let store = app.store.lock().unwrap();
+    Ok((
+        routing_read(&store.conn, "settings")?,
+        routing_read(&store.conn, "sync_status")?,
+    ))
+}
+
+async fn routing_sources(
+    State(app): State<App>,
+    Extension(lock): Extension<RoutingSyncLock>,
+) -> ApiResult<Json<Value>> {
+    let (settings, status) = routing_sync_state(&app)?;
+    let sources: Vec<_> = routing_sync::catalog(&settings).into_iter().map(|entry| {
+        let source = entry.source;
+        let state = status.sources.get(&source.set_id).cloned()
+            .unwrap_or_else(|| routing_sync::SourceStatus::unchecked(source.behavior));
+        json!({"set_id":source.set_id, "name":source.name, "category":entry.category, "url":source.url,
+            "behavior":state.behavior, "configured_behavior":source.behavior, "checked_at":state.checked_at,
+            "updated_at":state.updated_at, "sha256":state.sha256, "count":state.count, "last_error":state.last_error})
+    }).collect();
+    Ok(Json(
+        json!({"settings":settings, "active_snapshot_id":status.active_snapshot_id,
+        "last_sync_at":status.last_sync_at, "syncing":lock.try_lock().is_err(), "sources":sources}),
+    ))
+}
+
+async fn save_routing_settings(
+    State(app): State<App>,
+    input: Result<Json<RoutingSettings>, JsonRejection>,
+) -> ApiResult<Json<RoutingSettings>> {
+    let Json(settings) = input.map_err(routing_json_error)?;
+    routing_sync::validate_settings(&settings)?;
+    routing_write(&app.store.lock().unwrap().conn, "settings", &settings)?;
+    Ok(Json(settings))
+}
+
+async fn sync_routing_sources(
+    app: &App,
+    settings: RoutingSettings,
+    previous: SyncStatus,
+    plan: SyncPlan,
+) -> Result<SyncReport> {
+    let data_dir = app.token_file.parent().unwrap();
+    let candidate = plan.prepare(data_dir, previous).await?;
+    candidate.publish(|status| {
+        let mut store = app.store.lock().unwrap();
+        let tx = store.conn.transaction()?;
+        let current: RoutingSettings = routing_read(&tx, "settings")?;
+        if current.mirror != settings.mirror || current.custom_sources != settings.custom_sources {
+            return Err(anyhow::anyhow!("同步期间规则源设置已更改，请按新设置重试")
+                .context(StatusCode::CONFLICT));
+        }
+        routing_write(&tx, "sync_status", status)?;
+        tx.commit()?;
+        Ok(())
+    })
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RoutingSyncRequest {
+    source_ids: Option<Vec<String>>,
+}
+
+async fn start_routing_sync(
+    State(app): State<App>,
+    Extension(lock): Extension<RoutingSyncLock>,
+    input: Result<Json<RoutingSyncRequest>, JsonRejection>,
+) -> ApiResult<(StatusCode, Json<SyncReport>)> {
+    let Json(input) = input.map_err(routing_json_error)?;
+    let guard = lock
+        .try_lock_owned()
+        .map_err(|_| error(StatusCode::CONFLICT, "客户端规则正在同步"))?;
+    let (settings, previous) = routing_sync_state(&app)?;
+    let plan = SyncPlan::new(&settings, &input.source_ids.unwrap_or_default())?;
+    // Once accepted, finish publishing even if the admin's HTTP connection closes.
+    let report = tokio::spawn(async move {
+        let _guard = guard;
+        sync_routing_sources(&app, settings, previous, plan).await
+    })
+    .await
+    .context(StatusCode::INTERNAL_SERVER_ERROR)?
+    .map_err(|e| ApiError::from_error(e, StatusCode::INTERNAL_SERVER_ERROR))?;
+    let status = if report.cleanup_error.is_some() {
+        StatusCode::INTERNAL_SERVER_ERROR
+    } else if report.success {
+        StatusCode::OK
+    } else if report.results.iter().any(|r| r.success) {
+        StatusCode::MULTI_STATUS
+    } else {
+        StatusCode::BAD_GATEWAY
+    };
+    Ok((status, Json(report)))
+}
+
+async fn routing_schedule(
+    app: App,
+    lock: RoutingSyncLock,
+    stop: tokio_util::sync::CancellationToken,
+) {
+    if cfg!(test) {
+        return;
+    }
+    let mut timer = tokio::time::interval_at(
+        tokio::time::Instant::now() + Duration::from_secs(5),
+        Duration::from_secs(60),
+    );
+    timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut recover = true;
+    loop {
+        tokio::select! { biased; _ = stop.cancelled() => return, _ = timer.tick() => {} }
+        let Ok(_guard) = lock.try_lock() else {
+            continue;
+        };
+        let work = async {
+            let (settings, status) = routing_sync_state(&app)?;
+            if recover {
+                if let Err(e) = routing_sync::recover_snapshots(
+                    app.token_file.parent().unwrap(),
+                    status.active_snapshot_id.as_deref(),
+                ) {
+                    eprintln!("客户端分流快照清理失败：{e:#}");
+                }
+                recover = false;
+            }
+            if settings.auto_sync
+                && now().saturating_sub(status.last_sync_at)
+                    >= u64::from(settings.interval_hours) * 3600
+            {
+                let plan = SyncPlan::new(&settings, &[])?;
+                let report = sync_routing_sources(&app, settings, status, plan).await?;
+                for source in report.results {
+                    if let Some(e) = source.status.last_error {
+                        eprintln!("客户端规则源 {} 同步失败：{e}", source.set_id);
+                    }
+                }
+                if let Some(e) = report.cleanup_error {
+                    eprintln!("客户端分流快照清理失败：{e}");
+                }
+            }
+            Ok::<_, anyhow::Error>(())
+        };
+        tokio::select! { biased; _ = stop.cancelled() => return, result = work => {
+            if let Err(e) = result { eprintln!("客户端规则同步失败：{e:#}"); }
+        } }
+    }
+}
+
+async fn routing_modules(State(app): State<App>) -> ApiResult<Json<Vec<RoutingModule>>> {
+    Ok(Json(routing_read(
+        &app.store.lock().unwrap().conn,
+        "modules",
+    )?))
+}
+
+fn edit_modules(
+    app: &App,
+    edit: impl FnOnce(&mut Vec<RoutingModule>) -> ApiResult<()>,
+) -> ApiResult<()> {
+    let store = app.store.lock().unwrap();
+    let mut modules = routing_read(&store.conn, "modules")?;
+    edit(&mut modules)?;
+    routing_write(&store.conn, "modules", &modules)?;
+    Ok(())
+}
+
+async fn save_routing_module(
+    State(app): State<App>,
+    body: axum::body::Bytes,
+) -> ApiResult<Json<RoutingModule>> {
+    let mut module = modules::module_from_json(&body)?;
+    if module.id.is_empty() {
+        module.id = id();
+    }
+    modules::validate_module(&module)?;
+    edit_modules(&app, |modules| {
+        if let Some(slot) = modules.iter_mut().find(|m| m.id == module.id) {
+            *slot = module.clone();
+        } else {
+            modules.push(module.clone());
+        }
+        Ok(())
+    })?;
+    Ok(Json(module))
+}
+
+async fn delete_routing_module(
+    State(app): State<App>,
+    Path(id): Path<String>,
+) -> ApiResult<Json<Value>> {
+    edit_modules(&app, |modules| {
+        let index = modules
+            .iter()
+            .position(|m| m.id == id)
+            .ok_or_else(|| error(StatusCode::NOT_FOUND, "未找到模块"))?;
+        modules.remove(index);
+        Ok(())
+    })?;
+    Ok(Json(json!({"id":id})))
+}
+
+async fn reset_routing_modules(State(app): State<App>) -> ApiResult<Json<Value>> {
+    edit_modules(&app, |modules| {
+        modules::reset_presets(modules);
+        Ok(())
+    })?;
+    Ok(Json(json!({"ok":true})))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ModulesRawUpdate {
+    content: String,
+}
+
+async fn routing_modules_raw(State(app): State<App>) -> ApiResult<Json<Value>> {
+    let modules: Vec<RoutingModule> = routing_read(&app.store.lock().unwrap().conn, "modules")?;
+    let yaml = serde_yaml_ng::to_string(&modules).context(StatusCode::INTERNAL_SERVER_ERROR)?;
+    Ok(Json(json!({"content":yaml})))
+}
+
+async fn save_routing_modules_raw(
+    State(app): State<App>,
+    input: Result<Json<ModulesRawUpdate>, JsonRejection>,
+) -> ApiResult<Json<Value>> {
+    let Json(input) = input.map_err(routing_json_error)?;
+    ensure!(input.content.len() <= 512 * 1024, "YAML 内容不能超过 512 KiB");
+    let modules = modules::modules_from_yaml(&input.content)?;
+    routing_write(&app.store.lock().unwrap().conn, "modules", &modules)?;
+    Ok(Json(json!({"count":modules.len()})))
+}
+
+fn routing_routes(lock: RoutingSyncLock) -> Router<App> {
+    Router::new()
+        .merge(routing_api::routes())
+        .route("/api/routing/sources", get(routing_sources))
+        .route(
+            "/api/routing/sources/settings",
+            axum::routing::put(save_routing_settings),
+        )
+        .route("/api/routing/sync", post(start_routing_sync))
+        .route(
+            "/api/routing/modules",
+            get(routing_modules).post(save_routing_module),
+        )
+        .route("/api/routing/modules/{id}", delete(delete_routing_module))
+        .route(
+            "/api/routing/modules/reset-presets",
+            post(reset_routing_modules),
+        )
+        .route(
+            "/api/routing/modules/raw",
+            get(routing_modules_raw).put(save_routing_modules_raw),
+        )
+        .layer(Extension(lock))
+}
+
 #[derive(Deserialize)]
 struct LocalInput {
     host: String,
@@ -902,6 +1302,7 @@ async fn remove_external(State(app): State<App>, Path(id): Path<String>) -> ApiR
             "外部节点仍被草稿或已发布线路引用"
         );
         d.externals.retain(|e| e.id != id);
+        for sub in &mut d.subscriptions { sub.external_ids.retain(|member| member != &id); }
         for r in &mut d.resources.resources {r.members.retain(|m|m!=&format!("external:{id}"));}
         Ok(())
     })?;
@@ -1591,7 +1992,7 @@ fn record_report(app: &App, id: String, headers: HeaderMap, mut report: Report, 
     n.report = report;
     n.seen = now();
     let desired = n.desired.clone();
-    if compile_changed { s.compiled.take(); }
+    if compile_changed { s.compiled.configs.take(); }
     if let Some(job) = s.doc.jobs.last().filter(|j| j.state == "degraded") {
         let restored = job.before.iter().all(|(id, old)| {
             s.doc
@@ -1702,6 +2103,393 @@ async fn web_asset(uri: Uri) -> Response {
 #[cfg(test)]
 mod web_tests {
     use super::*;
+
+    struct RoutingTestRequest(reqwest::RequestBuilder, Option<Router>);
+    impl RoutingTestRequest {
+        fn json(self, value: &impl serde::Serialize) -> Self {
+            Self(self.0.json(value), self.1)
+        }
+        async fn send(self) -> Result<reqwest::Response> {
+            use hyper::service::Service;
+            let Some(router) = self.1 else { return Ok(self.0.send().await?); };
+            let request: axum::http::Request<reqwest::Body> = self.0.build()?.try_into()?;
+            let response = hyper_util::service::TowerToHyperService::new(router)
+                .call(request.map(axum::body::Body::new)).await?;
+            let (parts, body) = response.into_parts();
+            Ok(axum::http::Response::from_parts(parts, axum::body::to_bytes(body, 1024 * 1024).await?).into())
+        }
+    }
+
+    #[tokio::test]
+    async fn client_routing_admin_api_persists_separately_and_reports_upstream_failure()
+    -> Result<()> {
+        use reqwest::Method;
+        let dir = tempfile::tempdir()?;
+        let db = dir.path().join("panel.db");
+        let app = fleet_api::tests::app(dir.path());
+        {
+            let mut store = app.store.lock().unwrap();
+            store.conn = open_panel_database(&db)?;
+            store.commit(rental_public::tests::document())?;
+        }
+        let document_body =
+            || {
+                app.store.lock().unwrap().conn.query_row(
+                    "SELECT body FROM state WHERE id=1",
+                    [],
+                    |r| r.get::<_, String>(0),
+                )
+            };
+        let original = document_body()?;
+        app.sessions.lock().unwrap().insert(
+            digest("batch3"),
+            Session {
+                actor: Actor::admin(),
+                expires: now() + 300,
+                delegated_by: None,
+            },
+        );
+        for role in [Role::Ops, Role::Finance, Role::Viewer] {
+            let id = format!("{role:?}");
+            let actor = Actor {
+                id: id.clone(),
+                name: id.clone(),
+                role,
+            };
+            app.store
+                .lock()
+                .unwrap()
+                .doc
+                .operator_members
+                .push(OperatorMember {
+                    id: id.clone(),
+                    name: id.clone(),
+                    role,
+                    token_hash: String::new(),
+                    created_at: now(),
+                    revoked_at: 0,
+                });
+            app.sessions.lock().unwrap().insert(
+                digest(&id),
+                Session {
+                    actor,
+                    expires: now() + 300,
+                    delegated_by: None,
+                },
+            );
+        }
+        let lock = RoutingSyncLock::default();
+        let router = routing_routes(lock.clone())
+            .layer(middleware::from_fn_with_state(app.clone(), guard))
+            .with_state(app.clone());
+        let stop = tokio_util::sync::CancellationToken::new();
+        let (addr, in_process, server) = match tokio::net::TcpListener::bind("127.0.0.1:0").await {
+            Ok(listener) => {
+                let addr = listener.local_addr()?.to_string();
+                let shutdown = stop.clone().cancelled_owned();
+                let server = tokio::spawn(async move {
+                    axum::serve(listener, router).with_graceful_shutdown(shutdown).await
+                });
+                (addr, None, Some(server))
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied =>
+                ("localhost".into(), Some(router), None),
+            Err(e) => return Err(e.into()),
+        };
+        let client = reqwest::Client::builder().no_proxy().build()?;
+        let request = |method, path: &str, user: &str| {
+            RoutingTestRequest(client
+                .request(method, format!("http://{addr}/api/routing/{path}"))
+                .header("x-chain-request", "1")
+                .header("cookie", format!("chain_session={user}")), in_process.clone())
+        };
+        let admin = |method, path: &str| request(method, path, "batch3");
+        for (method, path) in [
+            (Method::GET, "sources"),
+            (Method::PUT, "sources/settings"),
+            (Method::POST, "sync"),
+            (Method::GET, "modules"),
+            (Method::POST, "modules"),
+            (Method::DELETE, "modules/id"),
+            (Method::POST, "modules/reset-presets"),
+            (Method::GET, "modules/raw"),
+            (Method::PUT, "modules/raw"),
+            (Method::GET, "profiles"),
+            (Method::POST, "profiles"),
+            (Method::DELETE, "profiles/id"),
+            (Method::POST, "profiles/reset-presets"),
+            (Method::GET, "profiles/raw"),
+            (Method::PUT, "profiles/raw"),
+            (Method::POST, "preview"),
+        ] {
+            for user in ["Ops", "Finance", "Viewer"] {
+                assert_eq!(
+                    request(method.clone(), path, user).send().await?.status(),
+                    StatusCode::FORBIDDEN
+                );
+            }
+            assert_eq!(
+                request(method, path, "").send().await?.status(),
+                StatusCode::UNAUTHORIZED
+            );
+        }
+        let initial: Value = admin(Method::GET, "sources").send().await?.json().await?;
+        assert_eq!(initial["sources"].as_array().unwrap().len(), 44);
+        assert_eq!(initial["settings"]["interval_hours"], 24);
+        assert_eq!(initial["settings"]["auto_sync"], true);
+        assert_eq!(initial["active_snapshot_id"], Value::Null);
+        let mut settings = json!({"auto_sync":false,"interval_hours":168,"mirror":"jsdelivr",
+            "custom_sources":[{"set_id":"local-test","name":"SSRF","behavior":"classical","url":"https://localhost/test.list"}]});
+        admin(Method::PUT, "sources/settings")
+            .json(&settings)
+            .send()
+            .await?
+            .error_for_status()?;
+        settings["interval_hours"] = json!(0);
+        assert_eq!(
+            admin(Method::PUT, "sources/settings")
+                .json(&settings)
+                .send()
+                .await?
+                .status(),
+            StatusCode::BAD_REQUEST
+        );
+        assert_eq!(
+            admin(Method::POST, "sync")
+                .json(&json!({"source_ids":["typo"]}))
+                .send()
+                .await?
+                .status(),
+            StatusCode::BAD_REQUEST
+        );
+        let select = json!({"source_ids":["local-test"]});
+        {
+            let _guard = lock.lock().await;
+            let view: Value = admin(Method::GET, "sources").send().await?.json().await?;
+            assert_eq!(view["syncing"], true);
+            assert_eq!(
+                admin(Method::POST, "sync")
+                    .json(&select)
+                    .send()
+                    .await?
+                    .status(),
+                StatusCode::CONFLICT
+            );
+        }
+        let failed = admin(Method::POST, "sync").json(&select).send().await?;
+        assert_eq!(failed.status(), StatusCode::BAD_GATEWAY);
+        let failed: Value = failed.json().await?;
+        assert_eq!(failed["success"], false);
+        assert!(failed["error"].as_str().unwrap().contains("local-test"));
+        assert_eq!(failed["results"][0]["set_id"], "local-test");
+        let view: Value = admin(Method::GET, "sources").send().await?.json().await?;
+        let source = view["sources"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|s| s["set_id"] == "local-test")
+            .unwrap();
+        assert_eq!(source["last_error"], failed["results"][0]["last_error"]);
+        assert!(source["last_error"].as_str().unwrap().contains("公网"));
+        assert_eq!(view["syncing"], false);
+        assert_eq!(view["settings"]["interval_hours"], 168);
+
+        let raw: Value = admin(Method::GET, "modules/raw").send().await?.json().await?;
+        let yaml = raw["content"].as_str().unwrap().to_owned();
+        assert_eq!(modules::modules_from_yaml(&yaml)?, modules::presets());
+        let put_yaml = |text: String| {
+            admin(Method::PUT, "modules/raw").json(&json!({"content": text}))
+        };
+        let invalid = yaml.replace("DOMAIN-SUFFIX,qiludev.com,DIRECT", "MATCH,DIRECT");
+        let response = put_yaml(invalid).send().await?;
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        assert!(response.text().await?.contains("齐鲁内网"));
+        assert_eq!(
+            admin(Method::GET, "modules/raw")
+                .send()
+                .await?
+                .json::<Value>()
+                .await?["content"],
+            yaml
+        );
+        let mut custom = modules::presets().remove(1);
+        custom.id.clear();
+        custom.name = "测试出站".into();
+        let saved: RoutingModule = admin(Method::POST, "modules")
+            .json(&custom)
+            .send()
+            .await?
+            .error_for_status()?
+            .json()
+            .await?;
+        assert!(uuid::Uuid::parse_str(&saved.id).is_ok());
+        let mut edited = saved.clone();
+        edited.name = "已编辑".into();
+        admin(Method::POST, "modules")
+            .json(&edited)
+            .send()
+            .await?
+            .error_for_status()?;
+        admin(Method::DELETE, "modules/desktop-wired-nic")
+            .send()
+            .await?
+            .error_for_status()?;
+        admin(Method::POST, "modules/reset-presets")
+            .send()
+            .await?
+            .error_for_status()?;
+        let mut items: Vec<RoutingModule> =
+            admin(Method::GET, "modules").send().await?.json().await?;
+        assert_eq!(items.len(), 7);
+        assert!(items.contains(&edited) && items.contains(&modules::presets().remove(1)));
+        items.reverse();
+        put_yaml(serde_yaml_ng::to_string(&items)?)
+            .send()
+            .await?
+            .error_for_status()?;
+        assert_eq!(
+            routing_read::<Vec<RoutingModule>>(&open_panel_database(&db)?, "modules")?,
+            items
+        );
+        put_yaml("[]".into()).send().await?.error_for_status()?;
+        assert!(
+            routing_read::<Vec<RoutingModule>>(&open_panel_database(&db)?, "modules")?.is_empty()
+        );
+        assert_eq!(document_body()?, original);
+        stop.cancel();
+        if let Some(server) = server { server.await??; }
+        Ok(())
+    }
+
+    fn country_router(app: &App) -> Router {
+        app.sessions.lock().unwrap().insert(digest("batch2"), Session {
+            actor: Actor::admin(), expires: now() + 300, delegated_by: None,
+        });
+        countries_routes().route("/api/state", get(state_view))
+            .layer(middleware::from_fn_with_state(app.clone(), guard)).with_state(app.clone())
+    }
+
+    async fn country_request(router: &Router, method: &str, path: &str, body: Value) -> (StatusCode, Value) {
+        use axum::body::{Body, to_bytes};
+        use hyper::service::Service;
+        let request = Request::builder().method(method).uri(path).header("cookie", "chain_session=batch2")
+            .header("content-type","application/json").header("x-chain-request","1")
+            .body(if body.is_null() { Body::empty() } else { Body::from(body.to_string()) }).unwrap();
+        let response = hyper_util::service::TowerToHyperService::new(router.clone()).call(request).await.unwrap();
+        let status = response.status();
+        (status, serde_json::from_slice(&to_bytes(response.into_body(), 1024 * 1024).await.unwrap()).unwrap())
+    }
+
+    #[tokio::test]
+    async fn client_routing_overrides_leave_publication_and_desired_revision_intact() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = fleet_api::tests::app(dir.path());
+        let router = country_router(&app);
+        let mut doc = rental_public::tests::document();
+        doc.nodes[0].name = "香港".into();
+        for line in &mut doc.lines {
+            line.access.tls.mode = "auto".into();
+        }
+        doc.externals.push(External { id:"uk".into(), name:"sharon-hk-bage-uk".into(), url:"trojan://pass@relay.example:443".into() });
+        doc.lines[0].chain = vec!["external:uk".into()];
+        doc.applied_lines = doc.lines.clone();
+        doc.applied_externals = doc.externals.clone();
+        doc.nodes[0].desired = Some(Desired { revision:"published-revision".into(), config:compile(&doc).unwrap()["server"].clone() });
+        doc.applied_nodes = doc.nodes.clone();
+        app.store.lock().unwrap().commit(doc).unwrap();
+
+        let baseline = snapshot(&app.store.lock().unwrap());
+        assert_eq!(baseline["lines"][0]["published"], true);
+        assert_eq!(baseline["nodes"][0]["desired_revision"], "published-revision");
+        assert_eq!(baseline["nodes"][0]["country"]["code"], "HK");
+        assert_eq!(baseline["lines"][0]["country"]["code"], "GB");
+        assert_eq!(baseline["externals"][0]["country"]["code"], "GB");
+        let targets = ["line:one", "external:uk", "node:server"];
+        for (input, expected) in [(Some("lu"), "LU"), (None, "GB")] {
+            let (status, _) = country_request(&router, "POST", "/api/routing/countries",
+                json!({"targets":targets,"country":input})).await;
+            assert_eq!(status, StatusCode::OK);
+            let (status, view) = country_request(&router, "GET", "/api/state", Value::Null).await;
+            assert_eq!(status, StatusCode::OK);
+            let snapshot = snapshot(&app.store.lock().unwrap());
+            assert_eq!(snapshot["lines"][0]["published"], true);
+            assert_eq!(snapshot["nodes"][0]["desired_revision"], baseline["nodes"][0]["desired_revision"]);
+            assert_eq!(view["lines"][0], snapshot["lines"][0]);
+            assert_eq!(view["lines"][0]["country"]["code"], expected);
+            assert_eq!(view["externals"][0]["country"]["code"], expected);
+            assert_eq!(view["nodes"][0]["country"]["code"], if input.is_some() { "LU" } else { "HK" });
+            assert_eq!(view["lines"][0]["country"]["source"], if input.is_some() { "manual" } else { "name" });
+            for role in [Role::Ops, Role::Finance, Role::Viewer] {
+                let projected = chain_panel::security::state_for(view.clone(), &Actor { role, ..Actor::admin() });
+                assert!(projected["lines"][0].get("country").is_none() && projected["nodes"][0].get("country").is_none());
+                assert!(!role.allows("GET","/api/routing/countries/raw") && !role.allows("POST","/api/routing/countries"));
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn client_routing_yaml_rejects_bad_writes_detects_conflicts_and_recovers() {
+        const RAW: &str = "/api/routing/countries/raw";
+        const UPDATE: &str = "/api/routing/countries";
+        let dir = tempfile::tempdir().unwrap();
+        let app = fleet_api::tests::app(dir.path());
+        app.store.lock().unwrap().doc = rental_public::tests::document();
+        let router = country_router(&app);
+        let path = app.countries_path();
+        let (status, initial) = country_request(&router, "GET", RAW, Value::Null).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(initial["path"], json!(path));
+        assert!(!path.exists());
+        let yaml = "# keep my comment\noverrides: {'line:one': uk}\ncustom_keywords: {'My Keyword': hk}\n";
+        let (status, saved) = country_request(&router, "PUT", RAW, json!({"content":yaml,"expected_etag":initial["etag"]})).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(saved["etag"], digest(yaml));
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), yaml);
+        for (route, body) in [
+            (RAW,json!({"content":"overrides:\n  'line:one': \"unterminated\n"})),
+            (RAW,json!({"content":"overrides: {bad: US}"})),
+            (RAW,json!({"content":"overrides: {'node:n': ABC}"})),
+            (RAW,json!({"content":"typo: {}"})),
+            (RAW,json!({"content":" ".repeat(256 * 1024 + 1)})),
+            (UPDATE,json!({"targets":["line:one","bad:two"],"country":"US"})),
+            (UPDATE,json!({"targets":["external:ok"],"country":"9U"})),
+            (UPDATE,json!({"targets":["line:one"],"country":123})),
+        ] {
+            let method = if route == RAW { "PUT" } else { "POST" };
+            let (status, body) = country_request(&router, method, route, body).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+            assert!(!body["error"].as_str().unwrap().is_empty());
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), yaml);
+        }
+        let external_edit = yaml.replace("uk", "jp");
+        std::fs::write(&path, &external_edit).unwrap();
+        let (status, err) = country_request(&router, "PUT", RAW, json!({"content":yaml,"expected_etag":saved["etag"]})).await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert_eq!(err["error"], "配置文件已在外部修改，请刷新后重试");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), external_edit);
+        assert_eq!(country_request(&router,"GET","/api/state",Value::Null).await.1["lines"][0]["country"]["code"], "JP");
+        let broken = "overrides:\n  'line:one': \"jp\n";
+        std::fs::write(&path, broken).unwrap();
+        let (status, view) = country_request(&router, "GET", "/api/state", Value::Null).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(view["lines"][0]["country"]["code"], "JP");
+        let (_, raw) = country_request(&router, "GET", RAW, Value::Null).await;
+        assert!(raw["error"].as_str().unwrap().contains("at line"), "{raw}");
+        assert_eq!(view["countries_error"], raw["error"]);
+        assert_eq!(raw["content"], broken);
+        assert_eq!(raw["etag"], digest(broken));
+        assert_eq!(country_request(&router, "POST", UPDATE, json!({"targets":["line:one"],"country":null})).await.0, StatusCode::CONFLICT);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), broken);
+        assert_eq!(country_request(&router, "PUT", RAW, json!({"content":yaml,"expected_etag":raw["etag"]})).await.0, StatusCode::OK);
+        let (_, view) = country_request(&router, "GET", "/api/state", Value::Null).await;
+        assert!(view.get("countries_error").is_none());
+        assert_eq!(view["lines"][0]["country"]["code"], "GB");
+        assert_eq!(country_request(&router, "POST", UPDATE, json!({"targets":["line:one"],"country":""})).await.0, StatusCode::OK);
+        let (_, raw) = country_request(&router, "GET", RAW, Value::Null).await;
+        let cfg: CountriesConfig = serde_yaml_ng::from_str(raw["content"].as_str().unwrap()).unwrap();
+        assert_eq!(cfg.custom_keywords["my keyword"], "HK");
+        assert!(cfg.overrides.is_empty() && raw["error"].is_null());
+    }
 
     #[test]
     fn client_ip_uses_the_same_prefix_for_trusted_headers_and_direct_peers() {
@@ -1830,12 +2618,12 @@ mod web_tests {
         {
             let store = app.store.lock().unwrap();
             assert!(snapshot(&store).get("compile_error").is_none());
-            assert!(store.compiled.get().unwrap().is_ok());
+            assert!(store.compiled.configs.get().unwrap().is_ok());
         }
         edit(&app, |doc| {doc.nodes[0].report.system = json!({"listening_ports":"invalid"}); Ok(())}).unwrap();
         {
             let store = app.store.lock().unwrap();
-            assert!(store.compiled.get().is_none());
+            assert!(store.compiled.configs.get().is_none());
             assert!(snapshot(&store)["compile_error"].as_str().unwrap().contains("监听端口"));
         }
         let mut headers = HeaderMap::new();
@@ -1844,7 +2632,7 @@ mod web_tests {
         let response = record_report(&app, "server".into(), headers, Report { system: json!({"listening_ports":[]}), ..Default::default() }, Some(uuid::Uuid::new_v4())).unwrap();
         assert!(response.0.is_none());
         let store = app.store.lock().unwrap();
-        assert!(store.compiled.get().is_none());
+        assert!(store.compiled.configs.get().is_none());
         assert!(snapshot(&store).get("compile_error").is_none());
     }
 
@@ -2003,13 +2791,13 @@ mod web_tests {
         doc.nodes[0].report.revision = "applied".into();
         doc.nodes[0].report.applied = true;
         doc.nodes[0].report.running = true;
-        store.compiled.take();
+        store.compiled.configs.take();
         assert_eq!(snapshot(&store)["legacy_configs"][0]["published"], true);
         assert_eq!(publication_preview(&store.doc).unwrap()["affected_legacy_configs"], json!([]));
         store.doc.legacy_configs[0].config["inbounds"][0]["port"] = json!(12346);
         assert_eq!(publication_preview(&store.doc).unwrap()["affected_legacy_configs"], json!(["imported"]));
         store.doc.legacy_configs.clear();
-        store.compiled.take();
+        store.compiled.configs.take();
         assert!(changed(&store.doc, &compile(&store.doc).unwrap()).contains(&store.doc.nodes[0].id));
         let summary = snapshot(&store);
         assert_eq!(summary["legacy_configs"][0]["pending_delete"], true);
@@ -2115,6 +2903,7 @@ async fn run() -> Result<()> {
         WEB.get_file("index.html").is_some(),
         "缺少前端构建：请先在 frontend/ 执行 npm ci && npm run build，再重新编译 chain-panel"
     );
+    let routing_lock = RoutingSyncLock::default();
     let router = plans_api::routes(sharing_api::routes(diagnostics_api::routes(monitor_api::routes(fleet_api::routes(Router::new())))))
         .fallback(get(web_asset))
         .route("/api/login", post(login))
@@ -2142,6 +2931,8 @@ async fn run() -> Result<()> {
         )
         .route("/api/logout", post(logout))
         .route("/api/state", get(state_view))
+        .merge(countries_routes())
+        .merge(routing_routes(routing_lock.clone()))
         .route("/api/security/members", get(security_api::members).post(security_api::create_member))
         .route("/api/security/members/{id}/revoke", post(security_api::revoke_member))
         .route("/api/security/audit", get(security_api::audit))
@@ -2205,6 +2996,7 @@ async fn run() -> Result<()> {
         .with_state(app.clone());
     let local_app = app.clone();
     let monitor_stop = tokio_util::sync::CancellationToken::new();
+    let routing_task = tokio::spawn(routing_schedule(app.clone(), routing_lock, monitor_stop.clone()));
     let rules_task = tokio::spawn(sharing_api::run(app.clone(), monitor_stop.clone()));
     let monitor_task = tokio::spawn(monitor_api::run(app.clone(), monitor_stop.clone()));
     let local_task = tokio::spawn(async move {
@@ -2253,6 +3045,7 @@ async fn run() -> Result<()> {
     monitor_stop.cancel();
     let _ = monitor_task.await;
     let _ = rules_task.await;
+    let _ = routing_task.await;
     app.local_agent.lock().await.stop().await;
     flush_traffic_if_dirty(&app);
     let _ = app.store.lock().unwrap().conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");

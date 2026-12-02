@@ -657,58 +657,130 @@ impl SubscriptionFormat {
     }
 
     pub fn render(self, lines: &[&Line], doc: &Document) -> Result<(&'static str, &'static str, String)> {
-        ensure!(!lines.is_empty(), "没有已应用且启用的代理线路");
+        self.render_mixed(lines, &[], doc)
+    }
+
+    pub fn render_mixed(self, lines: &[&Line], externals: &[External], doc: &Document) -> Result<(&'static str, &'static str, String)> {
+        ensure!(!lines.is_empty() || !externals.is_empty(), "没有已应用且启用的代理线路或外部代理");
+        let mut names: std::collections::BTreeSet<String> =
+            ["代理选择", "自动选择", "DIRECT", "REJECT", "REJECT-DROP", "PASS", "PASS-RULE", "COMPATIBLE", "GLOBAL"].map(String::from).into();
+        let mut unique_name = |name: &str, id: &str| {
+            let mut name = name.to_owned();
+            while !names.insert(name.clone()) { name = format!("{name} · {id}"); }
+            name
+        };
         if matches!(self, Self::Uri) {
-            let links = lines.iter().map(|line| crate::compiler::share(line, doc)).collect::<Result<Vec<_>>>()?;
+            let mut links = Vec::with_capacity(lines.len() + externals.len());
+            for line in lines {
+                let name = unique_name(&line.name, &line.id);
+                ensure!(line.access.protocol != Protocol::Socks || !matches!(line.access.tls.mode.as_str(), "auto" | "manual"),
+                    "节点 {name} 的 SOCKS5 TLS 无法无损导出为标准分享链接，请使用 Mihomo 订阅");
+                links.push(crate::external::subscription_uri(&crate::compiler::share(line, doc)?, &name)?);
+            }
+            for ext in externals {
+                links.push(crate::external::subscription_uri(&ext.url, &unique_name(&ext.name, &ext.id))?);
+            }
             return Ok(("text/plain; charset=utf-8", "attachment; filename=chain-panel.txt", STANDARD.encode(links.join("\n"))));
         }
-        let mut names: std::collections::BTreeSet<String> =
-            ["代理选择", "自动选择", "DIRECT", "REJECT", "PASS", "GLOBAL"].map(String::from).into();
-        let mut proxies = Vec::with_capacity(lines.len());
+        let mut proxies = Vec::with_capacity(lines.len() + externals.len());
         for line in lines {
             let mut node = mihomo_node(line, doc)?;
-            let mut name = line.name.clone();
-            while !names.insert(name.clone()) { name = format!("{name} · {}", line.id); }
-            node["name"] = json!(name);
-            proxies.push(match self {
-                Self::Singbox => singbox_node(&node, &line.access.protocol)?,
-                _ => node,
-            });
+            node["name"] = json!(unique_name(&line.name, &line.id));
+            proxies.push(node);
+        }
+        for ext in externals {
+            proxies.push(crate::external::mihomo(&ext.url, &unique_name(&ext.name, &ext.id))?);
         }
         if matches!(self, Self::Singbox) {
-            return Ok(("application/json", "attachment; filename=chain-panel.json", serde_json::to_string(&json!({"outbounds":proxies}))?));
+            let outbounds = proxies.iter().map(singbox_node).collect::<Result<Vec<_>>>()?;
+            return Ok(("application/json", "attachment; filename=chain-panel.json", serde_json::to_string(&json!({"outbounds":outbounds}))?));
         }
         Ok(("application/yaml; charset=utf-8", "attachment; filename=chain-panel.yaml", mihomo_profile(proxies)?))
     }
 }
 
-fn singbox_node(node: &Value, protocol: &Protocol) -> Result<Value> {
-    let mut out = json!({"tag":node["name"], "type":protocol, "server":node["server"], "server_port":node["port"]});
-    for field in ["username", "password", "uuid", "flow"] {
-        if let Some(v) = node.get(field) { out[field] = v.clone(); }
+fn singbox_node(node: &Value) -> Result<Value> {
+    let unsupported = || format!("Sing-box 订阅暂不支持节点 {} 的协议或传输参数，请使用 Mihomo 订阅", node["name"]);
+    let kind = node["type"].as_str().unwrap_or("");
+    let outbound_type = match kind {
+        "ss" => "shadowsocks",
+        "socks5" => "socks",
+        "vless" | "vmess" | "trojan" | "http" | "tuic" | "hysteria2" => kind,
+        _ => bail!("{}（协议 {kind}）", unsupported()),
+    };
+    let v2ray = matches!(kind, "vless" | "vmess");
+    if v2ray && node["network"] != "tcp" {
+        bail!("{}（network: {}）", unsupported(), node["network"].to_string().to_uppercase());
     }
-    if node["udp"] == false { out["network"] = json!("tcp"); }
+    let quic = matches!(kind, "tuic" | "hysteria2");
+    let tls_enabled = node["tls"] == true || kind == "trojan" || quic;
+    let mut out = json!({"tag":node["name"], "type":outbound_type, "server":node["server"], "server_port":node["port"]});
     let mut tls = json!({"enabled":true});
-    if let Some(sni) = node.get("servername").or_else(|| node.get("sni")) { tls["server_name"] = sni.clone(); }
-    match protocol {
-        Protocol::Vless => {
-            ensure!(node["network"] == "tcp", "Sing-box 不支持线路 {} 的 XHTTP 传输，请使用 URI 或 Mihomo 订阅", node["name"]);
-            tls["utls"] = json!({"enabled":true,"fingerprint":node["client-fingerprint"]});
-            if let Some(r) = node.get("reality-opts") {
-                tls["reality"] = json!({"enabled":true,"public_key":r["public-key"],"short_id":r["short-id"]});
+    if kind == "tuic" {
+        ensure!(node["uuid"].is_string() && node["password"].is_string(), "{}（需要 TUIC v5 凭据）", unsupported());
+    }
+    for (key, value) in node.as_object().context("Mihomo 节点必须是对象")? {
+        match (kind, key.as_str()) {
+            (_, "type" | "name" | "server" | "port") => {}
+            (_, "udp") if value.is_boolean() && (kind != "http" || value == false) => {
+                if value == false && kind != "http" { out["network"] = json!("tcp"); }
             }
-            out["packet_encoding"] = node["packet-encoding"].clone();
+            (_, "tfo") if value.is_boolean() => out["tcp_fast_open"] = value.clone(),
+            ("vless" | "vmess", "network") => {} // TCP was checked above.
+            ("trojan", "network") if matches!(value.as_str(), Some("" | "tcp")) => {}
+            ("http" | "vmess" | "vless", "tls") if value.is_boolean() => {}
+            ("socks5", "tls") if value == false => {}
+            ("trojan", "tls") if value == true => {}
+            ("vless" | "vmess" | "tuic", "uuid") | ("http" | "socks5", "username")
+                | ("http" | "socks5" | "ss" | "trojan" | "tuic" | "hysteria2", "password") if value.is_string() => out[key] = value.clone(),
+            ("vless", "flow") if matches!(value.as_str(), Some("" | "xtls-rprx-vision")) => out[key] = value.clone(),
+            ("vless", "encryption") if value == "none" => {}
+            ("vless", "packet-encoding") if value == "" => out["packet_encoding"] = json!("xudp"),
+            ("vmess", "packet-encoding") if value == "" => {}
+            ("vless" | "vmess", "packet-encoding") if matches!(value.as_str(), Some("xudp" | "packetaddr")) =>
+                out["packet_encoding"] = value.clone(),
+            ("vmess", "alterId") if value.as_u64().is_some() => out["alter_id"] = value.clone(),
+            ("vmess", "cipher") if matches!(value.as_str(), Some("auto" | "none" | "zero" | "aes-128-gcm" | "aes-128-ctr" | "chacha20-poly1305")) =>
+                out["security"] = value.clone(),
+            ("ss", "cipher") if value.as_str().is_some_and(|method| SS_METHODS.contains(&method) || matches!(method,
+                "2022-blake3-chacha20-poly1305" | "none" | "aes-192-gcm" | "xchacha20-ietf-poly1305" |
+                "aes-128-ctr" | "aes-192-ctr" | "aes-256-ctr" | "aes-128-cfb" | "aes-192-cfb" | "aes-256-cfb" |
+                "rc4-md5" | "chacha20-ietf" | "xchacha20")) => out["method"] = value.clone(),
+            (_, "servername") if tls_enabled && v2ray && value.is_string() => tls["server_name"] = value.clone(),
+            (_, "sni") if tls_enabled && !v2ray && value.is_string() => tls["server_name"] = value.clone(),
+            (_, "alpn") if tls_enabled && value.as_array().is_some_and(|a| a.iter().all(Value::is_string)) => tls["alpn"] = value.clone(),
+            (_, "skip-cert-verify") if tls_enabled && value.is_boolean() => tls["insecure"] = value.clone(),
+            (_, "client-fingerprint") if value == "" => {}
+            (_, "client-fingerprint") if tls_enabled && !quic && matches!(value.as_str(),
+                Some("chrome" | "firefox" | "edge" | "safari" | "360" | "qq" | "ios" | "android" | "random" | "randomized")) =>
+                tls["utls"] = json!({"enabled":true,"fingerprint":value}),
+            ("vless", "reality-opts") if tls_enabled => {
+                let opts = value.as_object().filter(|r| r.get("public-key").is_some_and(Value::is_string))
+                    .with_context(|| format!("{}（reality-opts.public-key）", unsupported()))?;
+                let mut reality = json!({"enabled":true,"public_key":opts["public-key"]});
+                for (field, v) in opts {
+                    match field.as_str() {
+                        "public-key" => {}
+                        "short-id" if v.is_string() => reality["short_id"] = v.clone(),
+                        "support-x25519mlkem768" if v.is_boolean() => {}
+                        "spider-x" if v.is_string() => {}
+                        "mldsa65-verify" if v == "" => {}
+                        _ => bail!("{}（reality-opts.{field}）", unsupported()),
+                    }
+                }
+                if node.get("client-fingerprint").is_none_or(|fp| fp == "") { tls["utls"] = json!({"enabled":true,"fingerprint":"chrome"}); }
+                tls["reality"] = reality;
+            }
+            ("tuic", "congestion-controller") if matches!(value.as_str(), Some("bbr" | "cubic" | "new_reno")) =>
+                out["congestion_control"] = value.clone(),
+            ("tuic", "udp-relay-mode") if matches!(value.as_str(), Some("native" | "quic")) => out["udp_relay_mode"] = value.clone(),
+            ("hysteria2", "obfs") if value == "salamander" && node["obfs-password"].as_str().is_some_and(|s| !s.is_empty()) =>
+                out["obfs"] = json!({"type":value,"password":node["obfs-password"]}),
+            ("hysteria2", "obfs-password") if node["obfs"] == "salamander" => {}
+            _ => bail!("{}（字段 {key}）", unsupported()),
         }
-        Protocol::Vmess => out["security"] = node["cipher"].clone(),
-        Protocol::Shadowsocks => out["method"] = node["cipher"].clone(),
-        Protocol::Socks => ensure!(node["tls"] != true, "Sing-box SOCKS 出站不支持 TLS"),
-        Protocol::Tuic => out["congestion_control"] = node["congestion-controller"].clone(),
-        _ => {}
     }
-    if let Some(alpn) = node.get("alpn") { tls["alpn"] = alpn.clone(); }
-    if node["tls"] == true || matches!(protocol, Protocol::Trojan | Protocol::Tuic | Protocol::Hysteria2) {
-        out["tls"] = tls;
-    }
+    if tls_enabled { out["tls"] = tls; }
     Ok(out)
 }
 
@@ -757,6 +829,43 @@ fn mihomo_profile(proxies: Vec<Value>) -> Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn singbox_rejects_unmapped_fields_and_preserves_supported_options() -> Result<()> {
+        let fixtures: Vec<Value> = serde_json::from_str(include_str!("external/fixtures.json"))?;
+        for node in fixtures {
+            let err = singbox_node(&node).unwrap_err().to_string();
+            assert!(err.contains(node["name"].as_str().unwrap()) && err.contains("请使用 Mihomo 订阅"));
+        }
+
+        let hy2 = json!({"type":"hysteria2","name":"hy2","server":"proxy.example","port":443,"password":"secret",
+            "sni":"cover.example","skip-cert-verify":true,"udp":false,"alpn":["h3"],"obfs":"salamander","obfs-password":"obfs-secret"});
+        assert_eq!(singbox_node(&hy2)?, json!({"type":"hysteria2","tag":"hy2","server":"proxy.example","server_port":443,
+            "password":"secret","network":"tcp","tls":{"enabled":true,"server_name":"cover.example","insecure":true,"alpn":["h3"]},
+            "obfs":{"type":"salamander","password":"obfs-secret"}}));
+        for (field, value) in [("ports", json!("443,8443")), ("obfs", json!("other")), ("obfs-password", json!(""))] {
+            let mut unsupported = hy2.clone();
+            unsupported[field] = value;
+            assert!(singbox_node(&unsupported).is_err(), "{field}");
+        }
+        let mut tcp = json!({"type":"vless","name":"tcp","server":"proxy.example","port":443,"uuid":id(),
+            "network":"tcp","tls":true,"tfo":true,"client-fingerprint":"firefox","reality-opts":{"public-key":"public","short-id":"01"}});
+        let converted = singbox_node(&tcp)?;
+        assert_eq!(converted["tcp_fast_open"], true);
+        assert_eq!(converted["tls"]["utls"]["fingerprint"], "firefox");
+        assert_eq!(converted["tls"]["reality"]["short_id"], "01");
+        for field in ["ws-opts","grpc-opts","h2-opts","http-opts","xhttp-opts","plugin","other"] {
+            let mut unsupported = tcp.clone();
+            unsupported[field] = json!({});
+            assert!(singbox_node(&unsupported).unwrap_err().to_string().contains(field));
+        }
+        tcp["reality-opts"]["spider-x"] = json!("/path");
+        tcp["reality-opts"]["support-x25519mlkem768"] = json!(false);
+        assert!(singbox_node(&tcp).is_ok());
+        tcp["reality-opts"]["mldsa65-verify"] = json!("pqv-key");
+        assert!(singbox_node(&tcp).unwrap_err().to_string().contains("reality-opts.mldsa65-verify"));
+        Ok(())
+    }
+
     #[test]
     fn shadowsocks_custom_credentials_round_trip_and_validate() {
         let node = Node { id: "node".into(), name: "node".into(), host: "proxy.example".into(),

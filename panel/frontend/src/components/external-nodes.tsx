@@ -5,6 +5,7 @@ import { parseExternalSummary } from "../lib/business";
 import type { PanelState, External } from "../types";
 import { AutoGroups, ManualGroup, BatchImport } from "./sharing";
 import { AccessDialog } from "./access-dialog";
+import { BatchCountryDialog, CountriesYamlDialog, CountryBadgePicker } from "./country-picker";
 import { Field, Modal, Empty, field, download, errorText } from "./shared";
 import { Badge } from "./ui/badge";
 import { Button } from "./ui/button";
@@ -19,9 +20,9 @@ import {
 } from "./ui/dropdown-menu";
 
 type ExternalDialog =
-  | { kind: "importBatch" | "auto" }
+  | { kind: "importBatch" | "auto" | "countriesYaml" }
   | { kind: "share" | "edit" | "group" | "delete"; id: string }
-  | { kind: "export" | "removeBatch"; ids: string[] };
+  | { kind: "subscription" | "export" | "removeBatch" | "countries"; ids: string[] };
 
 export function ExternalNodes({ state, saved, apply, createLine, importExternal }: {
   state: PanelState; saved: () => Promise<void>; apply: () => Promise<void>;
@@ -31,6 +32,8 @@ export function ExternalNodes({ state, saved, apply, createLine, importExternal 
   const [selected, setSelected] = useState<string[]>([]);
   const [modal, setModal] = useState<ExternalDialog | null>(null);
   const close = () => setModal(null);
+  const editCountries = (state.viewer?.role ?? "admin") === "admin" && !new URLSearchParams(location.search).get("remote");
+  const openYaml = () => setModal({ kind: "countriesYaml" });
   const chosen = state.externals.filter((e) => selected.includes(e.id));
   const externalQuery = externalSearch.trim().toLowerCase();
   const filteredExternals = state.externals
@@ -43,6 +46,10 @@ export function ExternalNodes({ state, saved, apply, createLine, importExternal 
     if (!modal) return null;
     const e = "id" in modal ? state.externals.find((e) => e.id === modal.id) : undefined;
     switch (modal.kind) {
+    case "countriesYaml":
+      return <CountriesYamlDialog saved={saved} close={close} />;
+    case "countries":
+      return <BatchCountryDialog title="批量设置外部节点地区" targets={modal.ids.map((id) => `external:${id}`)} saved={saved} close={close} />;
     case "importBatch":
       return (
         <BatchImport state={state} close={close} saved={saved} />
@@ -56,6 +63,7 @@ export function ExternalNodes({ state, saved, apply, createLine, importExternal 
         <AccessDialog
           external={e}
           state={state}
+          saved={saved}
           close={close}
         />
       );
@@ -120,6 +128,8 @@ export function ExternalNodes({ state, saved, apply, createLine, importExternal 
           }}
         />
       );
+    case "subscription":
+      return <AccessDialog selectedExternals={modal.ids} state={state} saved={saved} close={close} />;
     case "export":
     case "removeBatch":
       return <ExternalBatch ids={modal.ids} externals={state.externals} deleting={modal.kind === "removeBatch"}
@@ -138,8 +148,11 @@ export function ExternalNodes({ state, saved, apply, createLine, importExternal 
             </Badge>
           </CardHeading>
           <CardToolbar className="flex-wrap">
+            {editCountries && <Button size="sm" variant="outline" onClick={openYaml}>地区源码 (YAML)</Button>}
             {chosen.length > 0 && (
               <>
+                {editCountries && <Button variant="outline" onClick={() => setModal({ kind: "countries", ids: chosen.map((e) => e.id) })}>设置地区</Button>}
+                <Button variant="outline" onClick={() => setModal({ kind: "subscription", ids: chosen.map((e) => e.id) })}>创建订阅</Button>
                 <Button variant="outline" onClick={() => setModal({ kind: "export", ids: chosen.map((e) => e.id) })}>批量导出</Button>
                 <Button variant="outline" onClick={() => setModal({ kind: "removeBatch", ids: chosen.map((e) => e.id) })}>批量删除</Button>
               </>
@@ -208,9 +221,11 @@ export function ExternalNodes({ state, saved, apply, createLine, importExternal 
                             onChange={(event) => setSelected((old) => event.target.checked ? [...old, e.id] : old.filter((id) => id !== e.id))} />
                         </td>
                         <td data-label="节点名称">
-                          <p className="break-all font-semibold text-foreground">
-                            {e.name}
-                          </p>
+                          <div className="flex flex-wrap items-center gap-1.5">
+                            <p className="break-all font-semibold text-foreground">{e.name}</p>
+                            <CountryBadgePicker target={`external:${e.id}`} country={e.country}
+                              saved={saved} readOnly={!editCountries} openYaml={openYaml} />
+                          </div>
                         </td>
                         <td data-label="协议 / 地址">
                           <div className="flex flex-wrap items-center gap-2">

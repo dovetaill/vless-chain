@@ -458,12 +458,17 @@ pub struct SubscriptionRejection {
     pub reason: String,
 }
 
-#[derive(Clone, Serialize, Deserialize, PartialEq, Debug)]
+#[derive(Clone, Default, Serialize, Deserialize, PartialEq, Debug)]
 pub struct Subscription {
     pub id: String,
     pub name: String,
     pub token_hash: String,
+    #[serde(default)]
     pub line_ids: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub external_ids: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "deserialize_routing_profile_id")]
+    pub routing_profile_id: Option<String>,
     pub created: u64,
     #[serde(default)]
     pub policy: SubscriptionPolicy,
@@ -472,6 +477,28 @@ pub struct Subscription {
     #[serde(default)]
     pub rejected: Vec<SubscriptionRejection>,
 }
+pub fn normalize_routing_profile_id(id: String) -> Option<String> {
+    let id = id.trim();
+    (!id.is_empty()).then(|| id.to_owned())
+}
+fn deserialize_routing_profile_id<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<String>, D::Error> {
+    Ok(Option::<String>::deserialize(d)?.and_then(normalize_routing_profile_id))
+}
+
+#[cfg(test)]
+#[test]
+fn subscription_deserializes_missing_members_and_blank_profile() {
+    let mut value = serde_json::json!({"id":"s","name":"sub","token_hash":"hash","created":1});
+    for profile in [Value::Null, serde_json::json!(" \t ")] {
+        value["routing_profile_id"] = profile;
+        let s: Subscription = serde_json::from_value(value.clone()).unwrap();
+        assert!(s.line_ids.is_empty() && s.external_ids.is_empty() && s.routing_profile_id.is_none());
+        let stored = serde_json::to_value(s).unwrap();
+        assert_eq!(stored["line_ids"], serde_json::json!([]));
+        assert!(stored.get("external_ids").is_none() && stored.get("routing_profile_id").is_none());
+    }
+}
+
 fn default_network() -> String {
     "tcp".into()
 }

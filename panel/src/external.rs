@@ -15,6 +15,24 @@ pub fn is_share_link(input: &str) -> bool {
     PREFIXES.iter().any(|prefix| input.starts_with(prefix))
 }
 
+pub(crate) fn subscription_uri(link: &str, name: &str) -> Result<String> {
+    ensure!(!link.starts_with("mihomo://"),
+        "节点 {name} 无法无损导出为标准分享链接，请使用 Mihomo 订阅");
+    if let Some(encoded) = link.strip_prefix("vmess://") {
+        let mut data: serde_json::Map<String, Value> = crate::access::b64(encoded)
+            .and_then(|s| Ok(serde_json::from_str(&s)?))
+            .with_context(|| format!("节点 {name} 的 VMess 分享链接无效，请使用 Mihomo 订阅"))?;
+        if data.get("ps").and_then(Value::as_str) == Some(name) { return Ok(link.into()); }
+        data.insert("ps".into(), json!(name));
+        return Ok(format!("vmess://{}", base64::engine::general_purpose::STANDARD.encode(serde_json::to_vec(&data)?)));
+    }
+    let (base, fragment) = link.split_once('#').unwrap_or((link, ""));
+    if percent_decode_str(fragment).eq(name.bytes()) { return Ok(link.into()); }
+    const ENCODE: &percent_encoding::AsciiSet = &percent_encoding::NON_ALPHANUMERIC
+        .remove(b'-').remove(b'.').remove(b'_').remove(b'~');
+    Ok(format!("{base}#{}", percent_encoding::utf8_percent_encode(name, ENCODE)))
+}
+
 fn text<'a>(node: &'a Value, key: &str, fallback: &'a str) -> Result<&'a str> {
     match node.get(key) {
         None | Some(Value::Null) => Ok(fallback),
