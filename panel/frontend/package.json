@@ -29,5 +29,5 @@
     "dev": "vite --host 127.0.0.1"
   },
   "type": "module",
-  "version": "0.2.86"
+  "version": "0.2.87"
 }
