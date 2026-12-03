@@ -161,7 +161,7 @@ pub fn view(doc: &Document, at: u64) -> Vec<Value> {
                 json!({"id":m.id,"name":m.name,"line_ids":m.line_ids,"monthly_gib":m.monthly_gib,"usage":usage(&mkey),
                     "query_link_exists":doc.customer_query_tokens.contains_key(&mkey)})
             }).collect::<Vec<_>>(),
-            "rental":rental.map(|r| crate::rental::rental_summary(r, at, query_link_exists))})
+            "rental":rental.map(|r| crate::rental::rental_summary(r, &Limits::default(), at, query_link_exists))})
     }).collect()
 }
 

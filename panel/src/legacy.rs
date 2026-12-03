@@ -532,12 +532,13 @@ fn convert(
                 domain,
                 cert,
                 key: pem("key")?,
+                ..Default::default()
             };
         }
         "" | "none" if access.protocol != Protocol::Vless => {}
         _ => anyhow::bail!("此安全设置需要手动配置"),
     }
-    access.shared_port = shared && port == 443 && access.protocol == Protocol::Vless;
+    access.shared_port = shared && port == 443 && access.shared_port_capable();
     let line = Line {
         id,
         name: title,
@@ -722,10 +723,12 @@ pub fn import(doc: &mut Document, request: &Import) -> Result<Value> {
                 Ok::<_, anyhow::Error>(line)
             })();
             match result {
-                Ok(line) => imported.push(json!({"id":id,"name":title,"port":line.hops[0].port,"protocol":line.access.protocol,
-                    "can_share": line.access.protocol == Protocol::Vless && line.access.tls.mode != "manual",
-                    "sni":line.access.server_name(doc.nodes.iter().find(|n| n.id == request.node_id).unwrap()),
-                    "reality_target":line.access.reality.as_ref().map(|r| &r.target), "chain":line.chain})),
+                Ok(line) => {
+                    let sni = line.access.server_name(doc.nodes.iter().find(|n| n.id == request.node_id).unwrap());
+                    imported.push(json!({"id":id,"name":title,"port":line.hops[0].port,"protocol":line.access.protocol,
+                        "can_share":line.access.shared_port_capable() && crate::compiler::domain_valid(sni), "sni":sni,
+                        "reality_target":line.access.reality.as_ref().map(|r| &r.target), "chain":line.chain}));
+                }
                 Err(error) => {
                     doc.lines.truncate(lines_len);
                     doc.externals.truncate(externals_len);

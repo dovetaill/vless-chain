@@ -167,7 +167,7 @@ impl Args {
         ensure!(args.archive.is_none() || args.action == "restore", "--archive 仅用于恢复备份");
         ensure!(args.action != "restore" || args.archive.is_some() && args.component.is_none(),
             "restore 需要 --archive，并按归档中的组件恢复，不支持 --component");
-        ensure!(args.install.dns_cloudflare.is_none() || matches!(args.action.as_str(), "install" | "setup") && args.component.as_deref() != Some("agent"), "--dns-cloudflare 仅用于面板安装");
+        ensure!(args.install.dns_cloudflare.is_none() || matches!(args.action.as_str(), "install" | "setup"), "--dns-cloudflare 仅用于安装或配置服务");
         if let Some(domain) = args.domain.as_deref() {
             args.domain = Some(ctl::nginx::domain(domain)?);
         }
@@ -695,12 +695,13 @@ mod tests {
     fn batch5_cli_accepts_backup_restore_doctor_and_dns_credentials() {
         for args in [vec!["backup"], vec!["backup","--all"], vec!["backup","--component","agent"],
             vec!["doctor"],vec!["restore","--archive","saved.tar.gz","--non-interactive"],
-            vec!["setup","--domain","panel.test","--dns-cloudflare","account.ini"]] {
+            vec!["setup","--domain","panel.test","--dns-cloudflare","account.ini"],
+            vec!["install","--component","agent","--dns-cloudflare","account.ini"]] {
             Args::parse(args.into_iter().map(str::to_string)).unwrap();
         }
         assert!(Args::parse(["backup","--component","agent","--all"].map(str::to_string)).is_err());
         assert!(Args::parse(["restore","--archive","all.tar.gz","--component","agent"].map(str::to_string)).is_err());
-        assert!(Args::parse(["install","--component","agent","--dns-cloudflare","token"].map(str::to_string)).is_err());
+        assert!(Args::parse(["doctor","--dns-cloudflare","token"].map(str::to_string)).is_err());
     }
 
     #[test]

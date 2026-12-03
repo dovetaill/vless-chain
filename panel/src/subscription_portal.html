@@ -1,0 +1,43 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>{name} · 订阅</title>
+  <link rel="icon" type="image/svg+xml" href="/icons/icon.svg">
+  <link rel="stylesheet" href="/assets/portal.css">
+  <script src="/assets/theme.js"></script>
+  <script type="module" src="/assets/portal.js"></script>
+</head>
+<body>
+  <main>
+    <header><img src="/icons/icon.svg" alt="" width="40" height="40"><h1>{name}</h1></header>
+    <dl><div><dt>订阅流量</dt><dd>{traffic}</dd></div><div><dt>到期时间</dt><dd>{expiry}</dd></div></dl>
+    <section class="connection">
+      <div id="subscription-qr" data-url="{url}" aria-live="polite"></div>
+      <div>
+        <h2><label for="subscription-url">订阅地址</label></h2>
+        <input id="subscription-url" type="text" readonly value="{url}" spellcheck="false">
+        <button id="copy-url" type="button">复制订阅地址</button>
+        <span id="copy-status" role="status"></span>
+      </div>
+    </section>
+    <section>
+      <h2>导入到客户端</h2>
+      <nav aria-label="客户端导入">
+        <a href="clash://install-config?url={encoded}">Clash / Mihomo</a>
+        <a href="sing-box://import-remote-profile?url={encoded}">sing-box</a>
+        <a href="shadowrocket://add/sub://{shadowrocket}">Shadowrocket</a>
+        <a href="v2rayng://install-config?url={encoded}">v2rayNG</a>
+        <a href="sn://subscription?url={encoded}">NekoBox</a>
+      </nav>
+    </section>
+    <section>
+      <h2>下载配置</h2>
+      <nav class="downloads" aria-label="配置下载">
+        <a href="?format=mihomo">Mihomo YAML</a><a href="?format=singbox">sing-box JSON</a><a href="?format=uri">URI 链接</a>
+      </nav>
+    </section>
+  </main>
+</body>
+</html>

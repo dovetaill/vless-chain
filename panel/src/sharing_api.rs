@@ -105,6 +105,9 @@ async fn save_resource(
         }
         doc.resources.resources.retain(|old| old.id != r.id);
         doc.resources.resources.push(r.clone());
+        for group in doc.exit_groups.iter().chain(&doc.applied_exit_groups) {
+            chain_panel::compiler::validate_exit_group(doc, group)?;
+        }
         patch_deployed_specs(doc, DeployedPatch::Sharing)?;
         Ok(())
     })?;
@@ -242,6 +245,9 @@ async fn groups(State(app): State<App>, Json(input): Json<GroupInput>) -> ApiRes
             if Some(&r.id) == target.as_ref() {
                 r.members.extend(members.clone());
             }
+        }
+        for group in doc.exit_groups.iter().chain(&doc.applied_exit_groups) {
+            chain_panel::compiler::validate_exit_group(doc, group)?;
         }
         patch_deployed_specs(doc, DeployedPatch::Sharing)?;
         Ok(())
@@ -451,13 +457,6 @@ async fn access_view(State(app): State<App>, Path(key): Path<String>) -> Json<Va
         s.doc.access_policies.get(&key).cloned().unwrap_or_default()
     ))
 }
-pub(super) fn require_client_ip_limit(node: &Node) -> Result<()> {
-    ensure!(node.seen == 0 || now().saturating_sub(node.seen) >= 15
-        || node.report.system["client_ip_limit_version"].as_u64().is_some_and(|v| v >= 1),
-        "请先升级节点 {} 的 Agent，再启用在线 IP 限制", node.name);
-    Ok(())
-}
-
 async fn reset_client_ips(State(app): State<App>, Path(key): Path<String>) -> ApiResult<Json<Value>> {
     let node_id = {
         let store = app.store.lock().unwrap();
@@ -479,10 +478,11 @@ async fn save_access(
                 .any(|l| l.id == key),
             "代理不存在"
         );
-        if policy.max_client_ips.is_some() {
+        if policy.max_client_ips.is_some() || !policy.exempt_client_ips.is_empty() {
             for line in doc.lines.iter().chain(&doc.applied_lines).filter(|l| l.id == key) {
                 let hop = line.hops.first().context("线路没有入口")?;
-                require_client_ip_limit(doc.nodes.iter().find(|n| n.id == hop.node_id).context("入口节点不存在")?)?;
+                let node = doc.nodes.iter().find(|n| n.id == hop.node_id).context("入口节点不存在")?;
+                require_entry_agent(node, false, policy.max_client_ips.is_some(), !policy.exempt_client_ips.is_empty(), false)?;
             }
         }
         policy.domains = policy
@@ -491,10 +491,9 @@ async fn save_access(
             .map(|d| rules::domain(d))
             .collect::<Result<Vec<_>>>()?;
         doc.access_policies.insert(key.clone(), policy);
-        if !doc.applied_lines.iter().any(|l| l.id == key) {
-            rules::compile(doc, &key)?;
-        }
-        patch_deployed_specs(doc, DeployedPatch::Sharing)
+        let compiled = rules::compile(doc, &key)?;
+        doc.access_policies.get_mut(&key).unwrap().exempt_client_ips.clone_from(&compiled.policy.exempt_client_ips);
+        patch_deployed_specs(doc, DeployedPatch::Access(&key, &compiled))
     })?;
     Ok(Json(json!({"ok":true})))
 }
@@ -589,6 +588,25 @@ mod tests {
         assert!(app.store.lock().unwrap().doc.jobs.is_empty());
         app.store.lock().unwrap().doc.nodes[0].report.system["client_ip_limit_version"] = json!(1);
         assert!(save().await.is_ok());
+        let with_exemption = rules::Policy {exempt_client_ips:vec!["198.51.100.42/24".into()], ..limited};
+        let save_exemption = || save_access(State(app.clone()), Path(line.id.clone()), Json(with_exemption.clone()));
+        assert!(save_exemption().await.unwrap_err().1.contains("请先升级节点 入口节点 的 Agent"));
+        app.store.lock().unwrap().doc.nodes[0].report.system["client_ip_limit_version"] = json!(2);
+        assert!(save_exemption().await.is_ok());
+        let mut store = app.store.lock().unwrap();
+        assert_eq!(store.doc.access_policies[&line.id].exempt_client_ips, ["198.51.100.0/24"]);
+        let input = json!({"id":line.id, "name":"websocket", "hops":line.hops,
+            "access":{"transport":{"network":"ws"},"tls":{"mode":"auto","domain":"cover.example"}}});
+        assert!(put_line(&mut store.doc, serde_json::from_value(input.clone()).unwrap()).err().unwrap().to_string().contains("请先升级节点 入口节点 的 Agent"));
+        store.doc.nodes[0].report.system["ws_inbound_version"] = json!(1);
+        put_line(&mut store.doc, serde_json::from_value(input).unwrap()).unwrap();
+        let cfg = compile(&store.doc).unwrap();
+        let entry = &mut store.doc.nodes[0];
+        require_config_agent(entry, &cfg[&entry.id]).unwrap();
+        entry.report.system["ws_inbound_version"] = json!(0);
+        assert!(require_config_agent(entry, &cfg[&entry.id]).unwrap_err().to_string().contains("WebSocket"));
+        entry.seen = now() - 15;
+        require_config_agent(entry, &cfg[&entry.id]).unwrap();
     }
 
     #[test]

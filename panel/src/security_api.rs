@@ -42,6 +42,96 @@ pub async fn revoke_member(State(app): State<App>, headers: HeaderMap, Path(id):
     app.sessions.lock().unwrap().retain(|_, session| session.actor.id != id);
     Ok(Json(json!({"ok":true})))
 }
+
+fn automation_token_view(token: &AutomationToken) -> Value {
+    json!({
+        "id": token.id,
+        "name": token.name,
+        "scopes": token.scopes,
+        "expires_at": token.expires_at,
+        "created_at": token.created_at,
+        "revoked_at": token.revoked_at,
+        "last_used_at": token.last_used_at,
+    })
+}
+
+pub async fn automation_tokens(State(app): State<App>) -> Json<Value> {
+    let store = app.store.lock().unwrap();
+    Json(json!({
+        "tokens": store.doc.automation_tokens.iter().map(automation_token_view).collect::<Vec<_>>()
+    }))
+}
+
+#[derive(Deserialize)]
+pub struct AutomationTokenInput {
+    #[serde(flatten)]
+    proof: Proof,
+    name: String,
+    scopes: Vec<AutomationScope>,
+    #[serde(default)]
+    expires_in_days: Option<u32>,
+}
+
+pub async fn create_automation_token(
+    State(app): State<App>,
+    headers: HeaderMap,
+    Json(input): Json<AutomationTokenInput>,
+) -> ApiResult<Json<Value>> {
+    let name = input.name.trim();
+    ensure!(
+        !name.is_empty() && name.len() <= 80 && !name.chars().any(char::is_control),
+        "令牌名称须为 1–80 字节且不含控制字符"
+    );
+    let mut scopes = input.scopes;
+    scopes.sort();
+    scopes.dedup();
+    ensure!(!scopes.is_empty(), "请至少选择一项 API 作用域");
+    let at = now();
+    let expires_at = match input.expires_in_days {
+        Some(0) | None => 0,
+        Some(days) => {
+            ensure!((1..=3650).contains(&days), "令牌有效期须为 1–3650 天，或设为长期有效");
+            at.saturating_add(u64::from(days) * 86_400)
+        }
+    };
+    let raw = format!("cat_{}", secret());
+    let record = AutomationToken {
+        id: id(),
+        name: name.to_owned(),
+        token_hash: digest(&raw),
+        scopes,
+        expires_at,
+        created_at: at,
+        revoked_at: 0,
+        last_used_at: 0,
+    };
+    reauthenticate_edit(&app, &headers, &input.proof, |doc| {
+        ensure!(
+            doc.automation_tokens.iter().filter(|t| t.active(at)).count() < 50,
+            "有效自动化令牌数量已达上限（50 个），请先吊销不再使用的令牌"
+        );
+        doc.automation_tokens.push(record.clone());
+        Ok(())
+    })?;
+    Ok(Json(json!({"record": automation_token_view(&record), "token": raw})))
+}
+
+pub async fn revoke_automation_token(
+    State(app): State<App>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Json(proof): Json<Proof>,
+) -> ApiResult<Json<Value>> {
+    reauthenticate_edit(&app, &headers, &proof, |doc| {
+        let item = doc.automation_tokens.iter_mut().find(|t| t.id == id).context("自动化令牌不存在")?;
+        if item.revoked_at == 0 {
+            item.revoked_at = now();
+        }
+        item.token_hash.clear();
+        Ok(())
+    })?;
+    Ok(Json(json!({"ok":true})))
+}
 pub async fn audit(State(app): State<App>, headers: HeaderMap) -> Json<Value> {
     let current = digest(&cookie(&headers));
     let store = app.store.lock().unwrap();
@@ -339,8 +429,11 @@ pub async fn login_start(State(app): State<App>, request: Request) -> ApiResult<
 }
 pub async fn login_finish(
     State(app): State<App>,
+    headers: HeaderMap,
+    connect: Option<Extension<axum::extract::ConnectInfo<std::net::SocketAddr>>>,
     Json(input): Json<CredentialInput>,
 ) -> ApiResult<Response> {
+    let peer_ip = client_ip(&headers, connect.map(|Extension(c)| c.0.ip()));
     let Challenge::Login { state, origin, .. } = app.auth.take(&input.challenge_id)? else {
         return Err(error(StatusCode::BAD_REQUEST, "验证类型不匹配"));
     };
@@ -363,6 +456,9 @@ pub async fn login_finish(
             }
         }
         ensure!(matched, "该 Passkey 已被撤销");
+        if next.monitoring.channels.login_alert {
+            next.monitoring.notice(format!("安全通知：管理员通过 Passkey 登录后台（来源 IP：{peer_ip}）"), now());
+        }
         store.commit(next)?;
     }
     member_session_response(&app, Actor::admin(), None)
@@ -480,7 +576,7 @@ mod tests {
         let signature = EcdsaSig::sign(&sha256(&signed), &key).unwrap().to_der().unwrap();
         let assertion = json!({"id":cred_id,"rawId":cred_id,"type":"public-key",
             "response":{"authenticatorData":b64.encode(auth_data),"clientDataJSON":b64.encode(client),"signature":b64.encode(signature)}});
-        let response = login_finish(State(app.clone()), Json(CredentialInput {challenge_id:start["challenge_id"].as_str().unwrap().into(), credential:assertion})).await.unwrap();
+        let response = login_finish(State(app.clone()), HeaderMap::new(), None, Json(CredentialInput {challenge_id:start["challenge_id"].as_str().unwrap().into(), credential:assertion})).await.unwrap();
         assert_eq!(response.status(), StatusCode::OK);
         assert_eq!(app.sessions.lock().unwrap().len(), 2);
     }
@@ -550,5 +646,169 @@ mod tests {
         };
         assert!(rotate(State(app.clone()), headers, Json(bad_rotate)).await.is_err());
         assert_eq!(std::fs::read_to_string(&app.token_file).unwrap(), original_token);
+    }
+
+    #[tokio::test]
+    async fn automation_tokens_enforce_scopes_expiry_audit_idempotency_and_login_alerts() {
+        use axum::body::{Body, to_bytes};
+        use hyper::service::Service;
+
+        let dir = tempfile::tempdir().unwrap();
+        let app = fleet_api::tests::app(dir.path());
+        {
+            let mut store = app.store.lock().unwrap();
+            store.doc.monitoring.channels.login_alert = true;
+            store.doc.nodes.push(serde_json::from_value(json!({
+                "id": "node-a",
+                "name": "主节点",
+                "host": "node-a.example.com",
+                "token_hash": "secret-node-hash",
+                "reality": Reality::new("www.microsoft.com:443".into(), "www.microsoft.com".into()),
+                "seen": now(),
+                "report": { "running": true, "applied": true, "system": {
+                    "ws_inbound_version": 1,
+                    "client_ip_limit_version": 2,
+                    "quota_cycle_version": 1,
+                    "first_use_rental_version": 1,
+                    "dns_cloudflare_version": 1,
+                    "dns_cloudflare_ready": false
+                }}
+            })).unwrap());
+            store.save().unwrap();
+        }
+
+        // 1. Login alerts: failed login throttles via milestone, successful login records notice
+        assert!(login(State(app.clone()), HeaderMap::new(), None, Json(Login { token: "wrong".into(), code: String::new() })).await.is_err());
+        assert!(login(State(app.clone()), HeaderMap::new(), None, Json(Login { token: "wrong".into(), code: String::new() })).await.is_err());
+        crate::flush_login_notices(&app).unwrap();
+        assert_eq!(app.store.lock().unwrap().doc.monitoring.notices.len(), 1, "同一 IP 15 分钟内重复失败只记 1 条提醒");
+        assert_eq!(login(State(app.clone()), HeaderMap::new(), None, Json(Login { token: "test".into(), code: String::new() })).await.unwrap().status(), StatusCode::OK);
+        crate::flush_login_notices(&app).unwrap();
+        assert_eq!(app.store.lock().unwrap().doc.monitoring.notices.len(), 2);
+
+        // 2. Create state:read-only token, subscriptions-only token, and lines:write token
+        let Json(read_created) = create_automation_token(
+            State(app.clone()),
+            HeaderMap::new(),
+            Json(AutomationTokenInput {
+                proof: Proof { token: "test".into(), code: String::new() },
+                name: "监控只读".into(),
+                scopes: vec![AutomationScope::StateRead],
+                expires_in_days: Some(30),
+            }),
+        ).await.unwrap();
+        let read_tok = read_created["token"].as_str().unwrap().to_owned();
+        assert!(read_tok.starts_with("cat_"));
+
+        let Json(sub_created) = create_automation_token(
+            State(app.clone()),
+            HeaderMap::new(),
+            Json(AutomationTokenInput {
+                proof: Proof { token: "test".into(), code: String::new() },
+                name: "仅订阅".into(),
+                scopes: vec![AutomationScope::SubscriptionsWrite],
+                expires_in_days: Some(7),
+            }),
+        ).await.unwrap();
+        let sub_tok = sub_created["token"].as_str().unwrap().to_owned();
+
+        let Json(lines_created) = create_automation_token(
+            State(app.clone()),
+            HeaderMap::new(),
+            Json(AutomationTokenInput {
+                proof: Proof { token: "test".into(), code: String::new() },
+                name: "线路自动化".into(),
+                scopes: vec![AutomationScope::StateRead, AutomationScope::LinesWrite],
+                expires_in_days: Some(7),
+            }),
+        ).await.unwrap();
+        let lines_tok = lines_created["token"].as_str().unwrap().to_owned();
+        let lines_tok_id = lines_created["record"]["id"].as_str().unwrap().to_owned();
+
+        let router = Router::new()
+            .route("/api/state", get(state_view))
+            .route("/api/lines", post(save_line))
+            .route("/api/lines/operate", post(rental_api::operate_route))
+            .route("/api/security/rotate", post(rotate))
+            .route("/api/fleet/invite", post(|| async { "must not reach" }))
+            .layer(middleware::from_fn_with_state(app.clone(), guard))
+            .with_state(app.clone());
+        let service = hyper_util::service::TowerToHyperService::new(router);
+        let bearer_req = |method: &str, path: &str, token: &str, body: Value| {
+            Request::builder()
+                .method(method)
+                .uri(path)
+                .header("authorization", format!("Bearer {token}"))
+                .header("x-chain-request", "1")
+                .header("content-type", "application/json")
+                .body(Body::from(body.to_string()))
+                .unwrap()
+        };
+
+        // Subscriptions-only token without state:read CANNOT GET /api/state
+        assert_eq!(service.call(bearer_req("GET", "/api/state", &sub_tok, json!({}))).await.unwrap().status(), StatusCode::FORBIDDEN);
+
+        // Read-only token can GET /api/state (redacted!) but cannot POST /api/lines
+        let resp = service.call(bearer_req("GET", "/api/state", &read_tok, json!({}))).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let state_body: Value = serde_json::from_slice(&to_bytes(resp.into_body(), 262_144).await.unwrap()).unwrap();
+        assert_eq!(state_body["viewer"]["role"], "ops");
+        assert_eq!(service.call(bearer_req("POST", "/api/lines", &read_tok, json!({}))).await.unwrap().status(), StatusCode::FORBIDDEN);
+
+        // lines:write token can POST /api/lines idempotently via request_id, rejects conflicting request_id, and cannot set unlimited without rentals:write
+        let line_payload = json!({
+            "request_id": "auto-order-001",
+            "name": "API 幂等线路",
+            "hops": [{"node_id": "node-a", "port": 23456}],
+            "access": {
+                "protocol": "vless",
+                "reality": {"target": "www.microsoft.com:443", "server_name": "www.microsoft.com"}
+            }
+        });
+        let resp1 = service.call(bearer_req("POST", "/api/lines", &lines_tok, line_payload.clone())).await.unwrap();
+        assert_eq!(resp1.status(), StatusCode::OK);
+        let line1: Value = serde_json::from_slice(&to_bytes(resp1.into_body(), 65536).await.unwrap()).unwrap();
+        let resp2 = service.call(bearer_req("POST", "/api/lines", &lines_tok, line_payload)).await.unwrap();
+        assert_eq!(resp2.status(), StatusCode::OK);
+        let line2: Value = serde_json::from_slice(&to_bytes(resp2.into_body(), 65536).await.unwrap()).unwrap();
+        assert_eq!(line1["id"], line2["id"], "相同 request_id 重试必须幂等返回同一条线路");
+        let conflicting = json!({
+            "request_id": "auto-order-001",
+            "name": "篡改名称",
+            "hops": [{"node_id": "node-a", "port": 23456}],
+            "access": {
+                "protocol": "vless",
+                "reality": {"target": "www.microsoft.com:443", "server_name": "www.microsoft.com"}
+            }
+        });
+        assert_eq!(service.call(bearer_req("POST", "/api/lines", &lines_tok, conflicting)).await.unwrap().status(), StatusCode::CONFLICT);
+        assert_eq!(
+            service.call(bearer_req("POST", "/api/lines/operate", &lines_tok, json!({"line_ids":[line1["id"]],"action":"unlimited"}))).await.unwrap().status(),
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(app.store.lock().unwrap().doc.lines.len(), 1);
+        assert!(app.store.lock().unwrap().doc.operator_audit.iter().any(|a| a.actor.id == format!("token:{lines_tok_id}") && a.path == "/api/lines"));
+        assert_eq!(service.call(bearer_req("POST", "/api/security/rotate", &lines_tok, json!({}))).await.unwrap().status(), StatusCode::FORBIDDEN);
+
+        // DNS-01 preflight gate blocks node without cloudflare.ini
+        let dns_payload = json!({
+            "name": "DNS01 线路",
+            "hops": [{"node_id": "node-a", "port": 23457}],
+            "access": {
+                "protocol": "trojan",
+                "tls": {"mode": "auto", "domain": "cdn.example.com", "challenge": "dns-cloudflare"}
+            }
+        });
+        let dns_resp = service.call(bearer_req("POST", "/api/lines", &lines_tok, dns_payload)).await.unwrap();
+        assert_eq!(dns_resp.status(), StatusCode::BAD_REQUEST);
+
+        // Revoking token immediately rejects subsequent requests with 401
+        let _ = revoke_automation_token(
+            State(app.clone()),
+            HeaderMap::new(),
+            Path(lines_tok_id),
+            Json(Proof { token: "test".into(), code: String::new() }),
+        ).await.unwrap();
+        assert_eq!(service.call(bearer_req("GET", "/api/state", &lines_tok, json!({}))).await.unwrap().status(), StatusCode::UNAUTHORIZED);
     }
 }

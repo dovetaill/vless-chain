@@ -421,15 +421,37 @@ async fn probe_document(State(app): State<App>) -> Json<Value> {
         .filter(|l| {
             local.as_ref().is_none_or(|id| l.hops.iter().any(|h| &h.node_id == id)) && matches!(
                 chain_panel::rental::status(d, l, now()),
-                "active" | "offline"
+                "active" | "offline" | "awaiting_first_use"
             )
         })
         .cloned()
+        .collect();
+    let rentals = d
+        .rentals
+        .iter()
+        .map(|(k, r)| {
+            let mut redacted = r.clone();
+            redacted.customer_id.clear();
+            redacted.query_token_hash.clear();
+            (k.clone(), redacted)
+        })
+        .collect();
+    let customer_plans = d
+        .customer_plans
+        .iter()
+        .map(|p| {
+            let mut redacted = p.clone();
+            redacted.customer_id.clear();
+            redacted
+        })
         .collect();
     Json(json!(Document {
         nodes,
         lines,
         externals: d.applied_externals.clone(),
+        exit_groups: d.applied_exit_groups.clone(),
+        rentals,
+        customer_plans,
         access_policies: d.access_policies.clone(),
         rule_sources: d.rule_sources.clone(),
         ..Default::default()
@@ -482,7 +504,8 @@ async fn exchange(
     connect: Option<Extension<axum::extract::ConnectInfo<std::net::SocketAddr>>>,
     Json(input): Json<Ticket>,
 ) -> ApiResult<Response> {
-    let bucket = format!("ticket:{}", client_ip(&headers, connect.map(|Extension(c)| c.0.ip())));
+    let peer_ip = client_ip(&headers, connect.map(|Extension(c)| c.0.ip()));
+    let bucket = format!("ticket:{peer_ip}");
     app.auth.check_rate_limit(&bucket)?;
     let store = app.store.lock().unwrap();
     let controller = &store.doc.fleet.controller_hash;
@@ -502,6 +525,11 @@ async fn exchange(
             "登录链接已失效，请从总控重新跳转",
         ));
     };
+    crate::queue_login_notice(
+        &app,
+        None,
+        format!("安全通知：总控委托管理员跳转登录本面板（来源 IP：{peer_ip}）"),
+    );
     app.sessions.lock().unwrap().remove(&digest(&cookie(&headers)));
     member_session_response(&app, Actor { id: "controller".into(), name: "总控委托管理员".into(), role: Role::Admin }, Some(owner))
 }

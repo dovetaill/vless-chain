@@ -314,7 +314,8 @@ async fn guard(State(app): State<App>, mut request: Request, next: Next) -> Resp
     let mut audit = None;
     let agent = path.starts_with("/api/agent/");
     if path.starts_with("/api/") && !agent {
-        if request.method() != axum::http::Method::GET {
+        let non_get = request.method() != axum::http::Method::GET;
+        if non_get {
             if request
                 .headers()
                 .get("x-chain-request")
@@ -347,30 +348,77 @@ async fn guard(State(app): State<App>, mut request: Request, next: Next) -> Resp
                 | "/api/federation/pair"
                 | "/api/federation/login"
         ) {
-            let machine = request.headers().get("authorization").and_then(|h| h.to_str().ok())
+            let bearer = request
+                .headers()
+                .get("authorization")
+                .and_then(|h| h.to_str().ok())
                 .and_then(|h| h.strip_prefix("Bearer "));
-            let machine_ok = machine.is_some_and(|token| {
-                let s = app.store.lock().unwrap();
-                !s.doc.fleet.controller_hash.is_empty()
-                    && equal(&digest(token), &s.doc.fleet.controller_hash)
+            let at = now();
+            let mut automation_actor = None;
+            let mut machine_ok = false;
+            if let Some(raw_token) = bearer {
+                let token_hash = digest(raw_token);
+                let mut s = app.store.lock().unwrap();
+                if !s.doc.fleet.controller_hash.is_empty()
+                    && equal(&token_hash, &s.doc.fleet.controller_hash)
                     && chain_panel::management::machine_route(request.method().as_str(), &path)
-            });
-            let token = cookie(request.headers());
-            let hash = digest(&token);
-            let session = app.sessions.lock().unwrap().get(&hash).cloned();
-            let session_actor = session.and_then(|session| {
-                let store = app.store.lock().unwrap();
-                session.actor(&store.doc.operator_members, &store.doc.fleet.controller_hash, now())
-            });
-            let interactive = session_actor.is_some();
-            let actor = session_actor.or_else(|| machine_ok.then(|| Actor { id: "controller".into(), name: "已授权总控".into(), role: Role::Admin }));
-            let Some(actor) = actor else {
-                return error(StatusCode::UNAUTHORIZED, "请先登录").into_response();
-            };
-            if !actor.role.allows(request.method().as_str(), &path) {
-                return error(StatusCode::FORBIDDEN, "当前成员无权执行此操作").into_response();
+                {
+                    machine_ok = true;
+                } else if let Some(idx) = s
+                    .doc
+                    .automation_tokens
+                    .iter()
+                    .position(|t| !t.token_hash.is_empty() && equal(&token_hash, &t.token_hash))
+                {
+                    let tok = &s.doc.automation_tokens[idx];
+                    if !tok.active(at) {
+                        return error(StatusCode::UNAUTHORIZED, "API 令牌已过期或已吊销").into_response();
+                    }
+                    if !tok.allows(request.method().as_str(), &path, at) {
+                        return error(StatusCode::FORBIDDEN, "当前 API 令牌作用域无权访问此接口").into_response();
+                    }
+                    let actor = tok.actor();
+                    let scopes = tok.scopes.clone();
+                    if at.saturating_sub(tok.last_used_at) >= 300 && !s.doc.busy() {
+                        s.doc.automation_tokens[idx].last_used_at = at;
+                        let _ = s.save();
+                    }
+                    automation_actor = Some((actor, scopes));
+                }
             }
-            if request.method() != axum::http::Method::GET && interactive {
+            let (actor, record_audit) = if let Some((actor, scopes)) = automation_actor {
+                request.extensions_mut().insert(chain_panel::security::AutomationScopes(scopes));
+                (actor, non_get)
+            } else if machine_ok {
+                (
+                    Actor {
+                        id: "controller".into(),
+                        name: "已授权总控".into(),
+                        role: Role::Admin,
+                    },
+                    false,
+                )
+            } else {
+                let token = cookie(request.headers());
+                let hash = digest(&token);
+                let session = app.sessions.lock().unwrap().get(&hash).cloned();
+                let session_actor = session.and_then(|session| {
+                    let store = app.store.lock().unwrap();
+                    session.actor(
+                        &store.doc.operator_members,
+                        &store.doc.fleet.controller_hash,
+                        at,
+                    )
+                });
+                let Some(actor) = session_actor else {
+                    return error(StatusCode::UNAUTHORIZED, "请先登录").into_response();
+                };
+                if !actor.role.allows(request.method().as_str(), &path) {
+                    return error(StatusCode::FORBIDDEN, "当前成员无权执行此操作").into_response();
+                }
+                (actor, non_get)
+            };
+            if record_audit {
                 let slot = AuditContext::default();
                 request.extensions_mut().insert(slot.clone());
                 audit = Some((actor.clone(), request.method().as_str().to_string(), path.clone(), slot));
@@ -461,20 +509,67 @@ struct Login {
     #[serde(default)]
     code: String,
 }
+pub(crate) fn queue_login_notice(app: &App, milestone: Option<String>, message: String) {
+    let mut queue = app.auth.login_notices.lock().unwrap();
+    if queue.len() < 128 {
+        queue.push((milestone, message, now()));
+    }
+}
+
+pub(crate) fn flush_login_notices(app: &App) -> Result<()> {
+    let batch: Vec<_> = std::mem::take(&mut *app.auth.login_notices.lock().unwrap());
+    if batch.is_empty() {
+        return Ok(());
+    }
+    let mut store = app.store.lock().unwrap();
+    if !store.doc.monitoring.channels.login_alert {
+        return Ok(());
+    }
+    let before = store.doc.monitoring.notices.len();
+    for (milestone, message, at) in &batch {
+        if let Some(key) = milestone {
+            store.doc.monitoring.milestone(key.clone(), message.clone(), *at);
+        } else {
+            store.doc.monitoring.notice(message.clone(), *at);
+        }
+    }
+    if store.doc.monitoring.notices.len() != before {
+        if let Err(err) = store.save() {
+            app.auth.login_notices.lock().unwrap().splice(0..0, batch);
+            return Err(err);
+        }
+    }
+    Ok(())
+}
+
 async fn login(
     State(app): State<App>,
     headers: HeaderMap,
     connect: Option<Extension<axum::extract::ConnectInfo<std::net::SocketAddr>>>,
     Json(input): Json<Login>,
 ) -> ApiResult<Response> {
-    let bucket = format!("login:{}", client_ip(&headers, connect.map(|Extension(c)| c.0.ip())));
+    let peer_ip = client_ip(&headers, connect.map(|Extension(c)| c.0.ip()));
+    let bucket = format!("login:{peer_ip}");
     app.auth.check_rate_limit(&bucket)?;
     let hash = digest(&input.token);
     if !equal(&hash, &app.admin_hash.lock().unwrap()) {
         let member = app.store.lock().unwrap().doc.operator_members.iter()
             .find(|m| m.revoked_at == 0 && m.role != Role::Admin && equal(&hash, &m.token_hash))
             .map(|m| Actor { id: m.id.clone(), name: m.name.clone(), role: m.role });
-        if let Some(actor) = member { return member_session_response(&app, actor, None); }
+        if let Some(actor) = member {
+            queue_login_notice(
+                &app,
+                None,
+                format!("安全通知：成员「{}」登录后台（来源 IP：{peer_ip}）", actor.name),
+            );
+            return member_session_response(&app, actor, None);
+        }
+        let at = now();
+        queue_login_notice(
+            &app,
+            Some(format!("login-fail:{peer_ip}:{}", at / 900)),
+            format!("安全提醒：检测到后台登录密钥验证失败（来源 IP：{peer_ip}）"),
+        );
         app.auth.record_failure(&bucket);
         tokio::time::sleep(Duration::from_millis(400)).await;
         return Err(error(StatusCode::UNAUTHORIZED, "管理令牌不正确"));
@@ -484,8 +579,20 @@ async fn login(
         let mut next = store.doc.clone();
         if chain_panel::security::second_factor(&mut next.security, &input.code).is_err() {
             drop(store);
+            let at = now();
+            queue_login_notice(
+                &app,
+                Some(format!("login-totp-fail:{peer_ip}:{}", at / 900)),
+                format!("安全提醒：后台登录二步验证失败（来源 IP：{peer_ip}）"),
+            );
             app.auth.record_failure(&bucket);
             return Err(error(StatusCode::UNAUTHORIZED, "动态验证码或恢复码不正确"));
+        }
+        if next.monitoring.channels.login_alert {
+            next.monitoring.notice(
+                format!("安全通知：管理员登录后台（来源 IP：{peer_ip}）"),
+                now(),
+            );
         }
         store.commit(next)?;
     }
@@ -561,6 +668,11 @@ fn snapshot(store: &Store) -> Value {
         view["country"] = json!(country::resolve_external(e, cfg));
         view
     }).collect();
+    let exit_groups: Vec<_> = doc.exit_groups.iter().map(|g| {
+        let mut view = json!(g);
+        view["published"] = json!(doc.applied_exit_groups.contains(g));
+        view
+    }).collect();
     let lines: Vec<Value> = doc
         .lines
         .iter()
@@ -609,7 +721,7 @@ fn snapshot(store: &Store) -> Value {
         "published":doc.applied_legacy_configs.contains(p) && doc.nodes.iter().find(|n| n.id == p.node_id).is_some_and(|n|
             n.report.applied && n.desired.as_ref().is_some_and(|d| d.revision == n.report.revision
                 && configs.as_ref().and_then(|c| c.get(&p.node_id)) == Some(&d.config)))})).collect();
-    let mut value = json!({"nodes":nodes,"externals":externals,"lines":lines,"legacy_configs":legacy,"pending_imports":doc.pending_imports,"jobs":jobs,"checks":doc.checks,"busy":doc.busy(),"time":at,"subscriptions":subscriptions,"security":security_api::summary(&doc.security),"alerts":delivery_api::alerts(doc),"customers":doc.customers,"customer_plans":chain_panel::plans::view(doc,at),"payments":doc.payments,"rental_orders":doc.rental_orders,"payment_adjustments":doc.payment_adjustments,"renewal_contact":doc.renewal_contact,"resources":doc.resources.resources});
+    let mut value = json!({"nodes":nodes,"externals":externals,"exit_groups":exit_groups,"lines":lines,"legacy_configs":legacy,"pending_imports":doc.pending_imports,"jobs":jobs,"checks":doc.checks,"busy":doc.busy(),"time":at,"subscriptions":subscriptions,"security":security_api::summary(&doc.security),"alerts":delivery_api::alerts(doc),"customers":doc.customers,"customer_plans":chain_panel::plans::view(doc,at),"payments":doc.payments,"rental_orders":doc.rental_orders,"payment_adjustments":doc.payment_adjustments,"renewal_contact":doc.renewal_contact,"resources":doc.resources.resources});
     if let Err(error) = compiled { value["compile_error"] = json!(error); }
     if let Some(error) = countries.error() { value["countries_error"] = json!(error); }
     value
@@ -659,9 +771,17 @@ async fn state(State(app): State<App>) -> Json<Value> {
     }
     Json(value)
 }
-async fn state_view(State(app): State<App>, Extension(actor): Extension<Actor>) -> Json<Value> {
+async fn state_view(
+    State(app): State<App>,
+    Extension(actor): Extension<Actor>,
+    scopes: Option<Extension<chain_panel::security::AutomationScopes>>,
+) -> Json<Value> {
     let Json(value) = state(State(app)).await;
-    Json(chain_panel::security::state_for(value, &actor))
+    if let Some(Extension(scopes)) = scopes {
+        Json(chain_panel::security::state_for_automation(value, &actor, &scopes.0))
+    } else {
+        Json(chain_panel::security::state_for(value, &actor))
+    }
 }
 
 #[derive(Deserialize)]
@@ -1301,9 +1421,78 @@ async fn remove_external(State(app): State<App>, Path(id): Path<String>) -> ApiR
                 .any(|l| l.proxy_chain().contains(&format!("external:{id}"))),
             "外部节点仍被草稿或已发布线路引用"
         );
+        ensure!(
+            !d.exit_groups
+                .iter()
+                .chain(d.applied_exit_groups.iter())
+                .any(|g| g.external_ids.contains(&id)),
+            "外部节点仍被高可用落地组引用，请先从落地组移出"
+        );
         d.externals.retain(|e| e.id != id);
         for sub in &mut d.subscriptions { sub.external_ids.retain(|member| member != &id); }
         for r in &mut d.resources.resources {r.members.retain(|m|m!=&format!("external:{id}"));}
+        Ok(())
+    })?;
+    Ok(Json(json!({"ok":true})))
+}
+
+#[derive(Deserialize)]
+struct ExitGroupInput {
+    #[serde(default)]
+    id: Option<String>,
+    name: String,
+    #[serde(default)]
+    strategy: ExitStrategy,
+    external_ids: Vec<String>,
+    #[serde(default = "default_exit_check_url")]
+    check_url: String,
+    #[serde(default = "default_exit_interval")]
+    interval_secs: u32,
+}
+
+async fn save_exit_group(State(app): State<App>, Json(input): Json<ExitGroupInput>) -> ApiResult<Json<Value>> {
+    let path_id = input.id.clone();
+    save_exit_group_inner(&app, path_id, input).await
+}
+async fn update_exit_group(State(app): State<App>, Path(id): Path<String>, Json(input): Json<ExitGroupInput>) -> ApiResult<Json<Value>> {
+    save_exit_group_inner(&app, Some(id), input).await
+}
+async fn save_exit_group_inner(app: &App, path_id: Option<String>, input: ExitGroupInput) -> ApiResult<Json<Value>> {
+    let group_id = path_id.clone().unwrap_or_else(id);
+    let group = ExitGroup {
+        id: group_id.clone(),
+        name: input.name.trim().to_owned(),
+        strategy: input.strategy,
+        external_ids: input.external_ids,
+        check_url: if input.check_url.trim().is_empty() { default_exit_check_url() } else { input.check_url.trim().to_owned() },
+        interval_secs: input.interval_secs,
+    };
+    let saved = edit(app, |d| {
+        if let Some(existing_id) = &path_id {
+            ensure!(d.exit_groups.iter().any(|g| &g.id == existing_id), "高可用落地组不存在");
+        } else {
+            ensure!(d.exit_groups.len() < 200, "最多创建 200 个高可用落地组");
+        }
+        validate_exit_group(d, &group)?;
+        if let Some(slot) = d.exit_groups.iter_mut().find(|g| g.id == group.id) {
+            *slot = group.clone();
+        } else {
+            d.exit_groups.push(group.clone());
+        }
+        compile(d)?;
+        Ok(group)
+    })?;
+    Ok(Json(json!(saved)))
+}
+async fn remove_exit_group(State(app): State<App>, Path(id): Path<String>) -> ApiResult<Json<Value>> {
+    edit(&app, |d| {
+        ensure!(d.exit_groups.iter().any(|g| g.id == id), "高可用落地组不存在");
+        let target = format!("exit_group:{id}");
+        ensure!(
+            !d.lines.iter().chain(&d.applied_lines).any(|l| l.proxy_chain().contains(&target)),
+            "该高可用落地组仍被草稿或已发布线路引用，请先调整线路出口"
+        );
+        d.exit_groups.retain(|g| g.id != id);
         Ok(())
     })?;
     Ok(Json(json!({"ok":true})))
@@ -1330,6 +1519,9 @@ struct HopInput {
 #[derive(Deserialize)]
 struct LineInput {
     #[serde(default)]
+    request_id: Option<String>,
+    copy_policy_from: Option<String>,
+    #[serde(default)]
     pending_import_id: Option<String>,
     #[serde(default)]
     id: Option<String>,
@@ -1344,7 +1536,17 @@ struct LineInput {
     #[serde(default)]
     access: Option<Access>,
     #[serde(default)]
-    limits: Option<Limits>,
+    limits: Option<LimitsInput>,
+}
+
+fn deterministic_line_uuid(req_id: &str) -> String {
+    use sha2::{Digest, Sha256};
+    let digest = Sha256::digest(format!("line-request:{req_id}").as_bytes());
+    let mut bytes = [0u8; 16];
+    bytes.copy_from_slice(&digest[..16]);
+    bytes[6] = (bytes[6] & 0x0f) | 0x40;
+    bytes[8] = (bytes[8] & 0x3f) | 0x80;
+    uuid::Uuid::from_bytes(bytes).to_string()
 }
 fn yes() -> bool {
     true
@@ -1356,6 +1558,12 @@ async fn save_line(State(app): State<App>, Json(input): Json<LineInput>) -> ApiR
         Ok(line)
     })?;
     Ok(Json(json!(line)))
+}
+async fn clone_line(app: State<App>, input: Json<LineInput>) -> ApiResult<Json<Value>> {
+    if input.copy_policy_from.is_none() {
+        return Err(error(StatusCode::BAD_REQUEST, "克隆代理需要指定源线路"));
+    }
+    save_line(app, input).await
 }
 async fn save_lines(
     State(app): State<App>,
@@ -1388,7 +1596,61 @@ fn put_line(d: &mut Document, input: LineInput) -> Result<Line> {
         .and_then(|id| d.lines.iter().find(|l| &l.id == id))
         .cloned();
     ensure!(input.id.is_none() || existing.is_some(), "线路不存在");
+    let mut requested_line_id = None;
+    if existing.is_none()
+        && let Some(req_id) = input.request_id.as_deref().map(str::trim).filter(|s| !s.is_empty())
+    {
+        ensure!(
+            req_id.len() <= 120 && !req_id.chars().any(char::is_control),
+            "请求幂等标识须为 1–120 字节且不含控制字符"
+        );
+        let derived = deterministic_line_uuid(req_id);
+        if let Some(mut already) = d.lines.iter().find(|l| l.id == derived).cloned() {
+            let expected_proto = input.access.as_ref().map_or(&Protocol::Vless, |a| &a.protocol);
+            let hops_match = already.hops.len() == input.hops.len()
+                && already
+                    .hops
+                    .iter()
+                    .zip(&input.hops)
+                    .all(|(a, b)| a.node_id == b.node_id && b.port.is_none_or(|p| p == a.port));
+            if already.name != input.name
+                || !hops_match
+                || already.chain != input.chain
+                || already.enabled != input.enabled
+                || &already.access.protocol != expected_proto
+            {
+                return Err(anyhow::anyhow!("该 request_id 已用于创建不同配置的代理线路")
+                    .context(StatusCode::CONFLICT));
+            }
+            if already.access.tls.mode == "manual" {
+                already.access.tls.key.clear();
+            }
+            return Ok(already);
+        }
+        requested_line_id = Some(derived);
+    }
     let mut access = input.access.or_else(|| existing.as_ref().map(|l| l.access.clone())).unwrap_or_default();
+    if access.tls.mode != "auto" || access.tls.challenge == "http-01" {
+        access.tls.challenge.clear();
+    }
+    access.tls.cert_domain = access.tls.cert_domain.trim().to_owned();
+    if access.tls.mode != "auto" || access.tls.challenge != "dns-cloudflare" {
+        access.tls.cert_domain.clear();
+    }
+    let host = access.publish_host.trim();
+    access.publish_host = host.strip_prefix('[').and_then(|s| s.strip_suffix(']')).unwrap_or(host).to_owned();
+    let mut inherited_tls_key = false;
+    if let Some(source_id) = &input.copy_policy_from {
+        ensure!(existing.is_none(), "仅新建线路可以复制访问限制策略");
+        let source = d.lines.iter().find(|line| &line.id == source_id).context("克隆源线路不存在")?;
+        if access.tls.mode == "manual" && access.tls.key.is_empty() {
+            // Federation snapshots omit the private key. Reuse it only for the same certificate.
+            ensure!(source.access.tls.mode == "manual" && source.access.tls.cert.trim() == access.tls.cert.trim(),
+                "更换手动证书时请填写匹配的私钥 PEM");
+            access.tls.key.clone_from(&source.access.tls.key);
+            inherited_tls_key = true;
+        }
+    }
     let reality = access.protocol == Protocol::Vless
         && !matches!(access.tls.mode.as_str(), "auto" | "manual");
     if existing.is_none() && reality {
@@ -1396,7 +1658,7 @@ fn put_line(d: &mut Document, input: LineInput) -> Result<Line> {
         target(&cover.target)?;
         ensure!(host_valid(&cover.server_name), "REALITY SNI 无效");
     }
-    let line_id = existing.as_ref().map(|l| l.id.clone()).unwrap_or_else(id);
+    let line_id = existing.as_ref().map(|l| l.id.clone()).or(requested_line_id).unwrap_or_else(id);
     let mut used: BTreeSet<(String, u16)> = d
         .lines
         .iter()
@@ -1417,13 +1679,15 @@ fn put_line(d: &mut Document, input: LineInput) -> Result<Line> {
         let old = existing
             .as_ref()
             .and_then(|l| l.hops.iter().find(|o| o.node_id == h.node_id));
-        let default_reality_port = index == 0 && reality && h.port.is_none() && old.is_none();
+        let default_reality_port = index == 0 && reality && h.port.is_none() && old.is_none()
+            && (input.copy_policy_from.is_none() || access.shared_port);
         if default_reality_port && !access.shared_port {
             ensure!(!used.contains(&(h.node_id.clone(), 443)) && !occupied.contains(&443),
                 "REALITY 默认使用公网 TCP 443，但 443 已被占用；请配置统一 443 入口或明确填写其他端口。未自动改用高位端口");
         }
         let port = h
             .port
+            .or((index == 0 && access.shared_port).then_some(443))
             .or(old.map(|h| h.port))
             .or(default_reality_port.then_some(443))
             .or_else(|| {
@@ -1444,7 +1708,9 @@ fn put_line(d: &mut Document, input: LineInput) -> Result<Line> {
         if access.method.is_empty() { access.method = old.method.clone(); }
     }
     chain_panel::access::fill_credentials(&mut access);
-    let line = Line {
+    let mut limits = existing.as_ref().map(|line| line.limits.clone()).unwrap_or_default();
+    if let Some(update) = input.limits { limits = update.apply_to(&limits); }
+    let mut line = Line {
         id: line_id.clone(),
         name: input.name,
         kind: input.kind,
@@ -1452,14 +1718,31 @@ fn put_line(d: &mut Document, input: LineInput) -> Result<Line> {
         chain: input.chain,
         enabled: input.enabled,
         access,
-        limits: input
-            .limits
-            .or_else(|| existing.as_ref().map(|l| l.limits.clone()))
-            .unwrap_or_default(),
+        limits,
     };
+    let policy = d.access_policies.get(input.copy_policy_from.as_ref().unwrap_or(&line_id));
+    if let Some(entry) = line.hops.first().and_then(|h| d.nodes.iter().find(|n| n.id == h.node_id)) {
+        let cert_dom = chain_panel::website::tls_cert_domain(&line.access.tls);
+        let need_dns_cf = line.access.tls.mode == "auto" && line.access.tls.challenge == "dns-cloudflare";
+        let need_dns_ready = need_dns_cf && !node_has_usable_cert(entry, cert_dom);
+        require_entry_agent_all(
+            entry,
+            line.access.transport.network == "ws",
+            policy.is_some_and(|p| p.max_client_ips.is_some()),
+            policy.is_some_and(|p| !p.exempt_client_ips.is_empty()),
+            line.limits.quota_cycle == QuotaCycle::OneTime || line.limits.quota_reset_at > 0,
+            false,
+            need_dns_cf,
+            need_dns_ready,
+        )?;
+    }
     d.lines.retain(|l| l.id != line_id);
     d.lines.push(line.clone());
+    if let Some(policy) = input.copy_policy_from.and_then(|source| d.access_policies.get(&source).cloned()) {
+        d.access_policies.insert(line_id.clone(), policy);
+    }
     d.checks.remove(&line_id);
+    if inherited_tls_key { line.access.tls.key.clear(); }
     Ok(line)
 }
 async fn import_legacy(
@@ -1612,10 +1895,7 @@ fn publication_preview(doc: &Document) -> Result<Value> {
         .filter(|n| affected.contains(&n.id))
         .filter(|n| {
             let Some(old) = &n.desired else { return true };
-            chain_panel::gateway::xray_config(&old.config)
-                != chain_panel::gateway::xray_config(&configs[&n.id])
-                || old.config.get("_mihomo") != configs[&n.id].get("_mihomo")
-                || old.config.get("_legacy") != configs[&n.id].get("_legacy")
+            !chain_panel::gateway::same_core_config(&old.config, &configs[&n.id])
                 || !chain_panel::gateway::same_listeners(
                     &chain_panel::gateway::specs(&old.config).unwrap_or_default(),
                     &chain_panel::gateway::specs(&configs[&n.id]).unwrap_or_default(),
@@ -1645,6 +1925,84 @@ fn publication_preview(doc: &Document) -> Result<Value> {
         .filter(|p| restarting.contains(&p.node_id)).map(|p| p.name.clone()).collect();
     Ok(json!({"nodes":nodes,"affected_lines":lines,"affected_line_ids":affected_ids,"affected_legacy_configs":legacy,"message":if restarting.is_empty(){"流量和限速设置会在线更新，无需重启线路。"}else{"应用会重启受影响服务器上由本平台管理的实例；共享该实例的线路会短暂重连。"}}))
 }
+fn node_has_usable_cert(node: &Node, cert_domain: &str) -> bool {
+    let at = now();
+    node.report.system["certificate_expiry"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .any(|row| row["name"].as_str() == Some(cert_domain) && row["expires_at"].as_u64().unwrap_or(0) > at + 30 * 86_400)
+}
+
+fn require_entry_agent_first_use(node: &Node) -> Result<()> {
+    require_entry_agent_all(node, false, false, false, false, true, false, false)
+}
+
+fn require_entry_agent(node: &Node, ws: bool, limited: bool, exempt: bool, quota: bool) -> Result<()> {
+    require_entry_agent_all(node, ws, limited, exempt, quota, false, false, false)
+}
+
+fn require_entry_agent_all(
+    node: &Node,
+    ws: bool,
+    limited: bool,
+    exempt: bool,
+    quota: bool,
+    first_use: bool,
+    dns_cloudflare: bool,
+    dns_cloudflare_ready: bool,
+) -> Result<()> {
+    if node.seen == 0 || now().saturating_sub(node.seen) >= 15 { return Ok(()); }
+    for (needed, key, version, feature) in [
+        (ws, "ws_inbound_version", 1, "WebSocket 入站"),
+        (limited || exempt, "client_ip_limit_version", if exempt { 2 } else { 1 }, "在线 IP 限制或豁免"),
+        (quota, "quota_cycle_version", 1, "流量重置或一次性额度"),
+        (first_use, "first_use_rental_version", 1, "首次连接激活计期"),
+        (dns_cloudflare, "dns_cloudflare_version", 1, "Cloudflare DNS-01 自动证书"),
+    ] {
+        ensure!(!needed || node.report.system[key].as_u64().unwrap_or(0) >= version,
+            "请先升级节点 {} 的 Agent，再使用{}", node.name, feature);
+    }
+    if dns_cloudflare_ready {
+        ensure!(
+            node.report.system["dns_cloudflare_ready"] == true,
+            "节点 {} 未检测到可读的 Cloudflare DNS-01 凭据（请配置 /etc/chain-agent/cloudflare.ini）",
+            node.name
+        );
+    }
+    Ok(())
+}
+
+fn require_config_agent(node: &Node, config: &Value) -> Result<()> {
+    require_config_agent_checked(node, config, true)
+}
+
+fn require_config_agent_checked(node: &Node, config: &Value, check_dns_ready: bool) -> Result<()> {
+    let specs = config["_chain"].as_array().map(Vec::as_slice).unwrap_or_default();
+    let dns_specs: Vec<_> = specs
+        .iter()
+        .filter(|s| s["tls"]["mode"] == "auto" && s["tls"]["challenge"] == "dns-cloudflare")
+        .collect();
+    let need_ready = check_dns_ready && dns_specs.iter().any(|s| {
+        let cert_dom = s["tls"]["cert_domain"]
+            .as_str()
+            .filter(|v| !v.is_empty())
+            .or_else(|| s["tls"]["domain"].as_str())
+            .unwrap_or("");
+        !node_has_usable_cert(node, cert_dom)
+    });
+    require_entry_agent_all(
+        node,
+        config["inbounds"].as_array().is_some_and(|rows| rows.iter().any(|i| i["streamSettings"]["network"] == "ws")),
+        specs.iter().any(|s| !s["access_policy"]["policy"]["max_client_ips"].is_null()),
+        specs.iter().any(|s| s["access_policy"]["policy"]["exempt_client_ips"].as_array().is_some_and(|ips| !ips.is_empty())),
+        specs.iter().any(|s| s["limits"]["quota_cycle"] == "one_time" || s["limits"]["quota_reset_at"].as_u64().unwrap_or(0) > 0),
+        specs.iter().any(|s| s["lease"]["activation_nonce"].as_u64().unwrap_or(0) > 0 && s["lease"]["cycle_anchor"].as_u64().unwrap_or(0) == 0),
+        !dns_specs.is_empty(),
+        need_ready,
+    )
+}
+
 fn authorize_publication(doc: &Document, role: Role) -> Result<()> {
     if role == Role::Ops {
         let leased: BTreeSet<_> = doc.lines.iter().chain(&doc.applied_lines).filter(|l| chain_panel::plans::lease(doc, &l.id).is_some()).map(|l| &l.id).collect();
@@ -1666,10 +2024,7 @@ async fn publish(State(app): State<App>, Extension(actor): Extension<Actor>) -> 
         let configs = compile(d)?;
         let affected = changed(d, &configs);
         for node in d.nodes.iter().filter(|n| affected.contains(&n.id)) {
-            if configs[&node.id]["_chain"].as_array().is_some_and(|lines| lines.iter()
-                .any(|line| !line["access_policy"]["policy"]["max_client_ips"].is_null())) {
-                sharing_api::require_client_ip_limit(node)?;
-            }
+            require_config_agent(node, &configs[&node.id])?;
             if node.seen > 0
                 && configs[&node.id]["_chain"]
                     .as_array()
@@ -1736,6 +2091,7 @@ async fn publish(State(app): State<App>, Extension(actor): Extension<Actor>) -> 
             lines: d.lines.clone(),
             nodes,
             externals: d.externals.clone(),
+            exit_groups: d.exit_groups.clone(),
         };
         d.jobs.push(job.clone());
         if d.jobs.len() > 20 {
@@ -1773,6 +2129,7 @@ fn finish_job(job: &mut Job, outcome: &str, message: String) {
     job.lines.clear();
     job.nodes.clear();
     job.externals.clear();
+    job.exit_groups.clear();
     job.legacy_configs.clear();
     job.events.push(Event { at: now(), message });
 }
@@ -1879,6 +2236,7 @@ async fn run_publish(app: App, job: Job, recovery: bool) {
         next.applied_lines = job.lines;
         next.applied_nodes = job.nodes;
         next.applied_externals = job.externals;
+        next.applied_exit_groups = job.exit_groups;
         next.applied_legacy_configs = job.legacy_configs;
         next.checks.clear();
     }
@@ -1913,8 +2271,47 @@ fn durable_traffic_changed(old: &BTreeMap<String, Traffic>, new: &BTreeMap<Strin
                     || a.cycle_end != b.cycle_end
                     || a.blocked != b.blocked
                     || a.epoch != b.epoch
+                    || a.activated_nonce != b.activated_nonce
+                    || a.activated_at != b.activated_at
             })
         })
+}
+
+fn materialize_node_first_use(doc: &mut Document, node_index: usize, at: u64) -> Result<bool> {
+    let node_id = doc.nodes[node_index].id.clone();
+    let activated: Vec<(String, Traffic)> = doc.nodes[node_index]
+        .report
+        .traffic
+        .iter()
+        .filter(|(_, row)| row.activated_nonce > 0 && row.activated_at > 0)
+        .map(|(id, row)| (id.clone(), row.clone()))
+        .collect();
+    let mut materialized_ids = Vec::new();
+    for (line_id, row) in activated {
+        let is_entry = doc
+            .applied_lines
+            .iter()
+            .find(|l| l.id == line_id)
+            .and_then(|l| l.hops.first())
+            .is_some_and(|h| h.node_id == node_id);
+        if !is_entry {
+            continue;
+        }
+        if let Some(rental) = doc.rentals.get_mut(&line_id)
+            && chain_panel::rental::materialize_first_use(rental, &row, at)?
+        {
+            let expires_at = rental.expires_at;
+            if let Some(payment) = doc.payments.iter_mut().rev().find(|p| p.line_id == line_id && p.expires_at == 0) {
+                payment.expires_at = expires_at;
+            }
+            materialized_ids.push(line_id);
+        }
+    }
+    if materialized_ids.is_empty() {
+        return Ok(false);
+    }
+    patch_deployed_specs(doc, DeployedPatch::Lease(&materialized_ids))?;
+    Ok(true)
 }
 
 async fn traffic_page(
@@ -1935,17 +2332,27 @@ async fn traffic_page(
         .map_err(|e| error(StatusCode::CONFLICT, &e.to_string()))?;
     if let Some(rows) = rows {
         let changed = durable_traffic_changed(&s.doc.nodes[node].report.traffic, &rows);
-        let old = std::mem::replace(&mut s.doc.nodes[node].report.traffic, rows);
-        if !upload.first_persisted {
-            if let Err(e) = s.save() {
-                s.doc.nodes[node].report.traffic = old;
+        let mut candidate = s.doc.clone();
+        candidate.nodes[node].report.traffic = rows;
+        let materialized = match materialize_node_first_use(&mut candidate, node, now()) {
+            Ok(flag) => flag,
+            Err(e) => {
+                upload.discard();
+                return Err(error(StatusCode::SERVICE_UNAVAILABLE, &format!("首连激活结算失败: {e:#}")));
+            }
+        };
+        if !upload.first_persisted || materialized {
+            if let Err(e) = s.commit(candidate) {
                 upload.discard();
                 return Err(error(StatusCode::SERVICE_UNAVAILABLE, &format!("保存流量快照失败: {e}")));
             }
             upload.first_persisted = true;
             upload.dirty = false;
-        } else if changed {
-            upload.dirty = true;
+        } else {
+            s.doc = candidate;
+            if changed {
+                upload.dirty = true;
+            }
         }
     }
     Ok(StatusCode::NO_CONTENT)
@@ -1989,9 +2396,24 @@ fn record_report(app: &App, id: String, headers: HeaderMap, mut report: Report, 
         app.traffic_uploads.lock().unwrap().remove(&id);
         report != n.report
     };
-    n.report = report;
-    n.seen = now();
-    let desired = n.desired.clone();
+    let mut candidate = s.doc.clone();
+    let at = now();
+    candidate.nodes[node].report = report;
+    candidate.nodes[node].seen = at;
+    let materialized = if session.is_none() {
+        materialize_node_first_use(&mut candidate, node, at)?
+    } else {
+        false
+    };
+    if materialized {
+        s.commit(candidate)?;
+    } else {
+        s.doc = candidate;
+    }
+    let n = &s.doc.nodes[node];
+    let desired = n.desired.as_ref().map(|desired| {
+        require_config_agent_checked(n, &desired.config, false).map(|()| desired.clone())
+    }).transpose();
     if compile_changed { s.compiled.configs.take(); }
     if let Some(job) = s.doc.jobs.last().filter(|j| j.state == "degraded") {
         let restored = job.before.iter().all(|(id, old)| {
@@ -2019,14 +2441,14 @@ fn record_report(app: &App, id: String, headers: HeaderMap, mut report: Report, 
                 publish_storage_error(app, s.doc.jobs.last_mut().unwrap(), format!("保存发布结果失败: {e:#}"));
                 return Err(e.into());
             }
-            return Ok(Json(desired));
+            return Ok(Json(desired?));
         }
     }
     // Heartbeats stay in memory; only version/result changes require a database write.
-    if persist {
+    if persist || materialized {
         s.save()?;
     }
-    Ok(Json(desired))
+    Ok(Json(desired?))
 }
 async fn diagnose(
     State(app): State<App>,
@@ -2094,6 +2516,14 @@ async fn web_asset(uri: Uri) -> Response {
         "text/css; charset=utf-8"
     } else if path.ends_with(".svg") {
         "image/svg+xml"
+    } else if path.ends_with(".webmanifest") {
+        "application/manifest+json; charset=utf-8"
+    } else if path.ends_with(".json") {
+        "application/json; charset=utf-8"
+    } else if path.ends_with(".png") {
+        "image/png"
+    } else if path.ends_with(".ico") {
+        "image/x-icon"
     } else {
         "application/octet-stream"
     };
@@ -2578,7 +3008,7 @@ mod web_tests {
         doc.lines[0].name = "new".into();
         let job = Job { id:id(), actor:None, state:"publishing".into(), started:now(), events:vec![], order:vec![],
             before:BTreeMap::from([("server".into(),None)]), target:BTreeMap::from([("server".into(),Desired {revision:"new".into(),config:json!({})})]),
-            lines:doc.lines.clone(), nodes:doc.nodes.clone(), externals:vec![], legacy_configs:vec![] };
+            lines:doc.lines.clone(), nodes:doc.nodes.clone(), externals:vec![], exit_groups:vec![], legacy_configs:vec![] };
         doc.jobs.push(job.clone());
         {
             let mut store = app.store.lock().unwrap();
@@ -2637,6 +3067,38 @@ mod web_tests {
     }
 
     #[test]
+    fn reconnecting_agent_must_support_the_staged_config_before_delivery() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = fleet_api::tests::app(dir.path());
+        let config = json!({"inbounds":[{"streamSettings":{"network":"ws"}}],
+            "_chain":[{"limits":{"quota_cycle":"one_time"},"access_policy":{"policy":{"exempt_client_ips":["192.0.2.1"]}}}]});
+        let mut node = rental_public::tests::document().nodes.remove(0);
+        node.token_hash = digest("fixture");
+        node.seen = 0;
+        node.desired = Some(Desired { revision:"staged".into(), config:config.clone() });
+        let id = node.id.clone();
+        let name = node.name.clone();
+        app.store.lock().unwrap().doc.nodes.push(node);
+        let mut headers = HeaderMap::new();
+        headers.insert("authorization", "Bearer fixture".parse().unwrap());
+        let send = |system: Value| record_report(&app, id.clone(), headers.clone(),
+            Report {revision:"staged".into(), system, ..Default::default()}, None);
+        let mut system = json!({"client_ip_limit_version":1});
+        for (key, version, feature) in [
+            ("ws_inbound_version", 1, "WebSocket"), ("client_ip_limit_version", 2, "IP"), ("quota_cycle_version", 1, "流量重置"),
+        ] {
+            let error = send(system.clone()).err().unwrap().1;
+            assert!(error.contains(&format!("请先升级节点 {name} 的 Agent")) && error.contains(feature));
+            let store = app.store.lock().unwrap();
+            assert!(store.doc.nodes[0].seen > 0);
+            assert_eq!(store.doc.nodes[0].report.system, system);
+            assert_eq!(store.doc.nodes[0].desired.as_ref().unwrap().config, config);
+            system[key] = json!(version);
+        }
+        assert_eq!(send(system).unwrap().0.unwrap().config, config);
+    }
+
+    #[test]
     fn reality_default_port_and_publication_cannot_silently_fall_back() {
         let node = Node { id:"node".into(),name:"node".into(),host:"proxy.example".into(),
             reality:Reality::new(String::new(),String::new()),token_hash:String::new(),seen:0,report:Report::default(),desired:None };
@@ -2667,6 +3129,96 @@ mod web_tests {
         validate_node(&input).unwrap();
         input.target.clear();
         assert!(validate_node(&input).is_err());
+    }
+
+    #[tokio::test]
+    async fn p0_clone_commits_new_identity_and_source_policy_together() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let app = fleet_api::tests::app(dir.path());
+        let mut node = rental_public::tests::document().nodes.remove(0);
+        node.reality = Reality::new("origin.example:443".into(), "origin.example".into());
+        app.store.lock().unwrap().doc.nodes.push(node);
+        let create = |input: Value| save_line(State(app.clone()), Json(serde_json::from_value(input).unwrap()));
+        let clone_line_request = |input: Value| clone_line(State(app.clone()), Json(serde_json::from_value(input).unwrap()));
+        let mut input = json!({"name":"源","hops":[{"node_id":"server"}],"access":{"shared_port":true,
+            "publish_host":"  [2001:db8::12]  ", "publish_port":8443,
+            "reality":{"target":"cover.example:443","server_name":"cover.example"}}});
+        let Json(source) = create(input.clone()).await.unwrap();
+        assert!(clone_line_request(input.clone()).await.unwrap_err().1.contains("需要指定源线路"));
+        assert_eq!(source["access"]["publish_host"], "2001:db8::12");
+        let source_id = source["id"].as_str().unwrap();
+        let policy = chain_panel::rules::Policy { max_connections: Some(5), ..Default::default() };
+        edit(&app, |doc| {
+            doc.access_policies.insert(source_id.into(), policy.clone());
+            doc.rentals.insert(source_id.into(), Rental { expires_at: 123, ..Default::default() });
+            Ok(())
+        }).unwrap();
+        input["copy_policy_from"] = json!(source_id);
+        input["name"] = json!("源 · 副本");
+        input["access"]["publish_port"] = Value::Null;
+        input["access"]["shared_port"] = json!(false);
+        let Json(clone) = clone_line_request(input.clone()).await.unwrap();
+        assert_ne!(clone["id"], source["id"]);
+        assert_ne!(clone["hops"][0]["uuid"], source["hops"][0]["uuid"]);
+        assert_ne!(clone["hops"][0]["port"], source["hops"][0]["port"]);
+        assert_ne!(clone["access"]["password"], source["access"]["password"]);
+        assert_eq!(clone["access"]["publish_host"], source["access"]["publish_host"]);
+        assert!(clone["access"].get("publish_port").is_none());
+        let clone_id = clone["id"].as_str().unwrap();
+        for (host, port, error) in [("https://bad.example", 1, "公网发布地址"), ("bad.example/path", 1, "公网发布地址"),
+            ("bad.example:443", 1, "公网发布地址"), ("ok.example", 0, "公网发布端口")] {
+            let mut invalid = input.clone();
+            invalid["access"]["publish_host"] = json!(host);
+            invalid["access"]["publish_port"] = json!(port);
+            assert!(create(invalid).await.unwrap_err().1.contains(error));
+        }
+        input["copy_policy_from"] = json!("deleted-source");
+        assert!(create(input).await.unwrap_err().1.contains("克隆源线路不存在"));
+        let store = app.store.lock().unwrap();
+        let saved = load_document(&store.conn)?;
+        assert_eq!(saved.lines.len(), 2);
+        assert_eq!(saved.access_policies.len(), 2);
+        assert_eq!(saved.access_policies[clone_id], policy);
+        assert!(!saved.rentals.contains_key(clone_id));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn p0_clone_reuses_redacted_manual_key_on_the_source_panel() -> Result<()> {
+        use openssl::{asn1::Asn1Time, bn::BigNum, hash::MessageDigest, pkey::PKey, x509::{X509, X509NameBuilder}};
+        let key = PKey::generate_ed25519()?;
+        let mut name = X509NameBuilder::new()?;
+        name.append_entry_by_text("CN", "origin.example")?;
+        let name = name.build();
+        let mut cert = X509::builder()?;
+        cert.set_version(2)?;
+        cert.set_serial_number(BigNum::from_u32(1)?.to_asn1_integer()?.as_ref())?;
+        cert.set_subject_name(&name)?;
+        cert.set_issuer_name(&name)?;
+        cert.set_pubkey(&key)?;
+        cert.set_not_before(Asn1Time::days_from_now(0)?.as_ref())?;
+        cert.set_not_after(Asn1Time::days_from_now(1)?.as_ref())?;
+        cert.sign(&key, MessageDigest::null())?;
+        let tls = Tls {mode:"manual".into(), domain:"origin.example".into(),
+            cert:String::from_utf8(cert.build().to_pem()?)?, key:String::from_utf8(key.private_key_to_pem_pkcs8()?)?,
+            ..Default::default()};
+        let dir = tempfile::tempdir()?;
+        let app = fleet_api::tests::app(dir.path());
+        let mut doc = rental_public::tests::document();
+        doc.lines.truncate(1);
+        doc.lines[0].access.tls = tls.clone();
+        app.store.lock().unwrap().doc = doc;
+        let mut input = json!({"copy_policy_from":"one","name":"远端副本","hops":[{"node_id":"server"}],
+            "access":{"protocol":"trojan","tls":{"mode":"manual","domain":tls.domain,"cert":tls.cert}}});
+        let clone = |input: Value| clone_line(State(app.clone()), Json(serde_json::from_value(input).unwrap()));
+        let Json(reply) = clone(input.clone()).await.unwrap();
+        assert_eq!(reply["access"]["tls"]["key"], "");
+        let saved = load_document(&app.store.lock().unwrap().conn)?;
+        assert_eq!(saved.lines.iter().find(|l| l.id == reply["id"]).unwrap().access.tls, tls);
+        input["access"]["tls"]["cert"] = json!("different certificate");
+        assert!(clone(input).await.unwrap_err().1.contains("请填写匹配的私钥"));
+        assert_eq!(app.store.lock().unwrap().doc.lines.len(), 2);
+        Ok(())
     }
 
     #[test]
@@ -2823,6 +3375,22 @@ mod web_tests {
             StatusCode::NOT_FOUND
         );
     }
+
+    #[tokio::test]
+    async fn p0_static_manifest_and_icons_are_served_with_their_media_types() {
+        let response = web_asset("/manifest.webmanifest".parse().unwrap()).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(response.headers()["content-type"], "application/manifest+json; charset=utf-8");
+        let bytes = axum::body::to_bytes(response.into_body(), 8192).await.unwrap();
+        let manifest: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(manifest["start_url"], "/admin");
+        for icon in manifest["icons"].as_array().unwrap() {
+            let response = web_asset(icon["src"].as_str().unwrap().parse().unwrap()).await;
+            assert_eq!(response.status(), StatusCode::OK);
+            assert_eq!(response.headers()["content-type"], icon["type"].as_str().unwrap());
+        }
+        assert_eq!(web_asset("/assets/portal.js".parse().unwrap()).await.status(), StatusCode::OK);
+    }
 }
 
 fn main() -> Result<()> {
@@ -2935,6 +3503,14 @@ async fn run() -> Result<()> {
         .merge(routing_routes(routing_lock.clone()))
         .route("/api/security/members", get(security_api::members).post(security_api::create_member))
         .route("/api/security/members/{id}/revoke", post(security_api::revoke_member))
+        .route(
+            "/api/security/automation-tokens",
+            get(security_api::automation_tokens).post(security_api::create_automation_token),
+        )
+        .route(
+            "/api/security/automation-tokens/{id}/revoke",
+            post(security_api::revoke_automation_token),
+        )
         .route("/api/security/audit", get(security_api::audit))
         .route("/api/security/sessions/{id}", delete(security_api::kick_session))
         .route("/api/customers", post(rental_api::save_customer))
@@ -2960,11 +3536,14 @@ async fn run() -> Result<()> {
         .route("/api/externals", post(add_external))
         .route("/api/externals/batch", post(batch_external))
         .route("/api/externals/{id}", delete(remove_external).post(update_external))
+        .route("/api/exit-groups", post(save_exit_group))
+        .route("/api/exit-groups/{id}", post(update_exit_group).delete(remove_exit_group))
         .route(
             "/api/externals/{id}/export",
             get(delivery_api::external_export),
         )
         .route("/api/lines", post(save_line))
+        .route("/api/lines/clone", post(clone_line))
         .route("/api/legacy-import", post(import_legacy).layer(DefaultBodyLimit::max(16 * 1024 * 1024)))
         .route(
             "/api/legacy-configs/{id}",
@@ -2975,7 +3554,7 @@ async fn run() -> Result<()> {
         )
         .route("/api/legacy-import/{id}", delete(remove_pending_import))
         .route("/api/lines/batch", post(save_lines))
-        .route("/api/lines/operate", post(rental_api::operate))
+        .route("/api/lines/operate", post(rental_api::operate_route))
         .route("/api/reality/check", post(check_reality))
         .route("/api/lines/{id}", delete(remove_line))
         .route("/api/lines/{id}/probe", post(diagnose))

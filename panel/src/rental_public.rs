@@ -138,28 +138,37 @@ fn fingerprints(config: &str) -> Result<Vec<Option<String>>> {
 
 fn matched<'a>(doc: &'a Document, supplied: &[Option<String>]) -> (Vec<&'a Line>, Vec<String>) {
     let applied = doc.applied_view();
-    let candidates: Vec<_> = doc
-        .applied_lines
-        .iter()
-        .filter(|line| !line.hops.is_empty())
-        .filter_map(|line| {
-            chain_panel::access::mihomo_node(line, &applied)
-                .and_then(|node| fingerprint(&node))
-                .ok()
-                .map(|identity| (line, identity))
-        })
-        .collect();
+    let mut candidates = Vec::new();
+    for line in &doc.applied_lines {
+        let Some(entry) = line.hops.first() else { continue };
+        let Ok(mut proxy) = chain_panel::access::mihomo_node(line, &applied) else { continue };
+        let Ok(public) = fingerprint(&proxy) else { continue };
+        if !line.access.publish_host.is_empty() || line.access.publish_port.is_some() {
+            if let Some(node) = applied.nodes.iter().find(|n| n.id == entry.node_id) {
+                let (host, port) = chain_panel::access::internal_endpoint(line, node);
+                if proxy["server"] != host || proxy["port"] != port {
+                    proxy["server"] = json!(host);
+                    proxy["port"] = json!(port);
+                    if let Ok(internal) = fingerprint(&proxy) && internal != public {
+                        candidates.push((line, internal));
+                    }
+                }
+            }
+        }
+        candidates.push((line, public));
+    }
     let mut lines = Vec::new();
     let mut unmatched = Vec::new();
     for (index, supplied) in supplied.iter().enumerate() {
-        let matches: Vec<_> = candidates
+        let matches: BTreeMap<_, _> = candidates
             .iter()
             .filter(|(_, candidate)| supplied.as_ref().is_some_and(|s| equal(s, candidate)))
-            .map(|(line, _)| *line)
+            .map(|(line, _)| (&line.id, *line))
             .collect();
-        if matches.len() == 1 && chain_panel::plans::lease(doc, &matches[0].id).is_some() {
-            if !lines.iter().any(|line: &&Line| line.id == matches[0].id) {
-                lines.push(matches[0]);
+        if matches.len() == 1 && let Some((id, line)) = matches.into_iter().next()
+            && chain_panel::plans::lease(doc, id).is_some() {
+            if !lines.iter().any(|found: &&Line| &found.id == id) {
+                lines.push(line);
             }
         } else {
             unmatched.push(format!("第 {} 个代理", index + 1));
@@ -224,12 +233,14 @@ fn lookup_result(doc: &Document, input: Lookup, at: u64) -> ApiResult<Value> {
             if let Some(traffic) = view["traffic"].as_object_mut() {
                 traffic.remove("client_ips");
                 traffic.remove("client_ip_count");
+                traffic.remove("exempt_client_ip_count");
             }
             let rental = &view["rental"];
             json!({"id":line.id,"name":line.name,"status":view["rental_status"],"customer_plan_id":view["customer_plan_id"],
             "multiplier":view["multiplier"],"traffic":view["traffic"],"limits":line.limits,"sync_status":view["sync_status"],
             "rental":{"prices":rental["prices"],"started_at":rental["started_at"],
-                "expires_at":rental["expires_at"],"next_reset_at":rental["next_reset_at"],"permanent":rental["permanent"]}})
+                "expires_at":rental["expires_at"],"next_reset_at":rental["next_reset_at"],"permanent":rental["permanent"],
+                "awaiting_first_use":rental["awaiting_first_use"],"pending_days":rental["pending_days"],"pending_months":rental["pending_months"]}})
         })
         .collect();
     Ok(json!({"lines":lines,"customer_plans":customer_plans,"unmatched":unmatched,"renewal_contact":doc.renewal_contact,"time":at}))
@@ -274,13 +285,15 @@ pub(crate) mod tests {
         let mut doc = document();
         doc.nodes[0].report.traffic.insert("one".into(), Traffic {
             connections: 4, client_ip_count: 1,
-            client_ips: vec![ClientIp { ip: "203.0.113.78".into(), last_seen: 2, connections: 4 }],
+            exempt_client_ip_count: 1,
+            client_ips: vec![ClientIp { ip: "203.0.113.78".into(), last_seen: 2, connections: 4, exempt: true }],
             ..Default::default()
         });
         let result = lookup_result(&doc, Lookup { config: Some(node("trojan").to_string()), token: None }, 2).unwrap();
         let row = &result["lines"][0]["traffic"];
         assert_eq!(row["connections"], 4);
         assert!(row.get("client_ips").is_none() && row.get("client_ip_count").is_none());
+        assert!(row.get("exempt_client_ip_count").is_none());
         assert!(!result.to_string().contains("203.0.113.78"));
         assert_eq!(doc.nodes[0].report.traffic["one"].client_ip_count, 1);
     }
@@ -402,6 +415,56 @@ pub(crate) mod tests {
             wrong.as_object_mut().unwrap().remove(key);
             assert!(fingerprint(&wrong).is_err());
         }
+    }
+
+    #[test]
+    fn public_ws_query_uses_published_credentials_and_current_quota_cycle() {
+        let mut doc = document();
+        let at = 1_800_000_000;
+        doc.rentals.get_mut("one").unwrap().started_at = at - 100;
+        doc.nodes[0].report.traffic.insert("one".into(), Traffic {cycle_start:at - 100, charged:Some(90), last_active_at:at-1, ..Default::default()});
+        for protocol in [Protocol::Trojan, Protocol::Vmess, Protocol::Vless] {
+            let line = &mut doc.applied_lines[0];
+            line.access.protocol = protocol;
+            line.access.publish_host = "edge.example".into();
+            line.access.transport = Transport {network:"ws".into(), path:"/connect".into(), host:"origin.example".into(), ..Default::default()};
+            line.limits.quota_cycle = QuotaCycle::OneTime;
+            line.limits.quota_reset_at = at;
+            let view = doc.applied_view();
+            let line = &view.lines[0];
+            for config in [share(line, &view).unwrap(), chain_panel::access::mihomo_node(line, &view).unwrap().to_string()] {
+                let result = lookup_result(&doc, Lookup {config:Some(config), token:None}, at).unwrap();
+                let row = &result["lines"][0];
+                assert_eq!(row["id"], "one");
+                assert_eq!(row["limits"]["quota_cycle"], "one_time");
+                assert_eq!(row["rental"]["next_reset_at"], 0);
+                assert_eq!(row["traffic"]["charged"], 0);
+                assert_eq!(row["traffic"]["last_active_at"], at - 1);
+            }
+        }
+    }
+
+    #[test]
+    fn lookup_accepts_public_and_original_endpoints_with_current_credentials_only() {
+        let mut doc = document();
+        let original = share(&doc.applied_lines[0], &doc.applied_view()).unwrap();
+        doc.applied_lines[0].access.publish_host = "cdn.example".into();
+        doc.applied_lines[0].access.publish_port = Some(8443);
+        let public = share(&doc.applied_lines[0], &doc.applied_view()).unwrap();
+        let query = |d: &Document, text: &str| lookup_result(d, Lookup { config: Some(text.into()), token: None }, 1);
+        let both = query(&doc, &format!("{public}\n{original}")).unwrap();
+        assert_eq!(both["lines"].as_array().unwrap().len(), 1);
+        assert_eq!(both["lines"][0]["id"], "one");
+        assert_eq!(both["unmatched"], json!([]));
+        assert!(query(&doc, &public.replace("8443", "443")).is_err());
+        doc.applied_lines[1].access.publish_host = "cdn.example".into();
+        doc.applied_lines[1].access.publish_port = Some(8443);
+        assert!(query(&doc, &public).is_err());
+        assert!(query(&doc, &original).is_ok());
+        doc.applied_lines[1].access.publish_host.clear();
+        doc.applied_lines[0].access.password = "rotated".into();
+        assert!(query(&doc, &public).is_err());
+        assert!(query(&doc, &original).is_err());
     }
 
     #[test]

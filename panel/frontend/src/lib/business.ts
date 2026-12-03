@@ -34,26 +34,31 @@ export const terms: { id: Term; name: string; months: number }[] = [
   { id: "yearly", name: "年付", months: 12 },
 ];
 
+export function formatTermLabel(term: string, customDays?: number | null): string {
+  if (term === "days") return customDays ? `${customDays} 天卡` : "按天计费";
+  if (term.startsWith("days:")) return `${term.slice(5)} 天卡`;
+  return terms.find((item) => item.id === term)?.name || term;
+}
+
 export const endpoint = (host: string, port: number | string) =>
   `${host.includes(":") && !host.startsWith("[") ? `[${host}]` : host}:${port}`;
 
 export function lineEndpoint({ access, hops }: Line, nodes: PanelState["nodes"]) {
   const entry = hops[0];
   const tls = access.tls;
-  const host = access.host ||
-    (tls?.mode === "auto" || tls?.mode === "manual"
-      ? tls.domain
-      : nodes?.find(node => node.id === entry?.node_id)?.host);
-  const port = entry?.port;
+  const host = access.publish_host || access.host ||
+    ((tls?.mode === "auto" || tls?.mode === "manual") && tls.domain) ||
+    nodes?.find(node => node.id === entry?.node_id)?.host;
+  const port = access.publish_port ?? entry?.port;
   if (!port) return host || "—";
   return host ? endpoint(host, port) : `端口 ${port}`;
 }
 
 export function parseExternalSummary(raw: string): { protocol: string; target: string } {
   const link = raw.trim();
-  const scheme = /^(vmess|mihomo|ssr?|vless|trojan|socks5?|https?|hy2|hysteria2|tuic):\/\//i.exec(link)?.[1].toLowerCase();
+  const scheme = /^(vmess|mihomo|ssr?|vless|trojan|socks5?|https?|hy2|hysteria2|tuic|wireguard|wg):\/\//i.exec(link)?.[1].toLowerCase();
   const unknown = "地址未知";
-  let protocol = scheme?.toUpperCase() || "NODE";
+  let protocol = scheme === "wg" ? "WIREGUARD" : scheme?.toUpperCase() || "NODE";
   const address = (host: unknown, port: unknown) => {
     if (typeof host !== "string" || !/^(?:[\w.-]+|\[?[\da-f:.]+\]?)$/i.test(host)) return "";
     if (!/^\d{1,5}$/.test(String(port)) || Number(port) < 1 || Number(port) > 65535) return "";
@@ -95,7 +100,7 @@ export function parseExternalSummary(raw: string): { protocol: string; target: s
       const mainPart = payload.split(/[?#]/, 1)[0].replace(/\/$/, "");
       const legacySS = scheme === "ss" && !mainPart.includes("@");
       const url = new URL(legacySS ? `ss://${decode(mainPart)}` : link);
-      const port = url.port || (scheme === "http" ? 80 : /^(https|hy2|hysteria2|tuic)$/.test(scheme) ? 443 : "");
+      const port = url.port || (scheme === "http" ? 80 : /^(https|hy2|hysteria2|tuic)$/.test(scheme) ? 443 : /^(wireguard|wg)$/.test(scheme) ? 51820 : "");
       return { protocol, target: address(url.hostname, port) || unknown };
     }
     if (/^[-{]/.test(link)) {

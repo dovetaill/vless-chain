@@ -13,7 +13,7 @@ export function FleetLineBatch({
   saved,
 }: {
   targets: { r: Remote; line: Line }[];
-  action: "limits" | "delete";
+  action: "limits" | "delete" | "reset_quota";
   close: () => void;
   saved: () => Promise<void>;
 }) {
@@ -28,11 +28,11 @@ export function FleetLineBatch({
   return (
     <Modal
       title={`${
-        action === "limits" ? "批量调整额度 / 限速" : "批量删除代理"
+        action === "reset_quota" ? "重置当期流量" : action === "limits" ? "批量调整额度 / 限速" : "批量删除代理"
       } · ${targets.length} 条`}
       description={
-        action === "limits"
-          ? "统一更新所选线路限制（留空表示不限），不清零当月已用流量。"
+        action === "reset_quota" ? "确认将所选线路当期已用流量清零？此操作无法撤销。" : action === "limits"
+          ? "统一更新所选线路的额度、周期与限速，额度与限速留空表示不限。"
           : "删除后不可恢复，同机其余线路可能短暂重连。"
       }
       close={close}
@@ -42,6 +42,7 @@ export function FleetLineBatch({
           action === "limits"
             ? {
                 monthly_gib: number(data, "quota"),
+                quota_cycle: data.get("quota_cycle") || undefined,
                 upload_mbps: number(data, "upload"),
                 download_mbps: number(data, "download"),
               }

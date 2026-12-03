@@ -9,6 +9,7 @@ import {
   Search,
   Send,
   Terminal,
+  Webhook,
   XCircle,
 } from "lucide-react";
 import { api } from "../api";
@@ -34,6 +35,7 @@ export type Policy = {
 type Channels = {
   telegram_token: string;
   telegram_chat: string;
+  telegram_bot_commands: boolean;
   smtp_host: string;
   smtp_port: number;
   smtp_starttls: boolean;
@@ -41,6 +43,8 @@ type Channels = {
   smtp_password: string;
   mail_from: string;
   mail_to: string;
+  webhook_url: string;
+  login_alert: boolean;
 };
 
 type Notice = {
@@ -50,6 +54,7 @@ type Notice = {
   error: string;
   telegram_done: boolean;
   mail_done: boolean;
+  webhook_done?: boolean;
 };
 
 type Monitor = {
@@ -60,6 +65,7 @@ type Monitor = {
   channels: Channels;
   telegram_set: boolean;
   password_set: boolean;
+  webhook_set: boolean;
   notices: Notice[];
   checks: Record<string, Check>;
   conditions: Record<string, { active: boolean; message: string; bad?: number }>;
@@ -323,6 +329,7 @@ export function Monitoring({
   const [busy, setBusy] = useState(false);
   const [clearTelegram, setClearTelegram] = useState(false);
   const [clearPassword, setClearPassword] = useState(false);
+  const [clearWebhook, setClearWebhook] = useState(false);
 
   const [checkSearch, setCheckSearch] = useState("");
   const [checkFilter, setCheckFilter] = useState<"all" | "fail" | "ok">("all");
@@ -445,10 +452,12 @@ export function Monitoring({
                     channels,
                     clear_telegram: clearTelegram,
                     clear_password: clearPassword,
+                    clear_webhook: clearWebhook,
                   });
                   await refresh(true);
                   setClearTelegram(false);
                   setClearPassword(false);
+                  setClearWebhook(false);
                   setMessage("配置已保存");
                 } catch (e) {
                   setError(errorText(e));
@@ -512,17 +521,34 @@ export function Monitoring({
                       }
                     />
                   </Field>
-                  <label className="flex items-center gap-2 pt-1 text-xs text-muted-foreground">
-                    <input
-                      type="checkbox"
-                      checked={clearTelegram}
-                      onChange={(e) => setClearTelegram(e.target.checked)}
-                    />
-                    <span>
-                      清除已保存的 Telegram Token
-                      {data.telegram_set ? "（当前已配置）" : ""}
-                    </span>
-                  </label>
+                  <div className="space-y-2 pt-1 text-xs text-muted-foreground">
+                    <label className="flex items-center gap-2">
+                      <input
+                        type="checkbox"
+                        checked={Boolean(channels.telegram_bot_commands)}
+                        onChange={(e) =>
+                          setChannels({
+                            ...channels,
+                            telegram_bot_commands: e.target.checked,
+                          })
+                        }
+                      />
+                      <span>
+                        启用只读查询命令（仅响应上方 Chat ID 的 /status、/nodes、/expiring）
+                      </span>
+                    </label>
+                    <label className="flex items-center gap-2">
+                      <input
+                        type="checkbox"
+                        checked={clearTelegram}
+                        onChange={(e) => setClearTelegram(e.target.checked)}
+                      />
+                      <span>
+                        清除已保存的 Telegram Token
+                        {data.telegram_set ? "（当前已配置）" : ""}
+                      </span>
+                    </label>
+                  </div>
                 </section>
 
                 <section className="space-y-3.5 rounded-xl border border-border bg-muted/20 p-4">
@@ -646,6 +672,71 @@ export function Monitoring({
                         onChange={(e) => setClearPassword(e.target.checked)}
                       />
                       <span>清除已保存的 SMTP 密码</span>
+                    </label>
+                  </div>
+                </section>
+
+                <section className="space-y-3.5 rounded-xl border border-border bg-muted/20 p-4 lg:col-span-2">
+                  <div className="flex items-center justify-between gap-2">
+                    <div className="flex items-center gap-2">
+                      <Webhook className="size-4 text-emerald-500" />
+                      <h4 className="text-xs font-semibold text-foreground">
+                        HTTPS Webhook / Discord 通知与安全提醒
+                      </h4>
+                    </div>
+                    <Badge
+                      variant={data.webhook_set ? "success" : "secondary"}
+                      appearance="light"
+                      size="xs"
+                    >
+                      {data.webhook_set ? "Webhook 已配置" : "未配置"}
+                    </Badge>
+                  </div>
+                  <Field
+                    label="HTTPS Webhook 地址"
+                    hint="自动兼容 Discord Webhook（discord.com/api/webhooks/…）及 Slack / 飞书 / 通用 JSON 接收端"
+                  >
+                    <Input
+                      type="password"
+                      autoComplete="new-password"
+                      value={channels.webhook_url || ""}
+                      placeholder={
+                        data.webhook_set
+                          ? "留空保留已保存 Webhook 地址"
+                          : "https://discord.com/api/webhooks/... 或通用 HTTPS 地址"
+                      }
+                      onChange={(e) =>
+                        setChannels({
+                          ...channels,
+                          webhook_url: e.target.value,
+                        })
+                      }
+                    />
+                  </Field>
+                  <div className="flex flex-wrap gap-x-5 gap-y-2 pt-1 text-xs text-muted-foreground">
+                    <label className="flex items-center gap-2 text-foreground">
+                      <input
+                        type="checkbox"
+                        checked={Boolean(channels.login_alert)}
+                        onChange={(e) =>
+                          setChannels({
+                            ...channels,
+                            login_alert: e.target.checked,
+                          })
+                        }
+                      />
+                      <span>启用后台登录安全提醒（管理员 / 成员登录成功与连续验证失败时异步推送）</span>
+                    </label>
+                    <label className="flex items-center gap-2">
+                      <input
+                        type="checkbox"
+                        checked={clearWebhook}
+                        onChange={(e) => setClearWebhook(e.target.checked)}
+                      />
+                      <span>
+                        清除已保存的 Webhook 地址
+                        {data.webhook_set ? "（当前已配置）" : ""}
+                      </span>
                     </label>
                   </div>
                 </section>
@@ -939,6 +1030,15 @@ export function Monitoring({
                             >
                               邮件 {n.mail_done ? "已发" : "未发"}
                             </Badge>
+                            {(data?.webhook_set || n.webhook_done) && (
+                              <Badge
+                                variant={n.webhook_done ? "success" : "secondary"}
+                                appearance="light"
+                                size="xs"
+                              >
+                                Webhook {n.webhook_done ? "已发" : "未发"}
+                              </Badge>
+                            )}
                           </div>
                         </td>
                         <td

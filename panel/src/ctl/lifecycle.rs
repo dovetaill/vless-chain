@@ -1061,6 +1061,7 @@ pub async fn local_agent(manager: &Manager, source: &Path, host: &str, target: &
         .await?;
     let result: Result<()> = async {
         let id = node["id"].as_str().context("接入缺少节点 ID")?;
+        let panel_cf = manager.path(super::https::CLOUDFLARE_FILE);
         install::component(
             manager,
             source,
@@ -1069,6 +1070,7 @@ pub async fn local_agent(manager: &Manager, source: &Path, host: &str, target: &
                 panel_url: Some(base.clone()),
                 node_id: Some(id.into()),
                 node_token: Some(node["token"].as_str().context("接入缺少令牌")?.into()),
+                dns_cloudflare: panel_cf.is_file().then_some(panel_cf),
                 ..Default::default()
             },
         )

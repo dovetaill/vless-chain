@@ -158,7 +158,7 @@ impl Sync {
                 };
                 if paged {
                     let clients = rows.iter().map(|(id, v)|
-                        (id.clone(), (v.client_ip_count, v.client_ips.clone()))
+                        (id.clone(), (v.client_ip_count, v.exempt_client_ip_count, v.client_ips.clone()))
                     ).collect::<std::collections::BTreeMap<_, _>>();
                     let has_rate = rows
                         .values()

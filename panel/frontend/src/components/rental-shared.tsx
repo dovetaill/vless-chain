@@ -8,6 +8,7 @@ import { bytes, Status } from "./shared";
 export const rentalStatusNames: Record<RentalStatus, string> = {
   draft: "未应用",
   not_started: "待收款开通",
+  awaiting_first_use: "待首连激活",
   disabled: "手动停用",
   expired: "已到期",
   quota_exhausted: "额度用尽",
@@ -39,7 +40,7 @@ export function RentalStatusBadge({ status }: { status: RentalStatus }) {
           ? "good"
           : status === "expired" || status === "quota_exhausted"
             ? "bad"
-            : status === "offline" || status === "not_started"
+            : status === "offline" || status === "not_started" || status === "awaiting_first_use"
               ? "warn"
               : "muted"
       }
@@ -119,8 +120,10 @@ export function ClientIpList({ clients, now }: { clients: ClientIp[]; now: numbe
   return (
     <ul className="max-h-56 space-y-2 overflow-y-auto text-xs">
       {clients.map((client) => (
-        <li key={client.ip} className="flex flex-wrap items-baseline justify-between gap-x-3">
-          <code className="break-all text-foreground">{client.ip}</code>
+        <li key={`${client.ip}/${Boolean(client.exempt)}`} className="flex flex-wrap items-baseline justify-between gap-x-3">
+          <span className="flex items-center gap-1.5"><code className="break-all text-foreground">{client.ip}</code>
+            {client.exempt && <Badge variant="secondary" appearance="light" size="xs">豁免</Badge>}
+          </span>
           <span className="whitespace-nowrap text-muted-foreground">
             {client.connections} 连接 · {Math.max(0, now - client.last_seen)} 秒前
           </span>
@@ -166,6 +169,7 @@ export function RentalSpeed({
           </Popover> : <span> · {count} IP</span>
         )}
       </p>
+      {!!line.traffic?.last_active_at && <p className="text-[11px] text-muted-foreground">最近活跃 {beijingTime(line.traffic.last_active_at)}</p>}
     </div>
   );
 }
@@ -188,16 +192,23 @@ export function RentalPrices({ line }: { line: Line | PublicLine }) {
 }
 
 export function RentalDates({ line }: { line: Line | PublicLine }) {
+  const pendingDuration = line.rental?.pending_days
+    ? `${line.rental.pending_days} 天`
+    : line.rental?.pending_months
+      ? `${line.rental.pending_months} 个月`
+      : "";
   return (
     <div className="space-y-0.5 text-xs tabular-nums">
       <p className="font-medium text-foreground">
         {!line.rental || line.rental.permanent
           ? "无限期"
-          : line.rental.expires_at
-            ? beijingTime(line.rental.expires_at)
-            : "尚未开通"}
+          : line.rental.awaiting_first_use
+            ? `首次连接后计期${pendingDuration ? `（${pendingDuration}）` : ""}`
+            : line.rental.expires_at
+              ? beijingTime(line.rental.expires_at)
+              : "尚未开通"}
       </p>
-      {line.rental?.next_reset_at ? (
+      {line.limits.quota_cycle === "one_time" ? <p className="text-[11px] text-muted-foreground">一次性额度（不按月重置）</p> : line.rental?.next_reset_at ? (
         <p className="text-[11px] text-muted-foreground">
           重置 {beijingTime(line.rental.next_reset_at)}
         </p>

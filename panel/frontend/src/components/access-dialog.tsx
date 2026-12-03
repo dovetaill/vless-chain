@@ -70,9 +70,38 @@ export function subscriptionSettings(data: FormData) {
   };
 }
 
-function inSubscriptionOrder<T extends { id: string }>(members: T[], selected: string[]) {
-  const order = new Map(selected.map((id, i) => [id, i]));
-  return [...members].sort((a, b) => (order.get(a.id) ?? selected.length) - (order.get(b.id) ?? selected.length));
+function SubscriptionMembers({ label, name, members, selected }: {
+  label: string; name: string; members: { id: string; name: string }[]; selected: string[];
+}) {
+  const [ids, setIds] = useState(() => [...new Set(selected)].filter(id => members.some(m => m.id === id)));
+  const order = new Map(ids.map((id, i) => [id, i]));
+  const rows = [...members].sort((a, b) => (order.get(a.id) ?? ids.length) - (order.get(b.id) ?? ids.length));
+  function move(index: number, by: number) {
+    const next = [...ids];
+    [next[index], next[index + by]] = [next[index + by], next[index]];
+    setIds(next);
+  }
+  return <fieldset className="space-y-1 text-sm">
+    <legend>{label}</legend>
+    <div className="max-h-48 overflow-auto">
+      {rows.map(member => {
+        const index = order.get(member.id);
+        return <div className="flex items-center gap-2 py-1" key={member.id}>
+          <label className="flex min-w-0 flex-1 items-center gap-2">
+            <input type="checkbox" name={name} value={member.id} checked={index !== undefined}
+              onChange={e => setIds(e.target.checked ? [...ids, member.id] : ids.filter(id => id !== member.id))} />
+            <span className="truncate">{member.name}</span>
+          </label>
+          {index !== undefined && <>
+            <Button type="button" size="sm" variant="ghost" aria-label={`上移 ${member.name}`}
+              disabled={index === 0} onClick={() => move(index, -1)}>上移</Button>
+            <Button type="button" size="sm" variant="ghost" aria-label={`下移 ${member.name}`}
+              disabled={index === ids.length - 1} onClick={() => move(index, 1)}>下移</Button>
+          </>}
+        </div>;
+      })}
+    </div>
+  </fieldset>;
 }
 
 export async function loadRoutingProfiles(signal?: AbortSignal) {
@@ -118,22 +147,8 @@ export function SubscriptionFields({ name, policy, lines, selected, externals = 
         </select>
       </Field>
       {error && <p role="alert" className="text-sm text-destructive">{error}</p>}
-      {lines.length > 0 && <fieldset className="space-y-1 text-sm">
-        <legend>关联线路</legend>
-        <div className="max-h-40 overflow-auto">
-          {inSubscriptionOrder(lines, selected).map((line) => <label className="flex items-center gap-2" key={line.id}>
-            <input type="checkbox" name="line_ids" value={line.id} defaultChecked={selected.includes(line.id)} />{line.name}
-          </label>)}
-        </div>
-      </fieldset>}
-      {externals.length > 0 && <fieldset className="space-y-1 text-sm">
-        <legend>关联外部代理</legend>
-        <div className="max-h-40 overflow-auto">
-          {inSubscriptionOrder(externals, selectedExternals).map((ext) => <label className="flex items-center gap-2" key={ext.id}>
-            <input type="checkbox" name="external_ids" value={ext.id} defaultChecked={selectedExternals.includes(ext.id)} />{ext.name}
-          </label>)}
-        </div>
-      </fieldset>}
+      {lines.length > 0 && <SubscriptionMembers label="关联线路" name="line_ids" members={lines} selected={selected} />}
+      {externals.length > 0 && <SubscriptionMembers label="关联外部代理" name="external_ids" members={externals} selected={selectedExternals} />}
       <div className="grid gap-3.5 sm:grid-cols-2">
         <Field label="设备数量上限">
           <Input name="max_devices" type="number" min={1} max={200} defaultValue={policy?.max_devices} placeholder="留空不限" />

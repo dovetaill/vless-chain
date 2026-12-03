@@ -3,7 +3,7 @@ use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, BTreeSet},
-    net::{IpAddr, Ipv6Addr, SocketAddr},
+    net::{IpAddr, SocketAddr},
     sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
@@ -26,6 +26,8 @@ pub struct Policy {
     pub max_connections: Option<usize>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub max_client_ips: Option<usize>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub exempt_client_ips: Vec<String>,
 }
 
 #[derive(Clone, Default, Serialize, Deserialize, Debug)]
@@ -34,13 +36,15 @@ pub struct CompiledPolicy {
     pub policy: Policy,
     pub exact: BTreeSet<String>,
     pub suffix: BTreeSet<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub exempt_nets: Vec<ipnet::IpNet>,
     #[serde(skip)]
     dns_cache: Arc<Mutex<BTreeMap<String, (IpAddr, Instant)>>>,
 }
 
 impl PartialEq for CompiledPolicy {
     fn eq(&self, other: &Self) -> bool {
-        self.policy == other.policy && self.exact == other.exact && self.suffix == other.suffix
+        self.policy == other.policy && self.exact == other.exact && self.suffix == other.suffix && self.exempt_nets == other.exempt_nets
     }
 }
 #[derive(Clone, Default, Serialize, Deserialize)]
@@ -138,6 +142,25 @@ pub fn parse(text: &str) -> Result<Rules> {
     );
     Ok(result)
 }
+fn exempt_networks(entries: &[String]) -> Result<Vec<ipnet::IpNet>> {
+    ensure!(entries.len() <= 64, "豁免 IP / 网段最多 64 项");
+    let mut nets = BTreeSet::new();
+    for entry in entries {
+        let entry = entry.trim();
+        let net = if entry.contains('/') {
+            entry.parse::<ipnet::IpNet>().with_context(|| format!("豁免网段无效：{entry}"))?.trunc()
+        } else {
+            entry.parse::<IpAddr>().with_context(|| format!("豁免 IP 无效：{entry}"))?.to_canonical().into()
+        };
+        let net = if let ipnet::IpNet::V6(v6) = net && let Some(v4) = v6.network().to_ipv4_mapped() {
+            ipnet::IpNet::new(v4.into(), v6.prefix_len() - 96)?
+        } else { net };
+        ensure!(net.prefix_len() != 0, "不可豁免全部 IP：{entry}");
+        nets.insert(net);
+    }
+    Ok(nets.into_iter().collect())
+}
+
 pub fn compile(doc: &crate::model::Document, id: &str) -> Result<CompiledPolicy> {
     let policy = doc.access_policies.get(id).cloned().unwrap_or_default();
     ensure!(
@@ -161,9 +184,13 @@ pub fn compile(doc: &crate::model::Document, id: &str) -> Result<CompiledPolicy>
         "端口无效"
     );
     let mut result = CompiledPolicy {
+        exempt_nets: exempt_networks(&policy.exempt_client_ips)?,
         policy: policy.clone(),
         ..Default::default()
     };
+    result.policy.exempt_client_ips = result.exempt_nets.iter().map(|net| {
+        if net.addr() == net.broadcast() { net.addr().to_string() } else { net.to_string() }
+    }).collect();
     for d in &policy.domains {
         result.suffix.insert(domain(d)?);
     }
@@ -255,12 +282,15 @@ fn public_resolution(mut addresses: impl Iterator<Item = SocketAddr>) -> Result<
     Ok(first)
 }
 pub fn normalize_client_ip(ip: IpAddr) -> IpAddr {
+    client_ip_network(ip).addr()
+}
+
+pub(crate) fn client_ip_network(ip: IpAddr) -> ipnet::IpNet {
     let ip = ip.to_canonical();
-    match ip {
-        IpAddr::V6(v6) if public_ip(ip) => {
-            Ipv6Addr::from(u128::from(v6) & !0xffff_ffff_ffff_ffffu128).into()
-        }
-        _ => ip,
+    if ip.is_ipv6() && public_ip(ip) {
+        ipnet::IpNet::new(ip, 64).unwrap().trunc()
+    } else {
+        ip.into()
     }
 }
 pub fn public_ip(ip: IpAddr) -> bool {
@@ -277,6 +307,7 @@ pub fn public_ip(ip: IpAddr) -> bool {
                 && a[0] != 0
                 && a[0] < 240
                 && !(a[0] == 100 && (64..=127).contains(&a[1]))
+                && !(a[0] == 192 && a[1] == 0 && a[2] == 0 && !matches!(a[3], 9 | 10))
                 && !(a[0] == 198 && (a[1] == 18 || a[1] == 19))
         }
         IpAddr::V6(v) => v.to_ipv4_mapped().map(public_ip_v4).unwrap_or_else(|| {
@@ -443,6 +474,23 @@ mod tests {
             doc.access_policies.entry("line".into()).or_default().max_connections = value;
             assert_eq!(compile(&doc, "line").is_ok(), valid);
         }
+    }
+    #[test]
+    fn exempt_client_ips_normalize_exact_hosts_and_cidrs() -> Result<()> {
+        let mut doc = crate::model::Document::default();
+        let set = |doc: &mut crate::model::Document, entries: &[&str]| {
+            doc.access_policies.entry("line".into()).or_default().exempt_client_ips = entries.iter().map(|s| s.to_string()).collect();
+            compile(doc, "line")
+        };
+        let policy = set(&mut doc, &["203.0.113.5", "203.0.113.5/32", "::ffff:203.0.113.5/128", "198.51.100.42/24", "198.51.100.0/24",
+            "2001:0db8::1/128", "2001:db8::1", "2001:db8:1::17/64"])?;
+        assert_eq!(policy.policy.exempt_client_ips, ["198.51.100.0/24", "203.0.113.5", "2001:db8::1", "2001:db8:1::/64"]);
+        let wire = serde_json::to_value(&policy)?;
+        assert_eq!(serde_json::from_value::<CompiledPolicy>(wire)?, policy);
+        for entries in [vec!["0.0.0.0/0"], vec!["::/0"], vec!["::ffff:0.0.0.0/96"], vec!["1.2.3.4/0"], vec!["not-an-ip"], vec!["::/129"], vec!["1.2.3.4"; 65]] {
+            assert!(set(&mut doc, &entries).is_err(), "{entries:?}");
+        }
+        Ok(())
     }
     #[test]
     fn client_ip_limit_bounds() {

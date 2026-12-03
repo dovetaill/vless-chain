@@ -41,6 +41,130 @@ pub async fn telegram(channels: &Channels, message: &str) -> Result<()> {
     Ok(())
 }
 
+pub fn webhook_payload(url: &url::Url, message: &str) -> serde_json::Value {
+    let host = url.host_str().unwrap_or_default().to_ascii_lowercase();
+    let discord = (host == "discord.com"
+        || host == "discordapp.com"
+        || host.ends_with(".discord.com")
+        || host.ends_with(".discordapp.com"))
+        && url.path().starts_with("/api/webhooks/");
+    if discord {
+        let content: String = message.chars().take(1900).collect();
+        serde_json::json!({ "content": content })
+    } else {
+        let text: String = message.chars().take(4000).collect();
+        serde_json::json!({
+            "text": text,
+            "content": text,
+            "msg_type": "text",
+            "source": "chain-panel"
+        })
+    }
+}
+
+pub async fn webhook(channels: &Channels, message: &str) -> Result<()> {
+    channels.validate()?;
+    let url = url::Url::parse(&channels.webhook_url)?;
+    let host = url.host_str().ok_or_else(|| anyhow::anyhow!("Webhook 缺少主机名"))?;
+    let port = url.port_or_known_default().unwrap_or(443);
+    let lookup_host = host.trim_matches(['[', ']']).to_owned();
+    let resolved: Vec<std::net::SocketAddr> = tokio::net::lookup_host((lookup_host.as_str(), port))
+        .await
+        .map_err(|e| anyhow::anyhow!("Webhook 域名解析失败：{e}"))?
+        .collect();
+    ensure!(!resolved.is_empty(), "Webhook 主机无可用地址");
+    ensure!(
+        resolved.iter().all(|addr| crate::rules::public_ip(addr.ip())),
+        "Webhook 解析到非公网地址，已拒绝发送"
+    );
+    let payload = webhook_payload(&url, message);
+    let mut builder = reqwest::Client::builder()
+        .no_proxy()
+        .timeout(Duration::from_secs(15))
+        .redirect(reqwest::redirect::Policy::none());
+    if lookup_host.parse::<std::net::IpAddr>().is_err() {
+        builder = builder.resolve_to_addrs(&lookup_host, &resolved);
+    }
+    let response = builder
+        .build()?
+        .post(url)
+        .json(&payload)
+        .send()
+        .await
+        .map_err(|e| anyhow::anyhow!("Webhook 请求失败：{}", e.without_url()))?;
+    let status = response.status();
+    ensure!(
+        status.is_success(),
+        "Webhook 返回异常状态（HTTP {}）",
+        status.as_u16()
+    );
+    Ok(())
+}
+
+pub async fn telegram_updates(channels: &Channels, offset: Option<i64>) -> Result<(i64, Vec<String>, bool)> {
+    channels.validate()?;
+    let mut body = serde_json::json!({
+        "timeout": 0,
+        "limit": 5,
+        "allowed_updates": ["message"],
+    });
+    if let Some(off) = offset {
+        body["offset"] = serde_json::json!(off);
+    } else {
+        body["offset"] = serde_json::json!(-1);
+    }
+    let response = reqwest::Client::builder()
+        .no_proxy()
+        .timeout(Duration::from_secs(15))
+        .redirect(reqwest::redirect::Policy::none())
+        .build()?
+        .post(format!(
+            "https://api.telegram.org/bot{}/getUpdates",
+            channels.telegram_token
+        ))
+        .json(&body)
+        .send()
+        .await
+        .map_err(|e| anyhow::anyhow!("Telegram getUpdates 失败：{}", e.without_url()))?;
+    if response.status().as_u16() == 409 {
+        return Ok((offset.unwrap_or(0), Vec::new(), true));
+    }
+    let status = response.status();
+    let result: serde_json::Value = response
+        .json()
+        .await
+        .unwrap_or_else(|_| serde_json::json!({}));
+    ensure!(
+        status.is_success() && result["ok"] == true,
+        "Telegram getUpdates 返回 HTTP {}",
+        status.as_u16()
+    );
+    let mut next_offset = offset.unwrap_or(0);
+    let mut commands = Vec::new();
+    let expected_chat = channels.telegram_chat.trim();
+    for item in result["result"].as_array().into_iter().flatten() {
+        if let Some(update_id) = item["update_id"].as_i64() {
+            next_offset = next_offset.max(update_id.saturating_add(1));
+        }
+        if offset.is_none() {
+            // Initial sync skips historical backlog before panel startup.
+            continue;
+        }
+        let chat_matches = match &item["message"]["chat"]["id"] {
+            serde_json::Value::Number(n) => n.to_string() == expected_chat,
+            serde_json::Value::String(s) => s.trim() == expected_chat,
+            _ => false,
+        };
+        if chat_matches
+            && let Some(text) = item["message"]["text"].as_str()
+            && text.trim_start().starts_with('/')
+        {
+            commands.push(text.trim().to_owned());
+        }
+    }
+    Ok((next_offset, commands, false))
+}
+
 fn reply(stream: &mut impl Read, expected: u16) -> Result<()> {
     let mut total = 0;
     loop {
@@ -166,5 +290,16 @@ mod tests {
             ..Default::default()
         };
         assert!(channels.validate().is_err());
+        let discord = url::Url::parse("https://discord.com/api/webhooks/123/abc").unwrap();
+        let p = webhook_payload(&discord, "hello");
+        assert_eq!(p, serde_json::json!({"content": "hello"}));
+        let generic = url::Url::parse("https://hooks.slack.com/services/T/B/X").unwrap();
+        let g = webhook_payload(&generic, "alert");
+        assert_eq!(g["text"], "alert");
+        let loopback_hook = Channels {
+            webhook_url: "https://127.0.0.1/hook".into(),
+            ..Default::default()
+        };
+        assert!(loopback_hook.validate().is_err());
     }
 }

@@ -228,12 +228,19 @@ pub(super) fn normalize_bindings(sub: &mut Subscription) {
     trim_clients(sub, now());
 }
 
-fn subscription_userinfo(doc: &Document, sub: &Subscription, at: u64) -> Option<String> {
+struct SubscriptionUsage {
+    upload: u64,
+    download: u64,
+    total: Option<u64>,
+    expires_at: Option<u64>,
+}
+
+fn subscription_usage(doc: &Document, sub: &Subscription, at: u64) -> Option<SubscriptionUsage> {
     if !sub.external_ids.is_empty() { return None; }
     let id = sub.line_ids.first()?;
     let lease = plans::lease(doc, id);
     let expiry = lease.map(|r| r.expires_at).filter(|&t| t > 0);
-    let traffic = |line: &Line| rental::safe_traffic(lease, rental::traffic(doc, line), at).unwrap_or_default();
+    let traffic = |line: &Line| rental::safe_traffic(lease, &line.limits, rental::traffic(doc, line), at).unwrap_or_default();
     let (quota, upload, download, used) = if let Some(p) = plans::for_line(doc, id) {
         if !sub.line_ids.iter().all(|id| p.lines().any(|l| l == id)) { return None; }
         let used = plans::current_ledger(doc, &p.key(), lease, at).map_or(0, |l|
@@ -249,10 +256,18 @@ fn subscription_userinfo(doc: &Document, sub: &Subscription, at: u64) -> Option<
         (line.limits.monthly_gib, t.upload, t.download, t.used())
     };
     // The billing ledger has no directional breakdown for multiplier charges or offline grants.
-    let (up, down) = if upload.saturating_add(download) == used { (upload, download) } else { (0, used) };
-    let mut value = format!("upload={up}; download={down}");
-    if let Some(gib) = quota { value.push_str(&format!("; total={}", (gib * 1073741824.0) as u64)); }
-    if let Some(t) = expiry.into_iter().chain(sub.policy.expires_at).min() { value.push_str(&format!("; expire={t}")); }
+    let (upload, download) = if upload.saturating_add(download) == used { (upload, download) } else { (0, used) };
+    Some(SubscriptionUsage {
+        upload, download, total: quota.map(|gib| (gib * 1073741824.0) as u64),
+        expires_at: expiry.into_iter().chain(sub.policy.expires_at).min(),
+    })
+}
+
+fn subscription_userinfo(doc: &Document, sub: &Subscription, at: u64) -> Option<String> {
+    let usage = subscription_usage(doc, sub, at)?;
+    let mut value = format!("upload={}; download={}", usage.upload, usage.download);
+    if let Some(total) = usage.total { value.push_str(&format!("; total={total}")); }
+    if let Some(t) = usage.expires_at { value.push_str(&format!("; expire={t}")); }
     Some(value)
 }
 
@@ -283,10 +298,10 @@ fn commit_pull(store: &mut Store, index: usize, next: Subscription) -> ApiResult
     Ok(())
 }
 
-fn authorize_pull(store: &mut Store, index: usize, client: &SubscriptionClient, ua: &str) -> ApiResult<Subscription> {
+fn authorize_pull(store: &mut Store, index: usize, client: &SubscriptionClient, ua: &str, preview: bool) -> ApiResult<Subscription> {
     let at = client.last_seen;
     let mut next = store.doc.subscriptions[index].clone();
-    trim_clients(&mut next, at);
+    if !preview { trim_clients(&mut next, at); }
     let policy = &next.policy;
     let matches = |keywords: &[String]| keywords.iter().any(|word| ua.contains(&word.to_lowercase()));
     let denied = if policy.expires_at.is_some_and(|exp| at >= exp) {
@@ -295,7 +310,7 @@ fn authorize_pull(store: &mut Store, index: usize, client: &SubscriptionClient, 
         Some(("禁止的客户端或浏览器", "当前客户端或浏览器被禁止拉取此订阅"))
     } else if !policy.allowed_ua.is_empty() && !matches(&policy.allowed_ua) {
         Some(("非允许的客户端", "请使用允许的代理客户端更新订阅"))
-    } else if policy.max_devices.is_some_and(|limit| {
+    } else if !preview && policy.max_devices.is_some_and(|limit| {
         let active = next.clients.partition_point(|c| active_client(c, at));
         active >= limit && !next.clients[..active].iter().any(|c| c.key == client.key)
     }) {
@@ -318,7 +333,7 @@ fn record_pull(store: &mut Store, id: &str, token_hash: &str, mut client: Subscr
     let index = store.doc.subscriptions.iter().position(|s| s.id == id && equal(&s.token_hash, token_hash))
         .ok_or_else(|| error(StatusCode::NOT_FOUND, "订阅不存在或已撤销"))?;
     client.last_seen = now();
-    let mut next = authorize_pull(store, index, &client, ua)?;
+    let mut next = authorize_pull(store, index, &client, ua, false)?;
     if let Some(i) = next.clients.iter().position(|c| c.key == client.key) {
         let previous = next.clients.remove(i);
         client.first_seen = previous.first_seen.min(client.first_seen);
@@ -328,6 +343,64 @@ fn record_pull(store: &mut Store, id: &str, token_hash: &str, mut client: Subscr
     next.clients.insert(0, client);
     trim_clients(&mut next, at);
     commit_pull(store, index, next)
+}
+
+fn browser_preview(query: &FormatQuery, hwid: &str, detected: Option<SubscriptionFormat>, headers: &HeaderMap) -> bool {
+    query.format.is_none() && hwid.is_empty() && detected.is_none() &&
+        headers.get_all("accept").iter().any(|h| h.to_str().is_ok_and(|value| {
+            value.split(',').any(|item| {
+                let mut parts = item.split(';').map(str::trim);
+                if !parts.next().unwrap_or("").eq_ignore_ascii_case("text/html") {
+                    return false;
+                }
+                !parts.any(|param| {
+                    param
+                        .strip_prefix("q=")
+                        .or_else(|| param.strip_prefix("Q="))
+                        .and_then(|v| v.trim().parse::<f32>().ok())
+                        .is_some_and(|q| q <= 0.0)
+                })
+            })
+        }))
+}
+
+fn portal_response(request: &Request, token: &str, sub: &Subscription, usage: Option<SubscriptionUsage>) -> ApiResult<Response> {
+    use base64::{Engine, engine::general_purpose::STANDARD};
+    use chain_panel::ctl::platform::xml;
+    let base = routing_api::request_base(request).context("无法确定订阅的公网访问地址")?;
+    let url = format!("{base}/subscription/{token}");
+    let encoded: String = url::form_urlencoded::byte_serialize(url.as_bytes()).collect();
+    let shadowrocket = STANDARD.encode(&url);
+    let expiry = usage.as_ref().and_then(|u| u.expires_at).or(sub.policy.expires_at);
+    let expiry = expiry.map_or_else(|| "未设到期时间".to_owned(), |t| {
+        let zone = chrono::FixedOffset::east_opt(8 * 3600).unwrap();
+        if let Ok(seconds) = i64::try_from(t) && let Some(date) = chrono::DateTime::from_timestamp(seconds, 0) {
+            date.with_timezone(&zone).format("%Y-%m-%d %H:%M:%S（北京时间）").to_string()
+        } else {
+            format!("Unix 时间戳 {t}")
+        }
+    });
+    let traffic = match usage {
+        Some(usage) => {
+            let used = usage.upload.saturating_add(usage.download);
+            let bytes = |n: u64| {
+                for (unit, size) in [("TiB", 1 << 40), ("GiB", 1 << 30), ("MiB", 1 << 20), ("KiB", 1 << 10)] {
+                    if n >= size { return format!("{:.2} {unit}", n as f64 / size as f64); }
+                }
+                format!("{n} B")
+            };
+            match usage.total {
+                Some(total) => format!("已用 {} / 共 {}<progress aria-label=\"流量使用进度\" value=\"{}\" max=\"{}\"></progress>",
+                    bytes(used), bytes(total), used.min(total), total.max(1)),
+                None => format!("已用 {} · 不限量", bytes(used)),
+            }
+        }
+        None if !sub.external_ids.is_empty() => "包含外部代理，无法统一统计所有成员的用量与额度。".into(),
+        None => "暂无统一用量与额度，请分别查看各成员的流量信息。".into(),
+    };
+    let body = format!(include_str!("subscription_portal.html"), name = xml(&sub.name), url = xml(&url),
+        encoded = encoded, shadowrocket = shadowrocket, traffic = traffic, expiry = expiry);
+    Ok(([("vary", "Accept, User-Agent")], axum::response::Html(body)).into_response())
 }
 
 pub async fn subscription(State(app): State<App>, Path(token): Path<String>, request: Request) -> ApiResult<Response> {
@@ -357,10 +430,17 @@ pub async fn subscription(State(app): State<App>, Path(token): Path<String>, req
         let mut store = app.store.lock().unwrap();
         let index = store.doc.subscriptions.iter().position(|s| equal(&s.token_hash, &token_hash))
             .ok_or_else(|| error(StatusCode::NOT_FOUND, "订阅不存在或已撤销"))?;
-        let next = authorize_pull(&mut store, index, &client, &ua)?;
-        let query = axum::extract::Query::<FormatQuery>::try_from_uri(request.uri())
-            .map_err(|e| error(StatusCode::BAD_REQUEST, &e.body_text()))?;
-        let format = query.format.unwrap_or_else(|| SubscriptionFormat::for_ua(&ua));
+        let query = axum::extract::Query::<FormatQuery>::try_from_uri(request.uri());
+        let detected = SubscriptionFormat::detect_ua(&ua);
+        let preview = query.as_ref().is_ok_and(|q| browser_preview(q, &hwid, detected, headers));
+        let next = authorize_pull(&mut store, index, &client, &ua, preview)?;
+        if preview {
+            let usage = subscription_usage(&store.doc, &next, at);
+            drop(store);
+            return portal_response(&request, &token, &next, usage);
+        }
+        let format = query.map_err(|e| error(StatusCode::BAD_REQUEST, &e.body_text()))?
+            .format.or(detected).unwrap_or_default();
         let routing = match (&next.routing_profile_id, format) {
             (Some(pid), SubscriptionFormat::Mihomo) => Some(routing_api::CompileState::load(&mut store, &app, pid, None)?),
             _ => None,
@@ -384,7 +464,7 @@ pub async fn subscription(State(app): State<App>, Path(token): Path<String>, req
     let headers = response.headers_mut();
     headers.insert("content-type", HeaderValue::from_static(mime));
     headers.insert("content-disposition", HeaderValue::from_static(filename));
-    headers.insert("vary", HeaderValue::from_static("User-Agent"));
+    headers.insert("vary", HeaderValue::from_static("Accept, User-Agent"));
     headers.insert("profile-update-interval", HeaderValue::from_static("24"));
     if let Some(info) = userinfo {
         headers.insert("subscription-userinfo", HeaderValue::from_str(&info).context("订阅用量头无效")?);
@@ -397,7 +477,7 @@ pub fn alerts(doc: &Document) -> Vec<Value> {
     let at = now();
     for node in &doc.nodes {
         if node.report.system["certificate"]["ok"] == false {
-            alerts.push(json!({"id":format!("cert-{}",node.id),"level":"error","message":format!("{}：证书续期失败，请检查域名、80 端口和 Agent 日志",node.name)}));
+            alerts.push(json!({"id":format!("cert-{}",node.id),"level":"error","message":format!("{}：证书续期失败，请检查域名解析、80 端口或 Cloudflare DNS-01 凭据及 Agent 日志",node.name)}));
         }
         if at.saturating_sub(node.seen) >= 15 {
             alerts.push(json!({"id":format!("node-{}",node.id),"level":"warning","message":format!("{}：服务器离线或尚未接入",node.name)}));
@@ -602,6 +682,83 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn p0_browser_previews_do_not_bind_devices_and_still_enforce_policy() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let (app, id, token) = issued(dir.path()).await;
+        let at = now();
+        {
+            let mut store = app.store.lock().unwrap();
+            store.doc.applied_lines[0].limits.monthly_gib = Some(1.0);
+            let lease = store.doc.rentals.get_mut("one").unwrap();
+            lease.started_at = at;
+            lease.expires_at = at + 3600;
+            store.doc.nodes[0].report.traffic.insert("one".into(), Traffic {
+                cycle_start: at, upload: 4, download: 5, ..Default::default()
+            });
+        }
+        let settings = serde_json::from_value(json!({"name":"<测试 & 订阅>","policy":{"max_devices":1}}))?;
+        let Json(_) = update_subscription(State(app.clone()), Path(id.clone()), Json(settings)).await.unwrap();
+        let fetch = |key: &str, query: &str, ua: &str, accept: &str, hwid: &str| {
+            let req = Request::builder().uri(format!("https://portal.example/subscription/{key}{query}"))
+                .extension(axum::extract::ConnectInfo("192.0.2.117:1234".parse::<std::net::SocketAddr>().unwrap()))
+                .header("accept", accept).header("user-agent", ua).header("x-hwid", hwid)
+                .body(axum::body::Body::empty()).unwrap();
+            subscription(State(app.clone()), Path(key.to_owned()), req)
+        };
+        let accept = "application/xhtml+xml, TEXT/HTML;q=0.9";
+        let preview = || fetch(&token, "", "Mozilla/5.0 Safari", accept, "");
+        app.store.lock().unwrap().conn.execute_batch("PRAGMA query_only=ON")?;
+        for _ in 0..10 {
+            let res = preview().await.unwrap();
+            assert_eq!(res.headers()["content-type"], "text/html; charset=utf-8");
+            assert_eq!(res.headers()["vary"], "Accept, User-Agent");
+            let body = String::from_utf8(axum::body::to_bytes(res.into_body(), 65536).await?.to_vec())?;
+            for text in ["&lt;测试 &amp; 订阅&gt;", "已用 9 B / 共 1.00 GiB", "（北京时间）", "data-url=\"https://portal.example/subscription/",
+                "/assets/portal.js", "/assets/theme.js", "clash://install-config?", "sing-box://import-remote-profile?",
+                "shadowrocket://add/sub://", "v2rayng://install-config?", "?format=mihomo", "?format=singbox", "?format=uri"] {
+                assert!(body.contains(text), "{text}");
+            }
+            assert!(!body.contains("<script>"));
+        }
+        {
+            let store = app.store.lock().unwrap();
+            assert!(store.doc.subscriptions[0].clients.is_empty());
+            assert!(load_document(&store.conn)?.subscriptions[0].clients.is_empty());
+            store.conn.execute_batch("PRAGMA query_only=OFF")?;
+        }
+        let res = fetch(&token, "", "Clash/1", accept, "").await.unwrap();
+        assert_eq!(res.headers()["vary"], "Accept, User-Agent");
+        assert_eq!(res.headers()["content-type"], "application/yaml; charset=utf-8");
+        assert_eq!(res.headers()["subscription-userinfo"], format!("upload=4; download=5; total=1073741824; expire={}", at + 3600));
+        let bound = app.store.lock().unwrap().doc.subscriptions[0].clients.clone();
+        assert_eq!(bound.len(), 1);
+        assert_eq!(preview().await.unwrap().status(), StatusCode::OK);
+        assert_eq!(load_document(&app.store.lock().unwrap().conn)?.subscriptions[0].clients, bound);
+        for (query, ua, media, hwid) in [("?format=uri", "Mozilla", accept, ""), ("", "Mozilla", accept, "phone"),
+            ("", "curl/8", accept, ""), ("", "Mozilla", "*/*", "")] {
+            assert_eq!(fetch(&token, query, ua, media, hwid).await.unwrap_err().0, StatusCode::FORBIDDEN);
+        }
+        for rules in [json!({"blocked_ua":["safari"]}), json!({"allowed_ua":["mihomo"]}), json!({"expires_at":1})] {
+            policy(&app, &id, rules).await;
+            assert_eq!(preview().await.unwrap_err().0, StatusCode::FORBIDDEN);
+        }
+        assert_eq!(fetch("unknown", "", "Mozilla", accept, "").await.unwrap_err().0, StatusCode::NOT_FOUND);
+        Ok(())
+    }
+
+    #[test]
+    fn p0_client_and_command_line_agents_do_not_preview_html() {
+        let mut headers = HeaderMap::new();
+        headers.insert("accept", HeaderValue::from_static("text/html"));
+        let query = FormatQuery { format: None };
+        for ua in ["mihomo", "clash", "stash", "shadowrocket", "quantumult", "loon", "surge", "sing-box",
+            "sfi/1", "sfa/1", "v2ray", "streisand", "nekobox", "nekoray", "hiddify", "karing", "surfboard",
+            "flclash", "verge", "nyanpasu", "passwall", "openclash", "nikki", "curl/8", "wget/1", "go-http-client"] {
+            assert!(!browser_preview(&query, "", SubscriptionFormat::detect_ua(ua), &headers), "{ua}");
+        }
+    }
+
+    #[tokio::test]
     async fn batch5_subscription_formats_headers_bindings_and_rotation() -> Result<()> {
         use base64::{Engine, engine::general_purpose::STANDARD};
         let dir = tempfile::tempdir()?;
@@ -611,6 +768,8 @@ mod tests {
             let mut store = app.store.lock().unwrap();
             let d = &mut store.doc;
             d.applied_lines[0].limits.monthly_gib = Some(2.0);
+            d.applied_lines[1].access.publish_host = "edge.example".into();
+            d.applied_lines[1].access.publish_port = Some(8443);
             d.rentals.get_mut("one").unwrap().started_at = at;
             d.rentals.get_mut("one").unwrap().expires_at = at + 3600;
             d.nodes[0].report.traffic.insert("one".into(), Traffic { cycle_start:at, upload:4, download:5, ..Default::default() });
@@ -647,11 +806,13 @@ mod tests {
                 let v: Value = serde_json::from_slice(&body)?;
                 let nodes = v["outbounds"].as_array().unwrap();
                 assert_eq!(nodes.len(), 2);
-                assert_eq!(nodes[1], json!({"type":"trojan","tag":"two","server":"proxy.example","server_port":444,"password":"secret",
+                assert_eq!(nodes[1], json!({"type":"trojan","tag":"two","server":"edge.example","server_port":8443,"password":"secret",
                     "tls":{"enabled":true,"server_name":"proxy.example"}}));
             } else {
                 let v: Value = serde_yaml_ng::from_slice(&body)?;
                 assert_eq!(v["proxies"].as_array().unwrap().len(), 2);
+                assert_eq!(v["proxies"][1]["server"], "edge.example");
+                assert_eq!(v["proxies"][1]["port"], 8443);
                 assert_eq!(v["proxy-groups"][1]["type"], "url-test");
             }
         }
@@ -707,6 +868,25 @@ mod tests {
         line.access.transport.network = "xhttp".into();
         assert!(SubscriptionFormat::Singbox.render(&[&line], &doc).unwrap_err().to_string().contains("XHTTP"));
         Ok(())
+    }
+
+    #[test]
+    fn subscription_and_alerts_follow_one_time_usage_across_months_and_reset() {
+        let mut doc = rental_public::tests::document();
+        doc.rentals.remove("one");
+        let line = &mut doc.applied_lines[0];
+        line.limits = Limits {monthly_gib:Some(1.0), quota_cycle:QuotaCycle::OneTime, ..Default::default()};
+        let used = 1_u64 << 30;
+        let at = 1_800_000_000;
+        doc.nodes[0].report.traffic.insert("one".into(), Traffic {cycle_start:1, download:used, ..Default::default()});
+        let sub = Subscription {line_ids:vec!["one".into()], ..Default::default()};
+        for at in [at, at + 32 * 86400] {
+            assert_eq!(subscription_usage(&doc, &sub, at).unwrap().download, used);
+            assert_eq!(rental::quota_ratio(&doc, &doc.applied_lines[0], at), Some(1.0));
+        }
+        doc.applied_lines[0].limits.quota_reset_at = at;
+        assert_eq!(subscription_usage(&doc, &sub, at).unwrap().download, 0);
+        assert_eq!(rental::quota_ratio(&doc, &doc.applied_lines[0], at), Some(0.0));
     }
 
     #[test]
@@ -871,7 +1051,7 @@ mod tests {
         };
         {
             let mut store = app.store.lock().unwrap();
-            for key in ["a", "b"] { authorize_pull(&mut store, 0, &device(key), "mihomo").unwrap(); }
+            for key in ["a", "b"] { authorize_pull(&mut store, 0, &device(key), "mihomo", false).unwrap(); }
             record_pull(&mut store, &id, &hash, device("a"), "mihomo").unwrap();
             let before = store.doc.subscriptions.clone();
             store.conn.execute_batch("PRAGMA query_only=ON")?;
@@ -985,7 +1165,7 @@ mod tests {
             "hops":[{"node_id":"node","port":443,"uuid":"fixture"}],"limits":{"monthly_gib":1.0}})).unwrap();
         let mut node: Node = serde_json::from_value(json!({"id":"node","name":"node","host":"192.0.2.1",
             "token_hash":"","seen":at,"reality":{"target":"","server_name":"","private_key":"","public_key":"","short_id":""}})).unwrap();
-        node.report.traffic.insert("line".into(), Traffic { upload: 1, charged: Some(gib), ..Default::default() });
+        node.report.traffic.insert("line".into(), Traffic { cycle_start:rental::effective_cycle(None, &applied.limits, at).0, upload: 1, charged: Some(gib), ..Default::default() });
         let mut draft = applied.clone();
         draft.hops[0].node_id = "unsaved-entry".into();
         let mut doc = Document { nodes: vec![node], lines: vec![draft], applied_lines: vec![applied], ..Default::default() };

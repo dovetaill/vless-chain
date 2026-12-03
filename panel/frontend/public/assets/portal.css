@@ -1,0 +1,33 @@
+:root {
+  color-scheme: light dark;
+  font: 16px/1.6 Inter, system-ui, sans-serif;
+  color: light-dark(#172538, #e6edf7);
+  background: light-dark(#eff4f9, #0b0f19);
+  --surface: light-dark(#fff, #151c29);
+  --soft: light-dark(#f5f8fc, #202a3a);
+  --border: light-dark(#d5dfe9, #36465b);
+  --muted: light-dark(#536579, #adc0d6);
+  --link: light-dark(#174fbb, #a6c7ff);
+}
+* { box-sizing: border-box; }
+body { margin: 0; padding: clamp(1rem, 5vw, 4rem) 1rem; }
+main { max-width: 46rem; margin: auto; padding: clamp(1.25rem, 4vw, 2.75rem); background: var(--surface); border: 1px solid var(--border); border-radius: 1.25rem; }
+header, nav, dl, .connection { display: flex; flex-wrap: wrap; gap: 1rem; }
+header, .connection { align-items: center; }
+h1 { flex: 1; font-size: clamp(1.5rem, 4vw, 2rem); overflow-wrap: anywhere; }
+h1, h2, dd { margin: 0; }
+h2 { margin-bottom: .65rem; font-size: 1.05rem; }
+dl { margin: 1.5rem 0 0; padding: 1rem; border-radius: .75rem; background: var(--soft); }
+dl > div, .connection > div:last-child { flex: 1 1 14rem; min-width: 0; }
+dt, #copy-status { font-size: .85rem; color: var(--muted); }
+progress { display: block; width: 100%; height: .6rem; margin-top: .5rem; accent-color: #2563eb; }
+section { margin-top: 1.5rem; padding-top: 1.25rem; border-top: 1px solid var(--border); }
+#subscription-qr img { display: block; width: 9rem; height: 9rem; border-radius: .5rem; }
+input, button, nav a { font: inherit; border: 1px solid var(--border); border-radius: .5rem; }
+input { width: 100%; padding: .55rem; color: inherit; background: var(--soft); }
+button { margin-top: .6rem; padding: .4rem .9rem; color: white; background: #245ac6; cursor: pointer; }
+nav { gap: .5rem; }
+nav a { padding: .4rem .75rem; color: var(--link); text-decoration: none; }
+nav a:hover { background: var(--soft); }
+.downloads a { border: 0; padding-left: 0; text-decoration: underline; }
+@media (max-width: 30rem) { .connection { flex-direction: column; align-items: stretch; } .connection > div:last-child { flex: auto; } }

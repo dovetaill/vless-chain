@@ -1,8 +1,8 @@
 import { useState } from "react";
-import { FolderKanban, Globe, MoreHorizontal, Pencil, Plus, Search, Trash2 } from "lucide-react";
+import { ArrowDown, ArrowUp, FolderKanban, Globe, Layers, MoreHorizontal, Pencil, Plus, Search, Trash2 } from "lucide-react";
 import { api } from "../api";
 import { parseExternalSummary } from "../lib/business";
-import type { PanelState, External } from "../types";
+import type { PanelState, External, ExitGroup, ExitStrategy } from "../types";
 import { AutoGroups, ManualGroup, BatchImport } from "./sharing";
 import { AccessDialog } from "./access-dialog";
 import { BatchCountryDialog, CountriesYamlDialog, CountryBadgePicker } from "./country-picker";
@@ -20,8 +20,8 @@ import {
 } from "./ui/dropdown-menu";
 
 type ExternalDialog =
-  | { kind: "importBatch" | "auto" | "countriesYaml" }
-  | { kind: "share" | "edit" | "group" | "delete"; id: string }
+  | { kind: "importBatch" | "auto" | "countriesYaml" | "createExitGroup" }
+  | { kind: "share" | "edit" | "group" | "delete" | "editExitGroup" | "deleteExitGroup"; id: string }
   | { kind: "subscription" | "export" | "removeBatch" | "countries"; ids: string[] };
 
 export function ExternalNodes({ state, saved, apply, createLine, importExternal }: {
@@ -134,6 +134,28 @@ export function ExternalNodes({ state, saved, apply, createLine, importExternal 
     case "removeBatch":
       return <ExternalBatch ids={modal.ids} externals={state.externals} deleting={modal.kind === "removeBatch"}
         saved={saved} close={close} />;
+    case "createExitGroup":
+      return <ExitGroupEditor state={state} saved={saved} apply={apply} close={close} />;
+    case "editExitGroup": {
+      const group = state.exit_groups?.find((g) => g.id === modal.id);
+      return group ? <ExitGroupEditor group={group} state={state} saved={saved} apply={apply} close={close} /> : null;
+    }
+    case "deleteExitGroup": {
+      const group = state.exit_groups?.find((g) => g.id === modal.id);
+      return group ? (
+        <Modal
+          title="删除高可用落地组"
+          description={`确定移除落地组「${group.name}」吗？（不会删除组内的外部节点）`}
+          submit="删除"
+          close={close}
+          action={async () => {
+            await api(`/exit-groups/${encodeURIComponent(group.id)}`, "DELETE");
+            await saved();
+            close();
+          }}
+        />
+      ) : null;
+    }
     }
   }
 
@@ -338,8 +360,239 @@ export function ExternalNodes({ state, saved, apply, createLine, importExternal 
           </Empty>
         )}
       </Card>
+
+      {(state.externals.length >= 2 || (state.exit_groups?.length ?? 0) > 0) && (
+        <Card className="mt-6">
+          <CardHeader className="gap-3">
+            <CardHeading className="flex items-center gap-2 space-y-0">
+              <CardTitle>高可用落地组（主备回退 / 自动测速）</CardTitle>
+              <Badge variant="secondary" appearance="light" size="sm">
+                {state.exit_groups?.length ?? 0}
+              </Badge>
+            </CardHeading>
+            <CardToolbar>
+              <Button
+                variant="outline"
+                disabled={state.externals.length < 2}
+                onClick={() => setModal({ kind: "createExitGroup" })}
+              >
+                <Plus />
+                新建高可用落地组
+              </Button>
+            </CardToolbar>
+          </CardHeader>
+          {state.exit_groups?.length ? (
+            <CardTable>
+              <div className="overflow-x-auto fleet-responsive" role="region" aria-label="高可用落地组表">
+                <table className="data-table">
+                  <thead>
+                    <tr>
+                      <th>落地组名称</th>
+                      <th>切换策略</th>
+                      <th>候选顺序（主 → 备）</th>
+                      <th className="text-right">操作</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {state.exit_groups.map((group) => (
+                      <tr key={group.id}>
+                        <td data-label="落地组名称" className="font-semibold text-foreground">
+                          {group.name}
+                        </td>
+                        <td data-label="切换策略">
+                          <Badge variant={group.strategy === "url_test" ? "info" : "primary"} appearance="light" size="sm">
+                            {group.strategy === "url_test" ? "自动测速" : "主备回退"}
+                          </Badge>
+                          <span className="ml-2 text-xs text-muted-foreground">每 {group.interval_secs}s 探测</span>
+                        </td>
+                        <td data-label="候选顺序">
+                          <div className="flex flex-wrap items-center gap-1.5 text-xs">
+                            {group.external_ids.map((extId, idx) => {
+                              const name = state.externals.find((e) => e.id === extId)?.name || extId;
+                              return (
+                                <Badge key={extId} variant="secondary" appearance="light" size="sm">
+                                  {group.strategy === "failover" ? `${idx + 1}. ${name}` : name}
+                                </Badge>
+                              );
+                            })}
+                          </div>
+                        </td>
+                        <td data-label="操作">
+                          <div className="flex flex-wrap items-center justify-start gap-1.5 md:justify-end">
+                            <Button size="sm" variant="outline" onClick={() => createLine(`exit_group:${group.id}`)}>
+                              用于新建代理
+                            </Button>
+                            <Button size="sm" variant="outline" onClick={() => setModal({ kind: "editExitGroup", id: group.id })}>
+                              编辑
+                            </Button>
+                            <Button size="sm" variant="ghost" onClick={() => setModal({ kind: "deleteExitGroup", id: group.id })}>
+                              <Trash2 className="size-4 text-destructive" />
+                            </Button>
+                          </div>
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            </CardTable>
+          ) : (
+            <Empty
+              icon={Layers}
+              title="尚未创建高可用落地组"
+              action={
+                <Button variant="outline" onClick={() => setModal({ kind: "createExitGroup" })}>
+                  <Plus />
+                  新建高可用落地组
+                </Button>
+              }
+            >
+              将 2 个及以上外部节点编组为主备回退或自动测速出口，主落地故障时客户端连接配置无需改动即可自动切备。
+            </Empty>
+          )}
+        </Card>
+      )}
       {renderDialog()}
     </>
+  );
+}
+
+function ExitGroupEditor({
+  group,
+  state,
+  saved,
+  apply,
+  close,
+}: {
+  group?: ExitGroup;
+  state: PanelState;
+  saved: () => Promise<void>;
+  apply: () => Promise<void>;
+  close: () => void;
+}) {
+  const [strategy, setStrategy] = useState<ExitStrategy>(group?.strategy || "failover");
+  const [members, setMembers] = useState<string[]>(
+    group?.external_ids?.length ? group.external_ids : state.externals.slice(0, 2).map((e) => e.id),
+  );
+  const unused = state.externals.filter((e) => !members.includes(e.id));
+  const referenced = group && state.lines.some((l) => l.chain?.includes(`exit_group:${group.id}`));
+
+  function move(index: number, delta: -1 | 1) {
+    const next = [...members];
+    const target = index + delta;
+    if (target < 0 || target >= next.length) return;
+    [next[index], next[target]] = [next[target], next[index]];
+    setMembers(next);
+  }
+
+  return (
+    <Modal
+      title={group ? `编辑高可用落地组 · ${group.name}` : "新建高可用落地组"}
+      description="同一落地组的成员需属于相同的共享资源组（或均未加入资源组），仅作为链式代理最后一跳出网。"
+      submit="保存"
+      close={close}
+      action={async (data) => {
+        if (members.length < 2) throw new Error("请至少选择 2 个外部落地节点。");
+        await api(group ? `/exit-groups/${encodeURIComponent(group.id)}` : "/exit-groups", "POST", {
+          id: group?.id,
+          name: field(data, "name"),
+          strategy,
+          external_ids: members,
+          check_url: field(data, "check_url"),
+          interval_secs: Number(field(data, "interval_secs") || 180),
+        });
+        await saved();
+        close();
+        if (referenced) await apply();
+      }}
+    >
+      <div className="grid gap-3.5 sm:grid-cols-2">
+        <Field label="落地组名称">
+          <Input name="name" defaultValue={group?.name} maxLength={80} placeholder="如：日本家宽主备" required />
+        </Field>
+        <Field label="切换策略">
+          <select className="select" value={strategy} onChange={(e) => setStrategy(e.target.value as ExitStrategy)}>
+            <option value="failover">主备回退（优先第 1 节点，故障切备选）</option>
+            <option value="url_test">自动测速（定期选最低延迟节点）</option>
+          </select>
+        </Field>
+      </div>
+
+      <Field
+        label={`成员节点（${members.length} / 16）`}
+        hint={strategy === "failover" ? "按上方顺序优先使用第 1 个节点，探测超时自动回退至后续节点" : "定期并发探测所有成员，自动选用延迟最低的节点"}
+      >
+        <div className="space-y-2 rounded-xl border border-border bg-muted/20 p-3">
+          {members.map((extId, idx) => {
+            const ext = state.externals.find((e) => e.id === extId);
+            const pool = state.resources?.find((r) => r.members.includes(`external:${extId}`))?.name;
+            return (
+              <div key={extId} className="flex items-center justify-between gap-2 rounded-lg border border-border/70 bg-card px-3 py-2 text-xs">
+                <div className="min-w-0 flex-1">
+                  <span className="font-semibold text-foreground">
+                    {strategy === "failover" ? `${idx + 1}. ` : ""}{ext?.name || extId}
+                  </span>
+                  <span className="ml-2 text-muted-foreground">{pool ? `资源组：${pool}` : "未绑资源组"}</span>
+                </div>
+                <div className="flex items-center gap-1">
+                  {strategy === "failover" && (
+                    <>
+                      <Button type="button" size="sm" variant="ghost" mode="icon" disabled={idx === 0}
+                        aria-label="上移" onClick={() => move(idx, -1)}>
+                        <ArrowUp className="size-3.5" />
+                      </Button>
+                      <Button type="button" size="sm" variant="ghost" mode="icon" disabled={idx === members.length - 1}
+                        aria-label="下移" onClick={() => move(idx, 1)}>
+                        <ArrowDown className="size-3.5" />
+                      </Button>
+                    </>
+                  )}
+                  <Button type="button" size="sm" variant="ghost" disabled={members.length <= 2}
+                    onClick={() => setMembers(members.filter((id) => id !== extId))}>
+                    移除
+                  </Button>
+                </div>
+              </div>
+            );
+          })}
+          {unused.length > 0 && members.length < 16 && (
+            <select
+              className="select mt-1"
+              value=""
+              onChange={(e) => {
+                if (e.target.value) setMembers([...members, e.target.value]);
+              }}
+            >
+              <option value="">+ 添加候选外部落地节点…</option>
+              {unused.map((ext) => {
+                const pool = state.resources?.find((r) => r.members.includes(`external:${ext.id}`))?.name;
+                return (
+                  <option key={ext.id} value={ext.id}>
+                    {ext.name}{pool ? `（资源组：${pool}）` : ""}
+                  </option>
+                );
+              })}
+            </select>
+          )}
+        </div>
+      </Field>
+
+      <details className="details">
+        <summary>健康探测参数（可选）</summary>
+        <div className="mt-3.5 grid gap-3.5 sm:grid-cols-2">
+          <Field label="探测 URL">
+            <Input
+              name="check_url"
+              defaultValue={group?.check_url || ""}
+              placeholder="留空默认 https://cp.cloudflare.com/generate_204"
+            />
+          </Field>
+          <Field label="探测间隔 · 秒">
+            <Input name="interval_secs" type="number" min={10} max={3600} defaultValue={group?.interval_secs ?? 180} />
+          </Field>
+        </div>
+      </details>
+    </Modal>
   );
 }
 

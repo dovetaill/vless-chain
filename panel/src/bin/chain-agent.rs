@@ -224,6 +224,7 @@ async fn run() -> Result<()> {
             report.system["max_proxy_connections"] = serde_json::json!(chain_panel::rules::MAX_PROXY_CONNECTIONS);
             report.system["node_connection_budget"] = serde_json::json!(runtime.traffic.proxy_capacity.limit());
             report.system["capacity_drops"] = serde_json::json!(runtime.traffic.proxy_capacity.dropped());
+            report.system["dns_cloudflare_ready"] = serde_json::json!(chain_panel::website::dns_cloudflare_credentials(&dir).is_some());
             if now().saturating_sub(certificate_checked) >= 300 {
                 if let Some(active) = &runtime.active {
                     if let Ok(specs) = chain_panel::gateway::specs(&active.config) {

@@ -485,7 +485,7 @@ impl ManagedXray {
         let mut value = crate::gateway::xray_config(config);
         for spec in specs {
             if spec.protocol == Protocol::Vless && spec.tls.mode == "auto" {
-                let live = crate::website::core_cert_dir(&self.dir, &spec.tls.domain);
+                let live = crate::website::core_cert_dir(&self.dir, crate::website::tls_cert_domain(&spec.tls));
                 let main = format!("line-{}-in", spec.id);
                 let probe = format!("line-{}-probe-in", spec.id);
                 let mut found = false;
@@ -510,7 +510,7 @@ impl ManagedXray {
         for spec in specs.iter().filter(|s| {
             matches!(s.protocol, Protocol::Tuic | Protocol::Hysteria2) && s.tls.mode == "auto"
         }) {
-            let live = crate::website::core_cert_dir(&self.dir, &spec.tls.domain);
+            let live = crate::website::core_cert_dir(&self.dir, crate::website::tls_cert_domain(&spec.tls));
             let main = format!("line-{}-in", spec.id);
             let probe = format!("line-{}-probe-in", spec.id);
             let mut found = false;
@@ -744,9 +744,7 @@ impl ManagedXray {
     pub async fn apply(&mut self, desired: &Desired) -> Result<()> {
         let specs = crate::gateway::specs(&desired.config)?;
         if self.active.as_ref().is_some_and(|old| {
-            crate::gateway::xray_config(&old.config) == crate::gateway::xray_config(&desired.config)
-                && old.config.get("_mihomo") == desired.config.get("_mihomo")
-                && old.config.get("_legacy") == desired.config.get("_legacy")
+            crate::gateway::same_core_config(&old.config, &desired.config)
         }) && self.running()
             && self.gateway.as_ref().is_some_and(|g| g.limits_only(&specs))
         {
@@ -866,7 +864,15 @@ fn probe_share(line: &Line, doc: &Document, local: bool) -> Result<String> {
     // A NAT host may not be able to reach its own public address.
     let mut line = line.clone();
     line.access.host = "127.0.0.1".into();
-    compiler::share(&line, doc)
+    line.access.publish_host.clear();
+    line.access.publish_port = None;
+    compiler::share_internal(&line, doc)
+}
+
+fn probe_tcp_endpoint(line: &Line, node: &Node, local: bool) -> String {
+    let (host, port) = if local { ("127.0.0.1".into(), line.hops[0].port) }
+        else { crate::access::public_endpoint(line, node) };
+    compiler::address(&host, port)
 }
 
 fn validate_probe_url(raw: &str) -> Result<url::Url> {
@@ -968,7 +974,7 @@ fn probe_label(line: &Line, doc: &Document, request: &ProbeRequest, local_node: 
         (compiler::address(proxy["server"].as_str().context("入口地址为空")?, proxy["port"].as_u64().context("入口端口为空")? as u16),
          proxy["servername"].as_str().or_else(|| proxy["sni"].as_str()).unwrap_or("").to_string())
     } else {
-        (compiler::address(if local { "127.0.0.1" } else { &node.host }, entry.port), String::new())
+        (probe_tcp_endpoint(line, node, local), String::new())
     };
     Ok(format!("{}：{} {endpoint}{}{}", line.name,
         if local { "本机入口" } else { "公网入口" },
@@ -994,10 +1000,9 @@ async fn probe_inner(
         .find(|n| n.id == entry.node_id)
         .context("入口节点不存在")?;
     let local = local_node == Some(node.id.as_str());
-    let endpoint = compiler::address(if local { "127.0.0.1" } else { &node.host }, entry.port);
     let detail = match request.mode.as_str() {
         "tcp" => {
-            tokio::time::timeout(Duration::from_secs(10), TcpStream::connect(&endpoint)).await??;
+            tokio::time::timeout(Duration::from_secs(10), TcpStream::connect(probe_tcp_endpoint(line, node, local))).await??;
             "入口 TCP 可以建立连接；未验证代理认证或业务响应".into()
         }
         "http" => {
@@ -1434,12 +1439,21 @@ mod tests {
         let mut line: Line = serde_json::from_value(json!({
             "id":"line", "name":"line", "kind":"vless",
             "hops":[{"node_id":"local", "port":443, "uuid":id()}],
-            "access":{"host":"public.example.com", "password":"test-password"}
+            "access":{"host":"origin.example.com", "publish_host":"public.example.com",
+                "publish_port":8443, "password":"test-password"}
         }))
         .unwrap();
-        for protocol in [Protocol::Vless, Protocol::Vmess, Protocol::Hysteria2] {
+        for (protocol, network) in [
+            (Protocol::Vless, "tcp"), (Protocol::Vmess, "tcp"), (Protocol::Hysteria2, "tcp"),
+            (Protocol::Vless, "ws"), (Protocol::Trojan, "ws"), (Protocol::Vmess, "ws"),
+        ] {
             line.access.protocol = protocol.clone();
-            if protocol != Protocol::Vless {
+            line.access.transport.network = network.into();
+            if network == "ws" {
+                line.access.transport.path = "/probe/ws".into();
+                line.access.transport.host = "ws.example.com".into();
+            }
+            if protocol != Protocol::Vless || network == "ws" {
                 line.access.tls.mode = "manual".into();
                 line.access.tls.domain = "example.com".into();
             }
@@ -1450,6 +1464,11 @@ mod tests {
             expected["port"] = json!(443);
             let local = probe_share(&line, &doc, true).unwrap();
             assert_eq!(crate::external::mihomo(&local, "probe").unwrap(), expected);
+            if network == "ws" {
+                let out = compiler::external_outbound(&local, "probe").unwrap();
+                assert_eq!(out["streamSettings"]["wsSettings"], json!({"path":"/probe/ws","host":"ws.example.com"}));
+                assert_eq!(out["streamSettings"]["tlsSettings"]["serverName"], "example.com");
+            }
             assert_eq!(compiler::share(&line, &doc).unwrap(), public);
             let request = ProbeRequest { mode: "http".into(), url: "https://check.example/".into() };
             let label = probe_label(&line, &doc, &request, Some("local")).unwrap();
@@ -1459,7 +1478,10 @@ mod tests {
             assert!(!label.contains(&line.hops[0].uuid));
             assert!(!label.contains("test-password"));
             assert!(!label.contains(&doc.nodes[0].reality.short_id));
-            assert!(probe_label(&line, &doc, &request, None).unwrap().contains("公网入口 public.example.com:443"));
+            assert!(probe_label(&line, &doc, &request, None).unwrap().contains("公网入口 public.example.com:8443"));
+            let tcp = ProbeRequest { mode: "tcp".into(), url: String::new() };
+            assert!(probe_label(&line, &doc, &tcp, Some("local")).unwrap().contains("本机入口 127.0.0.1:443"));
+            assert!(probe_label(&line, &doc, &tcp, None).unwrap().contains("公网入口 public.example.com:8443"));
         }
     }
 

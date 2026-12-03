@@ -55,9 +55,26 @@ pub fn tls_config(cert: &str, key: &str) -> Result<Arc<rustls::ServerConfig>> {
     Ok(Arc::new(cfg))
 }
 
+pub fn tls_cert_domain(tls: &Tls) -> &str {
+    if tls.cert_domain.is_empty() {
+        &tls.domain
+    } else {
+        &tls.cert_domain
+    }
+}
+
+pub fn acme_storage_name(cert_domain: &str) -> String {
+    if let Some(bare) = cert_domain.strip_prefix("*.") {
+        format!("wildcard.{bare}")
+    } else {
+        cert_domain.to_owned()
+    }
+}
+
 fn certificate(tls: &Tls, dir: &Path) -> Result<(String, String)> {
     if tls.mode == "auto" {
-        let live = crate::acme::paths(&dir.join("acme/config"), &tls.domain);
+        let storage = acme_storage_name(tls_cert_domain(tls));
+        let live = crate::acme::paths(&dir.join("acme/config"), &storage);
         Ok((
             std::fs::read_to_string(live.join("fullchain.pem"))?,
             std::fs::read_to_string(live.join("privkey.pem"))?,
@@ -78,17 +95,19 @@ pub fn load_tls(tls: &Tls, dir: &Path) -> Result<Arc<rustls::ServerConfig>> {
 pub fn certificate_expiry(specs: &[Spec], dir: &Path) -> serde_json::Value {
     let mut result = BTreeMap::new();
     for spec in specs.iter().filter(|s| matches!(s.tls.mode.as_str(), "auto" | "manual")) {
-        let key = if spec.tls.domain.is_empty() {
+        let cert_dom = tls_cert_domain(&spec.tls);
+        let key = if cert_dom.is_empty() {
             format!("line:{}", spec.id)
         } else {
-            spec.tls.domain.clone()
+            cert_dom.to_owned()
         };
         if result.contains_key(&key) {
             continue;
         }
         let expiry = (|| -> Result<u64> {
             let pem = if spec.tls.mode == "auto" {
-                std::fs::read(crate::acme::paths(&dir.join("acme/config"), &spec.tls.domain).join("fullchain.pem"))?
+                let storage = acme_storage_name(cert_dom);
+                std::fs::read(crate::acme::paths(&dir.join("acme/config"), &storage).join("fullchain.pem"))?
             } else {
                 spec.tls.cert.as_bytes().to_vec()
             };
@@ -149,14 +168,34 @@ fn core_certificate(spec: &Spec) -> bool {
 fn auto_certificates(specs: &[Spec]) -> BTreeMap<String, (Tls, bool)> {
     let mut domains = BTreeMap::new();
     for spec in specs.iter().filter(|s| s.tls.mode == "auto") {
-        let (_, core) = domains.entry(spec.tls.domain.clone()).or_insert_with(|| (spec.tls.clone(), false));
+        let cert_dom = tls_cert_domain(&spec.tls).to_owned();
+        let (existing_tls, core) = domains
+            .entry(cert_dom)
+            .or_insert_with(|| (spec.tls.clone(), false));
+        if spec.tls.challenge == "dns-cloudflare" {
+            existing_tls.challenge = "dns-cloudflare".into();
+        }
         *core |= core_certificate(spec);
     }
     domains
 }
 
+pub fn dns_cloudflare_credentials(dir: &Path) -> Option<PathBuf> {
+    let env_path = std::env::var_os("CHAIN_CLOUDFLARE_CREDENTIALS").map(PathBuf::from);
+    for candidate in env_path.into_iter().chain([
+        dir.join("cloudflare.ini"),
+        PathBuf::from("/etc/chain-agent/cloudflare.ini"),
+        PathBuf::from("/etc/chain-panel/cloudflare.ini"),
+    ]) {
+        if crate::acme::cloudflare_token(&candidate).is_ok() {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
 pub(crate) fn core_cert_dir(dir: &Path, name: &str) -> PathBuf {
-    dir.join("tls-live").join(name)
+    dir.join("tls-live").join(acme_storage_name(name))
 }
 
 pub(crate) fn relative_cert_link(dir: &Path, domain: &std::ffi::OsStr, target: &Path) -> Result<PathBuf> {
@@ -175,10 +214,12 @@ fn use_certificate(tls: &Tls, dir: &Path, core: bool) -> Result<bool> {
     if core {
         // Both native renewals and imported Certbot certificates can switch generations.
         let dir = dir.canonicalize()?;
-        let domain = std::ffi::OsStr::new(&tls.domain);
-        let source = crate::acme::paths(&dir.join("acme/config"), &tls.domain);
+        let cert_dom = tls_cert_domain(tls);
+        let storage_str = acme_storage_name(cert_dom);
+        let domain = std::ffi::OsStr::new(&storage_str);
+        let source = crate::acme::paths(&dir.join("acme/config"), &storage_str);
         let target = Path::new("..").join(source.strip_prefix(&dir)?);
-        let link = core_cert_dir(&dir, &tls.domain);
+        let link = core_cert_dir(&dir, cert_dom);
         let parent = link.parent().unwrap();
         std::fs::create_dir_all(parent)?;
         ensure!(
@@ -207,12 +248,14 @@ fn use_certificate(tls: &Tls, dir: &Path, core: bool) -> Result<bool> {
 
 async fn ensure_certificate(tls: &Tls, dir: &Path, renew: bool, core: bool) -> Result<bool> {
     let config = dir.join("acme/config");
+    let cert_dom = tls_cert_domain(tls);
+    let storage = acme_storage_name(cert_dom);
     let usable = || -> bool {
-        match crate::acme::remaining(&config, &tls.domain, &tls.domain) {
+        match crate::acme::remaining(&config, &storage, cert_dom) {
             Ok(Some(seconds)) => seconds > if renew { 30 * 86400 } else { 0 },
             Ok(None) => false,
             Err(e) => {
-                eprintln!("证书 {} 校验异常，将重新签发: {e:#}", tls.domain);
+                eprintln!("证书 {} 校验异常，将重新签发: {e:#}", cert_dom);
                 false
             }
         }
@@ -224,28 +267,35 @@ async fn ensure_certificate(tls: &Tls, dir: &Path, renew: bool, core: bool) -> R
     static ISSUING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
     let _guard = ISSUING.lock().await;
     let issued = if !usable() {
-        let shared = std::env::var_os("CHAIN_ACME_WEBROOT").map(PathBuf::from);
-        let webroot = shared.clone().unwrap_or_else(|| dir.join("acme/web"));
-        std::fs::create_dir_all(&webroot)?;
-        let issue = crate::acme::obtain(&config, &tls.domain, &tls.domain, &webroot);
-        if shared.is_some() {
-            issue.await?
+        if tls.challenge == "dns-cloudflare" {
+            let creds = dns_cloudflare_credentials(dir).context(
+                "未检测到可读的 Cloudflare DNS-01 凭据（请配置 /etc/chain-agent/cloudflare.ini 或使用 chainctl --dns-cloudflare）",
+            )?;
+            crate::acme::obtain_dns(&config, &storage, cert_dom, &creds).await?
         } else {
-            let listener = TcpListener::bind("0.0.0.0:80")
-                .await
-                .context("无法监听证书验证端口 TCP 80")?;
-            let app = Router::new()
-                .fallback(any(|State(dir): State<PathBuf>, req: Request| async move {
-                    challenge(req.uri().path(), &dir)
-                        .await
-                        .unwrap_or_else(|| StatusCode::NOT_FOUND.into_response())
-                }))
-                .with_state(dir.to_path_buf());
-            tokio::select! {
-                result = issue => result?,
-                result = axum::serve(listener, app).into_future() => {
-                    result?;
-                    anyhow::bail!("证书验证监听提前退出");
+            let shared = std::env::var_os("CHAIN_ACME_WEBROOT").map(PathBuf::from);
+            let webroot = shared.clone().unwrap_or_else(|| dir.join("acme/web"));
+            std::fs::create_dir_all(&webroot)?;
+            let issue = crate::acme::obtain(&config, &storage, cert_dom, &webroot);
+            if shared.is_some() {
+                issue.await?
+            } else {
+                let listener = TcpListener::bind("0.0.0.0:80")
+                    .await
+                    .context("无法监听证书验证端口 TCP 80")?;
+                let app = Router::new()
+                    .fallback(any(|State(dir): State<PathBuf>, req: Request| async move {
+                        challenge(req.uri().path(), &dir)
+                            .await
+                            .unwrap_or_else(|| StatusCode::NOT_FOUND.into_response())
+                    }))
+                    .with_state(dir.to_path_buf());
+                tokio::select! {
+                    result = issue => result?,
+                    result = axum::serve(listener, app).into_future() => {
+                        result?;
+                        anyhow::bail!("证书验证监听提前退出");
+                    }
                 }
             }
         }

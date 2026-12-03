@@ -10,7 +10,7 @@ mod native;
 pub fn is_share_link(input: &str) -> bool {
     const PREFIXES: &[&str] = &[
         "vless://", "vmess://", "hysteria2://", "hy2://", "tuic://", "ss://",
-        "trojan://", "http://", "https://", "socks://", "socks5://", "mihomo://",
+        "trojan://", "http://", "https://", "socks://", "socks5://", "wireguard://", "wg://", "mihomo://",
     ];
     PREFIXES.iter().any(|prefix| input.starts_with(prefix))
 }
@@ -52,6 +52,11 @@ pub fn import(input: &str) -> Result<(String, String)> {
     let input = input.trim();
     if input.starts_with("mihomo://") {
         let node = native::decode(input)?;
+        return native::stored(&node);
+    }
+    if let Some(mut node) = parse_wireguard_input(input)? {
+        native::normalize(&mut node)?;
+        native::validate(&node)?;
         return native::stored(&node);
     }
     if let Some(node) = native::share_node(input)? {
@@ -396,7 +401,7 @@ pub fn mihomo(link: &str, name: &str) -> Result<Value> {
     match protocol {
         "vless" => {
             node["uuid"] = server["users"][0]["id"].clone();
-            node["flow"] = server["users"][0]["flow"].clone();
+            if let Some(flow) = server["users"][0].get("flow") { node["flow"] = flow.clone(); }
             node["network"] = out["streamSettings"]["network"].clone();
         }
         "vmess" => {
@@ -429,6 +434,10 @@ pub fn mihomo(link: &str, name: &str) -> Result<Value> {
         }
     }
     let stream = &out["streamSettings"];
+    if stream["network"] == "ws" {
+        let ws = &stream["wsSettings"];
+        crate::access::set_mihomo_ws(&mut node, ws["path"].as_str().unwrap(), ws["host"].as_str().unwrap());
+    }
     if matches!(stream["security"].as_str(), Some("tls" | "reality")) {
         if protocol != "hysteria" {
             node["tls"] = json!(true);
@@ -602,6 +611,333 @@ mod tests {
         assert_eq!(node["obfs-param"], "example.com");
         assert_eq!(node["protocol-param"], "user");
     }
+
+    #[test]
+    fn wireguard_warp_and_amneziawg_conf_and_uri_import_and_validate_in_mihomo() -> Result<()> {
+        let key = base64::engine::general_purpose::STANDARD.encode([7u8; 32]);
+        let pubkey = base64::engine::general_purpose::STANDARD.encode([9u8; 32]);
+        let conf = format!(
+            "# WARP + AmneziaWG profile\n[Interface]\nPrivateKey = {key}\nAddress = 172.16.0.2/32, 2606:4700:110:8a36::2/128\nDNS = 1.1.1.1, 1.0.0.1\nMTU = 1280\nJc = 4\nJmin = 40\nJmax = 70\nS1 = 15\nS2 = 18\nH1 = 10203040\nH2 = 20304050\nH3 = 30405060\nH4 = 40506070\n\n[Peer]\nPublicKey = {pubkey}\nEndpoint = engage.cloudflareclient.com:2408\nReserved = 12, 34, 56\nPersistentKeepalive = 25\nAllowedIPs = 0.0.0.0/0, ::/0\n"
+        );
+        let (stored, name) = import(&conf)?;
+        assert!(stored.starts_with("mihomo://"));
+        assert_eq!(name, "engage.cloudflareclient.com");
+        let node = mihomo(&stored, "WARP-AWG")?;
+        assert_eq!(node["type"], "wireguard");
+        assert_eq!(node["ip"], "172.16.0.2/32");
+        assert_eq!(node["ipv6"], "2606:4700:110:8a36::2/128");
+        assert_eq!(node["mtu"], 1280);
+        assert_eq!(node["reserved"], json!([12, 34, 56]));
+        assert_eq!(node["amnezia-wg-option"]["jc"], 4);
+        assert_eq!(node["amnezia-wg-option"]["h1"], "10203040");
+
+        let split_conf = format!(
+            "[Interface]\nPrivateKey = {key}\nAddress = 10.66.66.2/24\n[Peer]\nPublicKey = {pubkey}\nEndpoint = 162.159.192.1:2408\nAllowedIPs = 10.66.0.0/16\n"
+        );
+        let (split_stored, _) = import(&split_conf)?;
+        let split_node = mihomo(&split_stored, "WG-Split")?;
+        assert_eq!(split_node["ip"], "10.66.66.2/24");
+        assert_eq!(split_node["peers"][0]["allowed-ips"], json!(["10.66.0.0/16"]));
+
+        let uri = format!(
+            "wireguard://{}@162.159.192.1:2408?publickey={}&address=172.16.0.2/32,2606:4700:110::2/128&mtu=1280&reserved=AQID&jc=3&jmin=10&jmax=50#WARP-JP",
+            percent_encoding::utf8_percent_encode(&key, percent_encoding::NON_ALPHANUMERIC),
+            percent_encoding::utf8_percent_encode(&pubkey, percent_encoding::NON_ALPHANUMERIC),
+        );
+        let (uri_stored, uri_name) = import(&uri)?;
+        assert_eq!(uri_name, "WARP-JP");
+        let uri_node = mihomo(&uri_stored, &uri_name)?;
+        assert_eq!(uri_node["reserved"], json!([1, 2, 3]));
+        assert_eq!(uri_node["amnezia-wg-option"]["jc"], 3);
+
+        assert!(import(&format!("wireguard://{key}@162.159.192.1:2408?publickey={pubkey}")).is_err());
+        assert!(import("[Interface]\nPrivateKey = k\nAddress = 10.0.0.2/32\nPostUp = iptables -A FORWARD\n[Peer]\nPublicKey = p\nEndpoint = 162.159.192.1:2408\nAllowedIPs = 0.0.0.0/0\n").is_err());
+        assert!(import("[Interface]\nPrivateKey = k\nAddress = 10.0.0.2/32\n[Peer]\nPublicKey = p\nEndpoint = bad host:2408\nAllowedIPs = 0.0.0.0/0\n").is_err());
+        assert!(import("[Interface]\nPrivateKey = k\nAddress = 10.0.0.2/32\nUnknownKey = 1\n[Peer]\nPublicKey = p\nEndpoint = 162.159.192.1:2408\nAllowedIPs = 0.0.0.0/0\n").is_err());
+
+        if std::path::Path::new("/usr/local/bin/mihomo").is_file() {
+            let dir = tempfile::tempdir()?;
+            let cfg = dir.path().join("config.yaml");
+            let full = serde_yaml_ng::to_string(&json!({
+                "mode": "rule",
+                "proxies": [node, split_node, uri_node],
+                "rules": ["MATCH,DIRECT"]
+            }))?;
+            std::fs::write(&cfg, full)?;
+            let status = std::process::Command::new("/usr/local/bin/mihomo")
+                .args(["-d", dir.path().to_str().unwrap(), "-t", "-f", cfg.to_str().unwrap()])
+                .output()?;
+            assert!(status.status.success(), "{}", String::from_utf8_lossy(&status.stderr));
+        }
+        Ok(())
+    }
+}
+
+fn parse_wg_reserved(raw: &str) -> Result<Value> {
+    let trimmed = raw.trim().trim_start_matches('[').trim_end_matches(']');
+    if trimmed.contains(',') {
+        let bytes: Vec<u8> = trimmed
+            .split(',')
+            .map(|part| part.trim().parse::<u8>().context("WireGuard Reserved 字节须为 0–255"))
+            .collect::<Result<_>>()?;
+        ensure!(bytes.len() == 3, "WireGuard Reserved 必须包含 3 个字节");
+        return Ok(json!(bytes));
+    }
+    use base64::engine::general_purpose::{STANDARD, STANDARD_NO_PAD, URL_SAFE_NO_PAD};
+    let bytes = STANDARD
+        .decode(trimmed)
+        .or_else(|_| URL_SAFE_NO_PAD.decode(trimmed.trim_end_matches('=')))
+        .or_else(|_| STANDARD_NO_PAD.decode(trimmed.trim_end_matches('=')))
+        .context("WireGuard Reserved 须为 3 个逗号分隔整数或 Base64")?;
+    ensure!(bytes.len() == 3, "WireGuard Reserved 解码后必须为 3 字节");
+    Ok(json!(bytes))
+}
+
+fn parse_wg_addresses(raw: &str, out: &mut serde_json::Map<String, Value>) -> Result<()> {
+    let mut v4 = None;
+    let mut v6 = None;
+    for part in raw.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+        let (addr_str, normalized) = if let Some((ip, prefix)) = part.split_once('/') {
+            let ip_trimmed = ip.trim();
+            let max = if ip_trimmed.contains(':') { 128u8 } else { 32u8 };
+            let len: u8 = prefix.trim().parse().context("WireGuard Address 子网掩码无效")?;
+            ensure!(len <= max, "WireGuard Address 子网掩码超出范围");
+            (ip_trimmed, format!("{ip_trimmed}/{len}"))
+        } else {
+            (part, part.to_owned())
+        };
+        match addr_str.parse::<std::net::IpAddr>().context("WireGuard Address IP 格式无效")? {
+            std::net::IpAddr::V4(_) if v4.is_none() => v4 = Some(normalized),
+            std::net::IpAddr::V6(_) if v6.is_none() => v6 = Some(normalized),
+            _ => {}
+        }
+    }
+    ensure!(v4.is_some() || v6.is_some(), "WireGuard 缺少有效的客户端内网 Address");
+    if let Some(ip) = v4 { out.insert("ip".into(), json!(ip)); }
+    if let Some(ipv6) = v6 { out.insert("ipv6".into(), json!(ipv6)); }
+    Ok(())
+}
+
+fn insert_awg_option(awg: &mut serde_json::Map<String, Value>, key: &str, value: &str) -> Result<bool> {
+    let k = key.to_ascii_lowercase();
+    if matches!(k.as_str(), "jc" | "jmin" | "jmax" | "s1" | "s2" | "s3" | "s4") {
+        let num: i64 = value.parse().with_context(|| format!("AmneziaWG {key} 必须是整数"))?;
+        ensure!(num >= 0, "AmneziaWG {key} 不能为负数");
+        awg.insert(k, json!(num));
+        return Ok(true);
+    }
+    if matches!(k.as_str(), "h1" | "h2" | "h3" | "h4" | "i1" | "i2" | "i3" | "i4" | "i5" | "j1" | "j2" | "j3") {
+        ensure!(!value.is_empty() && !value.chars().any(char::is_control), "AmneziaWG {key} 无效");
+        awg.insert(k, json!(value));
+        return Ok(true);
+    }
+    Ok(false)
+}
+
+fn parse_wireguard_input(input: &str) -> Result<Option<Value>> {
+    if input.starts_with("wireguard://") || input.starts_with("wg://") {
+        let url = Url::parse(input).context("WireGuard 链接格式无效")?;
+        let host = url.host_str().context("WireGuard 链接缺少服务器地址")?.trim_matches(['[', ']']);
+        ensure!(host_valid(host), "WireGuard 服务器地址无效");
+        let port = url.port().unwrap_or(51820);
+        ensure!(port > 0, "WireGuard 端口无效");
+        let private_key = percent_decode_str(url.username()).decode_utf8()?.into_owned();
+        ensure!(!private_key.is_empty(), "WireGuard 链接缺少私钥");
+        let name = percent_decode_str(url.fragment().unwrap_or("")).decode_utf8()?.into_owned();
+        let mut node = serde_json::Map::new();
+        node.insert("type".into(), json!("wireguard"));
+        node.insert("name".into(), json!(if name.is_empty() { host } else { &name }));
+        node.insert("server".into(), json!(host));
+        node.insert("port".into(), json!(port));
+        node.insert("private-key".into(), json!(private_key));
+        node.insert("udp".into(), json!(true));
+        let mut awg = serde_json::Map::new();
+        let mut has_address = false;
+        for (raw_k, raw_v) in url.query_pairs() {
+            let k = raw_k.to_ascii_lowercase();
+            let v = raw_v.trim();
+            match k.as_str() {
+                "publickey" | "public-key" | "pbk" => { node.insert("public-key".into(), json!(v)); }
+                "presharedkey" | "pre-shared-key" | "psk" if !v.is_empty() => { node.insert("pre-shared-key".into(), json!(v)); }
+                "address" | "ip" => { parse_wg_addresses(v, &mut node)?; has_address = true; }
+                "mtu" if !v.is_empty() => { node.insert("mtu".into(), json!(v.parse::<u16>().context("MTU 无效")?)); }
+                "reserved" if !v.is_empty() => { node.insert("reserved".into(), parse_wg_reserved(v)?); }
+                "udp" => {
+                    ensure!(matches!(v, "true" | "false" | "1" | "0"), "udp 参数无效");
+                    node.insert("udp".into(), json!(matches!(v, "true" | "1")));
+                }
+                "keepalive" | "persistentkeepalive" | "persistent-keepalive" if !v.is_empty() => {
+                    node.insert("persistent-keepalive".into(), json!(v.parse::<u16>().context("Keepalive 无效")?));
+                }
+                "dns" if !v.is_empty() => {
+                    let dns: Vec<String> = v.split(',').map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned).collect();
+                    if !dns.is_empty() {
+                        node.insert("dns".into(), json!(dns));
+                        node.insert("remote-dns-resolve".into(), json!(true));
+                    }
+                }
+                _ => {
+                    ensure!(insert_awg_option(&mut awg, &raw_k, v)?, "不支持 WireGuard 链接参数 {raw_k}");
+                }
+            }
+        }
+        ensure!(node.get("public-key").and_then(Value::as_str).is_some_and(|s| !s.is_empty()), "WireGuard 链接缺少 publickey");
+        ensure!(has_address, "WireGuard 链接缺少客户端内网 address 参数");
+        if !awg.is_empty() { node.insert("amnezia-wg-option".into(), Value::Object(awg)); }
+        return Ok(Some(Value::Object(node)));
+    }
+
+    let has_interface = input.lines().any(|line| {
+        let clean = line.split(['#', ';']).next().unwrap_or("").trim();
+        clean.eq_ignore_ascii_case("[interface]")
+    });
+    if !has_interface {
+        return Ok(None);
+    }
+
+    let mut section = "";
+    let mut node = serde_json::Map::new();
+    node.insert("type".into(), json!("wireguard"));
+    node.insert("udp".into(), json!(true));
+    let mut awg = serde_json::Map::new();
+    let mut peers: Vec<serde_json::Map<String, Value>> = Vec::new();
+    let mut keepalives: Vec<Option<u16>> = Vec::new();
+    let mut name_comment = String::new();
+    for (idx, raw_line) in input.lines().enumerate() {
+        let trimmed = raw_line.trim();
+        if idx == 0 && let Some(comment) = trimmed.strip_prefix('#').or_else(|| trimmed.strip_prefix(';')) {
+            let candidate = comment.trim();
+            if !candidate.is_empty() && candidate.len() <= 80 && !candidate.to_ascii_lowercase().contains("profile") {
+                name_comment = candidate.to_owned();
+            }
+        }
+        let clean = trimmed.split(['#', ';']).next().unwrap_or("").trim();
+        if clean.is_empty() { continue; }
+        if clean.starts_with('[') && clean.ends_with(']') {
+            let header = &clean[1..clean.len() - 1].trim().to_ascii_lowercase();
+            match header.as_str() {
+                "interface" => section = "interface",
+                "peer" => {
+                    section = "peer";
+                    peers.push(serde_json::Map::new());
+                    keepalives.push(None);
+                }
+                other => bail!("不支持的 WireGuard 配置段落 [{other}]"),
+            }
+            continue;
+        }
+        let (key, value) = clean.split_once('=').with_context(|| format!("第 {} 行 WireGuard 配置缺少 '='", idx + 1))?;
+        let key_trimmed = key.trim();
+        let k = key_trimmed.to_ascii_lowercase();
+        let v = value.trim();
+        match section {
+            "interface" => match k.as_str() {
+                "privatekey" => { node.insert("private-key".into(), json!(v)); }
+                "address" => parse_wg_addresses(v, &mut node)?,
+                "mtu" => { node.insert("mtu".into(), json!(v.parse::<u16>().context("WireGuard MTU 无效")?)); }
+                "dns" => {
+                    let dns: Vec<String> = v.split(',').map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned).collect();
+                    if !dns.is_empty() {
+                        node.insert("dns".into(), json!(dns));
+                        node.insert("remote-dns-resolve".into(), json!(true));
+                    }
+                }
+                "saveconfig" | "listenport" => {}
+                "table" if v.is_empty() || matches!(v.to_ascii_lowercase().as_str(), "auto" | "off") => {}
+                "table" | "fwmark" | "postup" | "postdown" | "preup" | "predown" => {
+                    bail!("用户态 WireGuard 不支持内核路由表或脚本钩子参数 {key_trimmed}，请移除后再导入");
+                }
+                _ => {
+                    ensure!(insert_awg_option(&mut awg, key_trimmed, v)?, "不支持的 WireGuard Interface 参数 {key_trimmed}");
+                }
+            },
+            "peer" => {
+                let peer = peers.last_mut().unwrap();
+                match k.as_str() {
+                    "publickey" => { peer.insert("public-key".into(), json!(v)); }
+                    "presharedkey" if !v.is_empty() => { peer.insert("pre-shared-key".into(), json!(v)); }
+                    "endpoint" => {
+                        let (host, port) = crate::compiler::target(v).context("WireGuard Peer Endpoint 须为 host:port")?;
+                        peer.insert("server".into(), json!(host));
+                        peer.insert("port".into(), json!(port));
+                    }
+                    "allowedips" => {
+                        let ips: Vec<String> = v
+                            .split(',')
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(|cidr| {
+                                cidr.parse::<ipnet::IpNet>()
+                                    .with_context(|| format!("WireGuard AllowedIPs 网段无效：{cidr}"))
+                                    .map(|n| n.to_string())
+                            })
+                            .collect::<Result<_>>()?;
+                        if !ips.is_empty() { peer.insert("allowed-ips".into(), json!(ips)); }
+                    }
+                    "persistentkeepalive" if !v.is_empty() => {
+                        let secs: u16 = v.parse().context("PersistentKeepalive 无效")?;
+                        if secs > 0 { *keepalives.last_mut().unwrap() = Some(secs); }
+                    }
+                    "reserved" if !v.is_empty() => { peer.insert("reserved".into(), parse_wg_reserved(v)?); }
+                    _ => bail!("不支持的 WireGuard Peer 参数 {key_trimmed}"),
+                }
+            }
+            _ => bail!("第 {} 行位于 [Interface] 或 [Peer] 段落之外", idx + 1),
+        }
+    }
+    ensure!(!peers.is_empty(), "WireGuard 配置缺少 [Peer] 段落");
+    ensure!(node.contains_key("ip") || node.contains_key("ipv6"), "WireGuard [Interface] 缺少 Address");
+    for (idx, peer) in peers.iter().enumerate() {
+        ensure!(
+            peer.get("public-key").and_then(Value::as_str).is_some_and(|s| !s.is_empty()),
+            "第 {} 个 [Peer] 缺少 PublicKey",
+            idx + 1
+        );
+        ensure!(
+            peer.contains_key("server") && peer.contains_key("port"),
+            "第 {} 个 [Peer] 缺少 Endpoint",
+            idx + 1
+        );
+        ensure!(
+            peer.get("allowed-ips").and_then(Value::as_array).is_some_and(|a| !a.is_empty()),
+            "第 {} 个 [Peer] 缺少 AllowedIPs",
+            idx + 1
+        );
+    }
+    let distinct_ka: std::collections::BTreeSet<u16> = keepalives.iter().flatten().copied().collect();
+    ensure!(
+        distinct_ka.len() <= 1 && (peers.len() == 1 || keepalives.iter().all(Option::is_some) || distinct_ka.is_empty()),
+        "Mihomo 用户态 WireGuard 多 Peer 需使用一致的 PersistentKeepalive"
+    );
+    if let Some(&secs) = distinct_ka.iter().next() {
+        node.insert("persistent-keepalive".into(), json!(secs));
+    }
+    let first_server = peers[0].get("server").and_then(Value::as_str).unwrap_or("wireguard").to_owned();
+    node.insert("name".into(), json!(if name_comment.is_empty() { first_server } else { name_comment }));
+    let default_full_tunnel = peers.len() == 1 && {
+        let allowed: std::collections::BTreeSet<&str> = peers[0]["allowed-ips"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .collect();
+        let wants_v4 = node.contains_key("ip");
+        let wants_v6 = node.contains_key("ipv6");
+        allowed.iter().all(|c| matches!(*c, "0.0.0.0/0" | "::/0"))
+            && (!wants_v4 || allowed.contains("0.0.0.0/0"))
+            && (!wants_v6 || allowed.contains("::/0"))
+    };
+    if default_full_tunnel {
+        for (k, v) in peers.remove(0) {
+            if k != "allowed-ips" { node.insert(k, v); }
+        }
+    } else {
+        node.insert("peers".into(), json!(peers));
+    }
+    if !awg.is_empty() {
+        node.insert("amnezia-wg-option".into(), Value::Object(awg));
+    }
+    Ok(Some(Value::Object(node)))
 }
 
 pub fn native_outbound(link: &str, tag: &str) -> Result<Value> {

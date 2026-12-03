@@ -135,6 +135,7 @@ export function App() {
   const [modal, setModal] = useState<AppDialog | null>(null);
   const [editor, setEditor] = useState<{
     lineId?: string;
+    cloneFrom?: Line;
     initialChain?: string[];
     pendingImport?: { id: string; name: string };
   } | null>(null);
@@ -692,7 +693,7 @@ export function App() {
         return (
           <Modal
             title="导入外部代理"
-            description="支持粘贴分享链接或单条 Mihomo / Clash 节点配置。"
+            description="支持粘贴分享链接、WireGuard / WARP / AmneziaWG 配置 (.conf / wireguard://) 或单条 Mihomo / Clash 节点配置。"
             submit="导入"
             close={() => {
               close();
@@ -720,7 +721,7 @@ export function App() {
                 className="textarea mono"
                 name="url"
                 rows={6}
-                placeholder={"vless://…\n或 - {name: 落地 A, type: vless, server: …}"}
+                placeholder={"vless://… / wireguard://…\n或粘贴 [Interface] … [Peer] … (.conf)\n或 - {name: 落地 A, type: vless, server: …}"}
                 required
               />
             </Field>
@@ -1108,6 +1109,7 @@ export function App() {
                     }
                     create={() => editLine()}
                     edit={(line) => editLine(line)}
+                    clone={(cloneFrom) => setEditor({ cloneFrom })}
                     share={(line) =>
                       setModal({ kind: "share", id: line.id })
                     }
@@ -1123,7 +1125,7 @@ export function App() {
 
                 {page === "nodes" && (
                   <ExternalNodes state={state} saved={refresh} apply={() => apply()}
-                    createLine={(id) => editLine(undefined, [`external:${id}`])} importExternal={() => importExternal()} />
+                    createLine={(ref) => editLine(undefined, [ref.includes(":") ? ref : `external:${ref}`])} importExternal={() => importExternal()} />
                 )}
 
                 {page === "settings" && (

@@ -80,8 +80,8 @@ pub fn external(link: &str, tag: &str) -> Result<Value> {
             "仅支持 VMess AEAD（alterId: 0）"
         );
         ensure!(
-            matches!(v["net"].as_str(), None | Some("tcp" | "raw")),
-            "VMess 目前支持 TCP 传输"
+            matches!(v["net"].as_str(), None | Some("tcp" | "raw" | "ws")),
+            "VMess 支持 TCP 或 TLS + WebSocket 传输"
         );
         ensure!(
             matches!(v["type"].as_str(), None | Some("" | "none")),
@@ -100,6 +100,14 @@ pub fn external(link: &str, tag: &str) -> Result<Value> {
             "不支持跳过证书验证"
         );
         let mut stream = json!({"network":"tcp","security":if tls == "tls" {"tls"} else {"none"}});
+        if v["net"] == "ws" {
+            ensure!(tls == "tls", "VMess WebSocket 入站链接需要 TLS");
+            for field in ["path", "host"] {
+                ensure!(v[field].is_null() || v[field].is_string(), "VMess {field} 必须是文本");
+            }
+            stream["network"] = json!("ws");
+            stream["wsSettings"] = json!({"path":v["path"].as_str().unwrap_or("/"),"host":v["host"].as_str().unwrap_or("")});
+        }
         if tls == "tls" {
             stream["tlsSettings"] = json!({"serverName":v["sni"].as_str().filter(|s|!s.is_empty()).unwrap_or(host),"fingerprint":v["fp"].as_str().unwrap_or("chrome")});
             if let Some(alpn) = v["alpn"].as_str().filter(|s| !s.is_empty()) {
@@ -211,14 +219,19 @@ pub fn external(link: &str, tag: &str) -> Result<Value> {
             );
             let network = q.get("type").map(String::as_str).unwrap_or("tcp");
             ensure!(
-                matches!(network, "tcp" | "raw"),
-                "Trojan 导入目前支持 TCP/TLS"
+                matches!(network, "tcp" | "raw" | "ws"),
+                "Trojan 导入支持 TCP 或 WebSocket + TLS"
             );
             ensure!(
                 q.get("security").is_none_or(|s| s == "tls"),
                 "Trojan 导入需要 TLS"
             );
-            json!({"tag":tag,"protocol":"trojan","settings":{"servers":[{"address":host,"port":port,"password":user}]},"streamSettings":{"network":"tcp","security":"tls","tlsSettings":{"serverName":q.get("sni").map(String::as_str).unwrap_or(host)}}})
+            let mut stream = json!({"network":"tcp","security":"tls","tlsSettings":{"serverName":q.get("sni").map(String::as_str).unwrap_or(host)}});
+            if network == "ws" {
+                stream["network"] = json!("ws");
+                stream["wsSettings"] = json!({"path":q.get("path").map(String::as_str).unwrap_or("/"),"host":q.get("host").map(String::as_str).unwrap_or("")});
+            }
+            json!({"tag":tag,"protocol":"trojan","settings":{"servers":[{"address":host,"port":port,"password":user}]},"streamSettings":stream})
         }
         "ss" => {
             ensure!(
@@ -261,11 +274,22 @@ pub fn external(link: &str, tag: &str) -> Result<Value> {
     Ok(result)
 }
 
+fn validate_http_transport(transport: &Transport) -> Result<()> {
+    ensure!(transport.path.starts_with('/') && transport.path.len() <= 256
+        && !transport.path.chars().any(|c| c.is_control() || matches!(c, '?' | '#')),
+        "传输路径必须以 / 开头，最长 256 字节，不含查询、片段或控制字符");
+    ensure!(transport.host.is_empty() || host_valid(&transport.host), "传输 Host 无效");
+    Ok(())
+}
+
 pub fn validate_line(line: &Line) -> Result<()> {
     ensure!(
         line.access.host.is_empty() || host_valid(&line.access.host),
         "代理访问地址无效"
     );
+    ensure!(line.access.publish_host.is_empty() || host_valid(&line.access.publish_host),
+        "公网发布地址必须是域名或 IP，不能包含协议、路径或端口");
+    ensure!(line.access.publish_port != Some(0), "公网发布端口必须大于 0");
     for rate in [line.limits.upload_mbps, line.limits.download_mbps] {
         ensure!(
             rate.is_none_or(|r| r.is_finite() && r >= 0.001 && r <= 1_000_000.0),
@@ -276,39 +300,21 @@ pub fn validate_line(line: &Line) -> Result<()> {
         line.limits
             .monthly_gib
             .is_none_or(|q| q.is_finite() && q > 0.0 && q <= 1_000_000_000.0),
-        "月额度须为正数 GiB；留空表示不限量"
+        "流量额度须为正数 GiB；留空表示不限量"
     );
     let a = &line.access;
-    ensure!(
-        matches!(a.transport.network.as_str(), "tcp" | "xhttp"),
-        "仅支持 TCP / XHTTP 传输"
-    );
-    ensure!(
-        a.transport.network == "tcp" || a.protocol == Protocol::Vless,
-        "XHTTP 传输仅用于 VLESS"
-    );
-    if a.transport.network == "xhttp" {
-        ensure!(
-            a.transport.path.starts_with('/')
-                && a.transport.path.len() <= 256
-                && !a
-                    .transport
-                    .path
-                    .chars()
-                    .any(|c| c.is_control() || matches!(c, '?' | '#')),
-            "XHTTP 路径必须以 / 开头，不含查询、片段或控制字符"
-        );
-        ensure!(
-            a.transport.host.is_empty() || host_valid(&a.transport.host),
-            "XHTTP Host 无效"
-        );
-        ensure!(
-            matches!(
-                a.transport.mode.as_str(),
-                "auto" | "packet-up" | "stream-up" | "stream-one"
-            ),
-            "XHTTP 模式无效"
-        );
+    match a.transport.network.as_str() {
+        "tcp" => {}
+        "xhttp" => {
+            ensure!(a.protocol == Protocol::Vless, "XHTTP 传输仅用于 VLESS");
+            ensure!(matches!(a.transport.mode.as_str(), "auto" | "packet-up" | "stream-up" | "stream-one"), "XHTTP 模式无效");
+            validate_http_transport(&a.transport)?;
+        }
+        "ws" => {
+            ensure!(a.tls_websocket_capable(), "WebSocket 仅支持已启用 TLS 的 VLESS、Trojan 或 VMess");
+            validate_http_transport(&a.transport)?;
+        }
+        _ => bail!("仅支持 TCP / XHTTP / WebSocket 传输"),
     }
     if let Some(r) = &a.reality {
         crate::compiler::target(&r.target)?;
@@ -334,8 +340,8 @@ pub fn validate_line(line: &Line) -> Result<()> {
     }
     if a.shared_port {
         ensure!(
-            a.protocol == Protocol::Vless && line.hops.first().is_some_and(|h| h.port == 443),
-            "统一 443 入口仅用于 VLESS，监听端口必须为 443"
+            a.shared_port_capable() && line.hops.first().is_some_and(|h| h.port == 443),
+            "统一 443 入口支持 VLESS、Trojan + TLS 和 VMess + TLS，监听端口必须为 443"
         );
     }
     if !a.fallback.is_empty() {
@@ -396,9 +402,36 @@ pub fn validate_line(line: &Line) -> Result<()> {
         matches!(tls.mode.as_str(), "" | "off" | "auto" | "manual"),
         "TLS 模式无效"
     );
+    ensure!(
+        matches!(tls.challenge.as_str(), "" | "http-01" | "dns-cloudflare"),
+        "自动证书验证方式无效"
+    );
     if tls.mode == "auto" {
-        ensure!(domain_valid(&tls.domain), "自动证书需要公网域名");
+        if let Some(bare) = tls.domain.strip_prefix("*.") {
+            ensure!(
+                !line.access.shared_port && tls.challenge == "dns-cloudflare" && domain_valid(bare),
+                "通配符证书仅支持非统一 443 入口的 Cloudflare DNS-01 模式"
+            );
+        } else {
+            ensure!(domain_valid(&tls.domain), "自动证书需要公网域名");
+        }
+        if !tls.cert_domain.is_empty() {
+            ensure!(tls.challenge == "dns-cloudflare", "自定义证书申请域名仅用于 Cloudflare DNS-01 模式");
+            if let Some(bare) = tls.cert_domain.strip_prefix("*.") {
+                ensure!(
+                    domain_valid(bare)
+                        && tls
+                            .domain
+                            .strip_suffix(&format!(".{bare}"))
+                            .is_some_and(crate::compiler::label_valid),
+                    "通配符证书域名须匹配当前连接 SNI 的直接父级域名"
+                );
+            } else {
+                ensure!(tls.cert_domain == tls.domain, "非通配符证书域名须与连接域名一致");
+            }
+        }
     } else if tls.mode == "manual" {
+        ensure!(tls.cert_domain.is_empty(), "手动证书无需设置自动申请域名");
         ensure!(tls.domain.is_empty() || host_valid(&tls.domain), "TLS 域名或地址无效");
         crate::website::tls_config(&tls.cert, &tls.key)?;
     }
@@ -449,7 +482,7 @@ pub fn inbound(line: &Line, hop: &Hop, tag: &str) -> Value {
     json!({"tag":tag,"listen":"0.0.0.0","port":hop.port,"protocol":protocol,"settings":settings})
 }
 
-pub fn endpoint(line: &Line, node: &Node) -> (String, u16) {
+pub fn internal_endpoint(line: &Line, node: &Node) -> (String, u16) {
     (
         if !line.access.host.is_empty() {
             line.access.host.clone()
@@ -463,14 +496,38 @@ pub fn endpoint(line: &Line, node: &Node) -> (String, u16) {
         line.hops[0].port,
     )
 }
+
+pub fn public_endpoint(line: &Line, node: &Node) -> (String, u16) {
+    let (host, port) = internal_endpoint(line, node);
+    (if line.access.publish_host.is_empty() { host } else { line.access.publish_host.clone() },
+        line.access.publish_port.unwrap_or(port))
+}
+
+pub use public_endpoint as endpoint;
+
+pub(crate) fn append_ws_query(url: &mut Url, transport: &Transport) {
+    let mut query = url.query_pairs_mut();
+    query.append_pair("path", &transport.path);
+    if !transport.host.is_empty() { query.append_pair("host", &transport.host); }
+}
+
+pub(crate) fn set_mihomo_ws(node: &mut Value, path: &str, host: &str) {
+    node["network"] = json!("ws");
+    node["ws-opts"] = json!({"path":path});
+    if !host.is_empty() { node["ws-opts"]["headers"] = json!({"Host":host}); }
+}
+
 pub fn share(line: &Line, node: &Node, udp: bool) -> Result<String> {
+    share_at(line, node, udp, public_endpoint(line, node))
+}
+
+pub(crate) fn share_at(line: &Line, node: &Node, udp: bool, (host, port): (String, u16)) -> Result<String> {
     let a = &line.access;
-    let (host, port) = endpoint(line, node);
     let sni = a.server_name(node);
     if a.protocol == Protocol::Vmess {
-        return vmess_link(
-            &json!({"name":line.name,"server":host,"port":port,"uuid":line.hops[0].uuid,"tls":matches!(a.tls.mode.as_str(),"auto"|"manual"),"servername":sni,"udp":udp}),
-        );
+        let mut node = json!({"name":line.name,"server":host,"port":port,"uuid":line.hops[0].uuid,"tls":matches!(a.tls.mode.as_str(),"auto"|"manual"),"servername":sni,"udp":udp});
+        if a.transport.network == "ws" { set_mihomo_ws(&mut node, &a.transport.path, &a.transport.host); }
+        return vmess_link(&node);
     }
     let scheme = match a.protocol {
         Protocol::Http if matches!(a.tls.mode.as_str(), "auto" | "manual") => "https",
@@ -499,8 +556,9 @@ pub fn share(line: &Line, node: &Node, udp: bool) -> Result<String> {
             u.query_pairs_mut().extend_pairs([
                 ("security", "tls"),
                 ("sni", sni),
-                ("type", "tcp"),
+                ("type", a.transport.network.as_str()),
             ]);
+            if a.transport.network == "ws" { append_ws_query(&mut u, &a.transport); }
         }
         Protocol::Hysteria2 | Protocol::Tuic => {
             u.set_username(if a.protocol == Protocol::Tuic {
@@ -535,7 +593,11 @@ pub fn share(line: &Line, node: &Node, udp: bool) -> Result<String> {
 }
 
 pub fn vmess_link(node: &Value) -> Result<String> {
-    let v = json!({"v":"2","ps":node["name"],"add":node["server"],"port":node["port"],"id":node["uuid"],"aid":node.get("alterId").cloned().unwrap_or(json!(0)),"scy":node["cipher"].as_str().unwrap_or("auto"),"net":node["network"].as_str().unwrap_or("tcp"),"type":"none","tls":if node["tls"] == true {"tls"} else {""},"sni":node["servername"].as_str().unwrap_or(""),"fp":node["client-fingerprint"].as_str().unwrap_or("chrome"),"alpn":node["alpn"].as_array().map(|v|v.iter().filter_map(Value::as_str).collect::<Vec<_>>().join(",")).unwrap_or_default(),"tfo":node.get("tfo"),"udp":node.get("udp"),"allowInsecure":node.get("skip-cert-verify")});
+    let mut v = json!({"v":"2","ps":node["name"],"add":node["server"],"port":node["port"],"id":node["uuid"],"aid":node.get("alterId").cloned().unwrap_or(json!(0)),"scy":node["cipher"].as_str().unwrap_or("auto"),"net":node["network"].as_str().unwrap_or("tcp"),"type":"none","tls":if node["tls"] == true {"tls"} else {""},"sni":node["servername"].as_str().unwrap_or(""),"fp":node["client-fingerprint"].as_str().unwrap_or("chrome"),"alpn":node["alpn"].as_array().map(|v|v.iter().filter_map(Value::as_str).collect::<Vec<_>>().join(",")).unwrap_or_default(),"tfo":node.get("tfo"),"udp":node.get("udp"),"allowInsecure":node.get("skip-cert-verify")});
+    if v["net"] == "ws" {
+        v["path"] = json!(node["ws-opts"]["path"].as_str().unwrap_or("/"));
+        v["host"] = json!(node["ws-opts"]["headers"]["Host"].as_str().unwrap_or(""));
+    }
     Ok(format!(
         "vmess://{}",
         STANDARD.encode(serde_json::to_vec(&v)?)
@@ -543,12 +605,13 @@ pub fn vmess_link(node: &Value) -> Result<String> {
 }
 
 pub fn mihomo_node(line: &Line, doc: &Document) -> Result<Value> {
+    let entry = line.hops.first().context("线路没有入口")?;
     let node = doc
         .nodes
         .iter()
-        .find(|n| n.id == line.hops[0].node_id)
+        .find(|n| n.id == entry.node_id)
         .context("入口不存在")?;
-    let (host, port) = endpoint(line, node);
+    let (host, port) = public_endpoint(line, node);
     let a = &line.access;
     let sni = a.server_name(node);
     let mut v = json!({"name":line.name,"server":host,"port":port});
@@ -635,25 +698,32 @@ pub fn mihomo_node(line: &Line, doc: &Document) -> Result<Value> {
             }
         }
     }
+    if a.transport.network == "ws" { set_mihomo_ws(&mut v, &a.transport.path, &a.transport.host); }
     if v.get("udp").is_some() {
         v["udp"] = json!(crate::compiler::udp_supported(line, doc)?);
     }
     Ok(v)
 }
-#[derive(Clone, Copy, serde::Deserialize)]
+#[derive(Clone, Copy, Default, serde::Deserialize)]
 #[serde(rename_all = "lowercase")]
-pub enum SubscriptionFormat { Mihomo, Uri, Singbox }
+pub enum SubscriptionFormat { #[default] Mihomo, Uri, Singbox }
 
 impl SubscriptionFormat {
     pub fn for_ua(ua: &str) -> Self {
-        if ua.contains("mihomo") || ua.contains("clash") { return Self::Mihomo; }
+        Self::detect_ua(ua).unwrap_or_default()
+    }
+
+    pub fn detect_ua(ua: &str) -> Option<Self> {
+        if ua.contains("mihomo") || ua.contains("clash") { return Some(Self::Mihomo); }
         if ["shadowrocket", "v2ray", "streisand", "nekobox", "loon"].iter().any(|s| ua.contains(s)) {
-            return Self::Uri;
+            return Some(Self::Uri);
         }
         if ua.contains("sing-box") || ua.split(|c: char| !c.is_ascii_alphanumeric()).any(|p| matches!(p, "sfi" | "sfa")) {
-            return Self::Singbox;
+            return Some(Self::Singbox);
         }
-        Self::Mihomo
+        ["stash", "quantumult", "surge", "nekoray", "hiddify", "karing", "surfboard",
+         "verge", "nyanpasu", "passwall", "nikki", "curl/", "wget/", "go-http-client"]
+            .iter().any(|s| ua.contains(s)).then_some(Self::Mihomo)
     }
 
     pub fn render(self, lines: &[&Line], doc: &Document) -> Result<(&'static str, &'static str, String)> {
@@ -709,12 +779,14 @@ fn singbox_node(node: &Value) -> Result<Value> {
         _ => bail!("{}（协议 {kind}）", unsupported()),
     };
     let v2ray = matches!(kind, "vless" | "vmess");
-    if v2ray && node["network"] != "tcp" {
+    let ws = (v2ray || kind == "trojan") && node["network"] == "ws";
+    if v2ray && node["network"] != "tcp" && !ws {
         bail!("{}（network: {}）", unsupported(), node["network"].to_string().to_uppercase());
     }
     let quic = matches!(kind, "tuic" | "hysteria2");
     let tls_enabled = node["tls"] == true || kind == "trojan" || quic;
     let mut out = json!({"tag":node["name"], "type":outbound_type, "server":node["server"], "server_port":node["port"]});
+    if ws { out["transport"] = json!({"type":"ws","path":"/"}); }
     let mut tls = json!({"enabled":true});
     if kind == "tuic" {
         ensure!(node["uuid"].is_string() && node["password"].is_string(), "{}（需要 TUIC v5 凭据）", unsupported());
@@ -726,7 +798,19 @@ fn singbox_node(node: &Value) -> Result<Value> {
                 if value == false && kind != "http" { out["network"] = json!("tcp"); }
             }
             (_, "tfo") if value.is_boolean() => out["tcp_fast_open"] = value.clone(),
-            ("vless" | "vmess", "network") => {} // TCP was checked above.
+            (_, "network") if ws => {}
+            (_, "ws-opts") if ws => {
+                let opts = value.as_object().with_context(|| format!("{}（ws-opts）", unsupported()))?;
+                for (field, v) in opts {
+                    match field.as_str() {
+                        "path" if v.is_string() => out["transport"]["path"] = v.clone(),
+                        "headers" if v.as_object().is_some_and(|h| h.iter().all(|(k, v)| k == "Host" && v.is_string())) =>
+                            out["transport"]["headers"] = v.clone(),
+                        _ => bail!("{}（ws-opts.{field}）", unsupported()),
+                    }
+                }
+            }
+            ("vless" | "vmess", "network") => {}
             ("trojan", "network") if matches!(value.as_str(), Some("" | "tcp")) => {}
             ("http" | "vmess" | "vless", "tls") if value.is_boolean() => {}
             ("socks5", "tls") if value == false => {}
@@ -833,6 +917,19 @@ mod tests {
     fn singbox_rejects_unmapped_fields_and_preserves_supported_options() -> Result<()> {
         let fixtures: Vec<Value> = serde_json::from_str(include_str!("external/fixtures.json"))?;
         for node in fixtures {
+            if node["network"] == "ws" {
+                let transport = singbox_node(&node)?["transport"].clone();
+                assert_eq!(transport, json!({"type":"ws","path":node["ws-opts"]["path"],"headers":node["ws-opts"]["headers"]}));
+                for key in ["early-data", "max-early-data", "early-data-header-name"] {
+                    let mut other = node.clone();
+                    other["ws-opts"][key] = json!(512);
+                    assert!(singbox_node(&other).unwrap_err().to_string().contains(key));
+                }
+                let mut other = node.clone();
+                other["ws-opts"]["headers"]["X-Other"] = json!("test");
+                assert!(singbox_node(&other).unwrap_err().to_string().contains("headers"));
+                continue;
+            }
             let err = singbox_node(&node).unwrap_err().to_string();
             assert!(err.contains(node["name"].as_str().unwrap()) && err.contains("请使用 Mihomo 订阅"));
         }
@@ -919,7 +1016,7 @@ mod tests {
         assert_eq!(out["streamSettings"]["security"], "tls");
         for (key, value) in [
             ("aid", json!(1)),
-            ("net", json!("ws")),
+            ("net", json!("kcp")),
             ("tls", json!(true)),
             ("allowInsecure", json!(1)),
             ("allowInsecure", json!(true)),

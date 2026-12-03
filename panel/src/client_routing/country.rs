@@ -354,6 +354,32 @@ pub fn resolve_line<'a>(
                     .map(|e| resolve_external(e, cfg))
                     .unwrap_or_else(CountryTag::unknown);
             }
+            Some(Some(("exit_group", id))) => {
+                let Some(group) = doc
+                    .exit_groups
+                    .iter()
+                    .chain(&doc.applied_exit_groups)
+                    .find(|g| g.id == id)
+                else {
+                    return CountryTag::unknown();
+                };
+                let mut common: Option<CountryTag> = None;
+                for ext_id in &group.external_ids {
+                    let Some(ext) = doc.externals.iter().chain(&doc.applied_externals).find(|e| e.id == *ext_id) else {
+                        return CountryTag::unknown();
+                    };
+                    let tag = resolve_external(ext, cfg);
+                    let Some(code) = tag.code.as_deref() else {
+                        return CountryTag::unknown();
+                    };
+                    match &common {
+                        None => common = Some(tag),
+                        Some(prev) if prev.code.as_deref() == Some(code) => {}
+                        Some(_) => return CountryTag::unknown(),
+                    }
+                }
+                return common.unwrap_or_else(CountryTag::unknown);
+            }
             Some(Some(("line", id))) => {
                 let Some(next) = doc
                     .lines

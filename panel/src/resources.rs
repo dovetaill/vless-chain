@@ -131,8 +131,12 @@ pub fn paths(doc: &Document, line: &Line) -> Result<Vec<String>> {
             "代理链存在循环或超过 16 层"
         );
         out.extend(line.hops.iter().map(|h| format!("node:{}", h.node_id)));
-        for reference in line.proxy_chain() {
+        for (index, reference) in line.proxy_chain().iter().enumerate() {
             if reference.starts_with("external:") {
+                out.push(reference.clone());
+            } else if let Some(group_id) = reference.strip_prefix("exit_group:") {
+                ensure!(index + 1 == line.proxy_chain().len(), "高可用落地组仅可作为链式代理的最后一跳");
+                ensure!(doc.exit_groups.iter().chain(&doc.applied_exit_groups).any(|g| g.id == group_id), "高可用落地组不存在");
                 out.push(reference.clone());
             } else {
                 walk(
@@ -166,8 +170,20 @@ pub fn pools(doc: &Document, line: &Line) -> Vec<String> {
         .chain(
             line.proxy_chain()
                 .iter()
-                .filter(|r| r.starts_with("external:"))
-                .cloned(),
+                .flat_map(|r| -> Vec<String> {
+                    if r.starts_with("external:") {
+                        vec![r.clone()]
+                    } else if let Some(gid) = r.strip_prefix("exit_group:") {
+                        doc.exit_groups
+                            .iter()
+                            .chain(&doc.applied_exit_groups)
+                            .find(|g| g.id == gid)
+                            .map(|g| g.external_ids.iter().map(|id| format!("external:{id}")).collect())
+                            .unwrap_or_default()
+                    } else {
+                        Vec::new()
+                    }
+                }),
         )
         .collect();
     let mut pools: Vec<_> = doc.resources

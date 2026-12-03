@@ -807,6 +807,7 @@ export function AccessPolicyEditor({
                 udp_ports: ports(field(data, "udp_ports")),
                 max_connections: number(data, "connections"),
                 max_client_ips: number(data, "client_ips"),
+                exempt_client_ips: field(data, "exempt_client_ips").split(/[,，\n]+/).map(v => v.trim()).filter(Boolean),
               });
               await saved();
               close();
@@ -942,10 +943,15 @@ export function AccessPolicyEditor({
           </div>
 
           <div className="grid gap-3.5 sm:grid-cols-2">
+            <div className="space-y-3.5">
             <Field label="同时在线客户端 IP 上限">
               <Input name="client_ips" type="number" min={1} max={1024}
                 placeholder="不限（单人防分享建议填 2–3）" defaultValue={policy.max_client_ips ?? ""} />
             </Field>
+            <Field label="受信任豁免 IP / 网段" hint="逗号或换行分隔，不占名额。">
+              <textarea className="textarea mono" name="exempt_client_ips" rows={2} defaultValue={policy.exempt_client_ips?.join("\n")} />
+            </Field>
+            </div>
             <div className="space-y-2">
               <div className="flex items-center justify-between gap-2">
                 <h4 className="text-[13px] font-medium">在线客户端 IP</h4>
@@ -1199,7 +1205,7 @@ export function BatchImport({
   return (
     <Modal
       title="批量导入外部代理"
-      description="每行粘贴一条节点分享链接。"
+      description="每行粘贴一条节点分享链接（支持 vless / trojan / vmess / ss / hy2 / tuic / wireguard:// 等）。"
       close={close}
       submit="导入"
       action={async (data) => {

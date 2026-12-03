@@ -1,5 +1,6 @@
 export interface ClientIp {
   ip: string;
+  exempt?: boolean;
   last_seen: number;
   connections: number;
 }
@@ -12,6 +13,8 @@ export interface Traffic {
   connections: number;
   client_ips?: ClientIp[];
   client_ip_count?: number;
+  exempt_client_ip_count?: number;
+  last_active_at?: number;
   sampled_at: number;
   blocked: boolean;
   days: Record<string, [number, number]>;
@@ -49,6 +52,7 @@ export interface NodeInfo {
       disk_used?: number;
       network_rx_bps?: number | null;
       network_tx_bps?: number | null;
+      dns_cloudflare_ready?: boolean;
     } | null;
   };
 }
@@ -57,6 +61,15 @@ export interface External {
   id: string;
   name: string;
   url: string;
+}
+export type ExitStrategy = "failover" | "url_test";
+export interface ExitGroup {
+  id: string;
+  name: string;
+  strategy: ExitStrategy;
+  external_ids: string[];
+  check_url: string;
+  interval_secs: number;
 }
 export interface Hop {
   node_id: string;
@@ -67,17 +80,21 @@ export type Protocol = "vless" | "http" | "socks" | "shadowsocks" | "trojan" | "
 export interface TLS {
   mode: string;
   domain: string;
+  cert_domain?: string;
   cert: string;
   key: string;
+  challenge?: string;
 }
 export type RealityFallbackLimit = { afterBytes: number; bytesPerSec: number; burstBytesPerSec: number };
 
 export interface Access {
-  transport: { network: "tcp" | "xhttp"; path: string; host: string; mode: string };
+  transport: { network: "tcp" | "xhttp" | "ws"; path: string; host: string; mode: string };
   reality: { target: string; server_name: string; credentials?: { private_key: string; public_key: string; short_id: string }; limit_fallback_upload?: RealityFallbackLimit; limit_fallback_download?: RealityFallbackLimit } | null;
   shared_port: boolean;
   fallback: string;
   host: string;
+  publish_host?: string;
+  publish_port?: number | null;
   protocol: Protocol;
   username: string;
   password: string;
@@ -85,13 +102,15 @@ export interface Access {
   tls: TLS;
 }
 export interface Limits {
+  quota_cycle?: "monthly" | "one_time";
+  quota_reset_at?: number;
   upload_mbps: number | null;
   download_mbps: number | null;
   monthly_gib: number | null;
 }
 export type Term = "monthly" | "quarterly" | "yearly";
 export type Prices = Record<Term, number | null>;
-export type RentalStatus = "draft" | "not_started" | "disabled" | "expired" | "quota_exhausted" | "offline" | "active";
+export type RentalStatus = "draft" | "not_started" | "awaiting_first_use" | "disabled" | "expired" | "quota_exhausted" | "offline" | "active";
 export type SyncStatus = "unpublished" | "pending" | "error" | "synced";
 export interface Customer {
   id: string;
@@ -107,6 +126,9 @@ export interface Rental {
   next_reset_at: number;
   query_link_exists: boolean;
   permanent: boolean;
+  awaiting_first_use?: boolean;
+  pending_days?: number;
+  pending_months?: number;
 }
 export interface Payment {
   id: string;
@@ -115,7 +137,7 @@ export interface Payment {
   customer_id: string;
   line_name: string;
   customer_name: string;
-  term: Term;
+  term: string;
   months: number;
   amount_fen: number;
   created: number;
@@ -128,6 +150,16 @@ export interface Operator {
   name: string;
   role: "admin" | "ops" | "finance" | "viewer";
 }
+export type AutomationScope = "state:read" | "lines:write" | "subscriptions:write" | "rentals:write";
+export interface AutomationToken {
+  id: string;
+  name: string;
+  scopes: AutomationScope[];
+  expires_at: number;
+  created_at: number;
+  revoked_at: number;
+  last_used_at: number;
+}
 export interface SecurityAudit {
   sessions: { id: string; name: string; role: Operator["role"]; expires_at: number; current: boolean; delegated: boolean }[];
   events: { id: string; at: number; actor: Operator; method: string; path: string; target: string | null; response_status: number | null }[];
@@ -138,7 +170,9 @@ export interface RentalOrder {
   created: number;
   confirmed_at: number;
   cancelled_at: number;
-  term: Term;
+  term: string;
+  custom_days?: number | null;
+  activate_on_first_use?: boolean;
   note: string;
   created_by?: Operator | null;
   confirmed_by?: Operator | null;
@@ -244,6 +278,7 @@ export interface PanelState {
   local_node_id: string | null;
   nodes: NodeInfo[];
   externals: External[];
+  exit_groups?: ExitGroup[];
   lines: Line[];
   checks: Record<string, Check>;
   jobs: Job[];
@@ -281,7 +316,7 @@ export interface PublicLine {
   sync_status: SyncStatus;
   traffic: Traffic | null;
   limits: Limits;
-  rental: Pick<Rental, "prices" | "started_at" | "expires_at" | "next_reset_at" | "permanent">;
+  rental: Pick<Rental, "prices" | "started_at" | "expires_at" | "next_reset_at" | "permanent" | "awaiting_first_use" | "pending_days" | "pending_months">;
 }
 export interface PublicLookup {
   customer_plans?: { id: string; name: string; monthly_gib: number; usage: { used: number; reserved: number }; members: { id: string; name: string; monthly_gib: number | null; usage: { used: number; reserved: number } }[] }[];
@@ -300,7 +335,7 @@ export interface Preview {
 
 export interface Resource { id:string; name:string; members:string[]; monthly_gib:number|null; mbps:number|null; reset_day:number; reset_hour:number; timezone:string; }
 export interface Source { id:string; name:string; category:string; url:string; auto_apply:boolean; checked_at:number; applied_at:number; error:string; active:{count:number;excluded_count:number;excluded:string[]}|null; pending:{count:number;excluded_count:number;excluded:string[]}|null; added:number|null; removed:number|null; }
-export interface AccessPolicy { restricted:boolean; sources:string[]; domains:string[]; denied_ports:number[]; udp:string; udp_ports:number[]; max_connections:number|null; max_client_ips?:number|null; }
+export interface AccessPolicy { restricted:boolean; sources:string[]; domains:string[]; denied_ports:number[]; udp:string; udp_ports:number[]; max_connections:number|null; max_client_ips?:number|null; exempt_client_ips?:string[]; }
 
 export interface RoutingProfile {
   id: string;

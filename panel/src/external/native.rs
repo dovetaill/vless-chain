@@ -71,6 +71,12 @@ pub(super) fn validate(node: &Value) -> Result<()> {
     for endpoint in endpoints {
         ensure!(host_valid(text(endpoint,"server","")?), "代理地址无效");
         ensure!(endpoint["port"].as_u64().is_some_and(|p| p>0 && p<=65535), "端口必须为 1–65535");
+        if kind == "wireguard" {
+            ensure!(!text(endpoint, "public-key", "")?.is_empty(), "wireguard peer 缺少 public-key");
+            if node.get("peers").is_some() {
+                ensure!(endpoint["allowed-ips"].as_array().is_some_and(|a| !a.is_empty()), "wireguard peer 缺少 allowed-ips");
+            }
+        }
     }
     for key in match kind {
         "ss" | "ssr" => &["cipher","password"][..], "snell" => &["psk"],
@@ -123,6 +129,9 @@ pub(super) fn share_node(link: &str) -> Result<Option<Value>> {
         }
         let net = v["net"].as_str().unwrap_or("tcp").to_owned();
         if !matches!(net.as_str(),"ws"|"grpc"|"h2"|"http") { return Ok(None); }
+        if net == "ws" && v["tls"] == "tls" && v.get("ed").is_none() && v.get("eh").is_none() {
+            return Ok(None);
+        }
         let path = v["path"].as_str().unwrap_or("/").to_owned();
         let host = v["host"].as_str().unwrap_or("").to_owned();
         let early = v.as_object_mut().unwrap().remove("ed").map(|ed| match ed {
@@ -161,6 +170,11 @@ pub(super) fn share_node(link: &str) -> Result<Option<Value>> {
         _ => unreachable!(),
     };
     for key in q.keys() { ensure!(allowed.split_whitespace().any(|k|k==key), "{scheme} 不支持参数 {key}"); }
+    if matches!(scheme.as_str(), "trojan" | "vless") && network == "ws"
+        && (q.get("security").is_some_and(|s| s == "tls") || scheme == "trojan" && !q.contains_key("security"))
+        && !["ed", "eh", "serviceName"].iter().any(|key| q.contains_key(*key)) {
+        return Ok(None);
+    }
     let extensions = ["plugin","obfs","obfs-password","mport","ports","hop-interval","up","down","udp-mtu","handshake-timeout","path","host","serviceName","ed","eh"];
     url.set_query(None);
     for (key,value) in &q {
@@ -254,7 +268,11 @@ mod tests {
         ] {
             let (stored,name)=super::super::import(link).unwrap();
             assert_eq!(super::super::mihomo(link,&name).unwrap(),super::super::mihomo(&stored,&name).unwrap());
-            assert!(crate::compiler::needs_mihomo(&external_outbound(link,"test").unwrap()));
+            let out = external_outbound(link, "test").unwrap();
+            assert_eq!(crate::compiler::needs_mihomo(&out), !link.contains("type=ws"));
+            if link.contains("type=ws") {
+                assert_eq!(out["streamSettings"]["wsSettings"], json!({"path":"/proxy","host":"example.com"}));
+            }
         }
     }
 }

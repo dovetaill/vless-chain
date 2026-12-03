@@ -88,8 +88,8 @@ pub fn external_outbound(link: &str, tag: &str) -> Result<Value> {
     );
     let network = get("type", "tcp");
     ensure!(
-        matches!(network.as_str(), "tcp" | "raw" | "xhttp"),
-        "首版外部落地支持 TCP/raw 或 XHTTP"
+        matches!(network.as_str(), "tcp" | "raw" | "xhttp" | "ws"),
+        "外部落地支持 TCP/raw、XHTTP 或 WebSocket"
     );
     let security = get("security", "");
     let mut stream = json!({"network": network, "security": security});
@@ -122,6 +122,9 @@ pub fn external_outbound(link: &str, tag: &str) -> Result<Value> {
             ensure!(extra.is_object(), "XHTTP extra 必须是 JSON 对象");
             stream["xhttpSettings"]["extra"] = extra;
         }
+    } else if network == "ws" {
+        ensure!(security == "tls", "WebSocket 需要 TLS");
+        stream["wsSettings"] = json!({"path":get("path", "/"),"host":get("host", "")});
     }
     if let Some(tfo) = q.get("tfo") {
         ensure!(
@@ -136,25 +139,32 @@ pub fn external_outbound(link: &str, tag: &str) -> Result<Value> {
         "不支持此 VLESS flow"
     );
     ensure!(
-        network != "xhttp" || flow.is_empty(),
-        "XHTTP 不应设置 Vision flow"
+        matches!(network.as_str(), "tcp" | "raw") || flow.is_empty(),
+        "XHTTP / WebSocket 不应设置 Vision flow"
     );
-    Ok(
-        json!({"tag":tag,"protocol":"vless","settings":{"vnext":[{"address":host,"port":port,
-        "users":[{"id":uuid,"encryption":"none","flow":flow}]}]},"streamSettings":stream}),
-    )
+    let mut user = json!({"id":uuid,"encryption":"none"});
+    if network != "ws" { user["flow"] = json!(flow); }
+    Ok(json!({"tag":tag,"protocol":"vless","settings":{"vnext":[{"address":host,"port":port,"users":[user]}]},"streamSettings":stream}))
 }
 pub fn share(line: &Line, doc: &Document) -> Result<String> {
+    share_with(line, doc, crate::access::public_endpoint)
+}
+
+pub fn share_internal(line: &Line, doc: &Document) -> Result<String> {
+    share_with(line, doc, crate::access::internal_endpoint)
+}
+
+fn share_with(line: &Line, doc: &Document, endpoint: fn(&Line, &Node) -> (String, u16)) -> Result<String> {
     let h = line.hops.first().context("线路没有入口")?;
     let node = doc
         .nodes
         .iter()
         .find(|n| n.id == h.node_id)
         .context("入口节点不存在")?;
+    let (host, port) = endpoint(line, node);
     if line.access.protocol != Protocol::Vless {
-        return crate::access::share(line, node, udp_supported(line, doc)?);
+        return crate::access::share_at(line, node, udp_supported(line, doc)?, (host, port));
     }
-    let (host, port) = crate::access::endpoint(line, node);
     let mut u = Url::parse(&format!("vless://{}@{}", h.uuid, address(&host, port)))?;
     let tls = matches!(line.access.tls.mode.as_str(), "auto" | "manual");
     u.query_pairs_mut().extend_pairs([
@@ -166,6 +176,8 @@ pub fn share(line: &Line, doc: &Document) -> Result<String> {
     ]);
     if line.access.transport.network == "tcp" {
         u.query_pairs_mut().append_pair("flow", "xtls-rprx-vision");
+    } else if line.access.transport.network == "ws" {
+        crate::access::append_ws_query(&mut u, &line.access.transport);
     } else {
         u.query_pairs_mut().extend_pairs([
             ("path", line.access.transport.path.as_str()),
@@ -317,6 +329,61 @@ fn mihomo_config(config: &mut Value) -> &mut Value {
         })
     })
 }
+
+pub fn external_pool_ids(doc: &Document, external_id: &str) -> BTreeSet<String> {
+    let target = format!("external:{external_id}");
+    doc.resources
+        .resources
+        .iter()
+        .filter(|r| r.members.iter().any(|m| m == &target))
+        .map(|r| r.id.clone())
+        .collect()
+}
+
+pub fn validate_exit_group(doc: &Document, group: &ExitGroup) -> Result<()> {
+    let name = group.name.trim();
+    ensure!(
+        !name.is_empty() && name.len() <= 80 && !name.chars().any(char::is_control),
+        "高可用落地组名称须为 1–80 字节且不含控制字符"
+    );
+    ensure!(
+        (2..=16).contains(&group.external_ids.len()),
+        "高可用落地组须包含 2–16 个外部落地节点"
+    );
+    let mut seen = BTreeSet::new();
+    let mut expected_pools: Option<BTreeSet<String>> = None;
+    for ext_id in &group.external_ids {
+        ensure!(seen.insert(ext_id.as_str()), "高可用落地组包含重复的外部节点");
+        let ext = doc
+            .externals
+            .iter()
+            .find(|e| e.id == *ext_id)
+            .context("高可用落地组引用了不存在的外部代理")?;
+        crate::external::mihomo(&ext.url, "check")?;
+        let pools = external_pool_ids(doc, ext_id);
+        if let Some(prev) = &expected_pools {
+            ensure!(
+                prev == &pools,
+                "同一高可用落地组的成员必须属于相同的资源额度池（或均未绑定资源池），以免计费错位"
+            );
+        } else {
+            expected_pools = Some(pools);
+        }
+    }
+    let url = Url::parse(&group.check_url).context("高可用检测地址无效")?;
+    ensure!(
+        matches!(url.scheme(), "http" | "https")
+            && url.host_str().is_some()
+            && url.username().is_empty()
+            && url.password().is_none(),
+        "高可用检测地址须为不含凭据的 HTTP/HTTPS URL"
+    );
+    ensure!(
+        (10..=3600).contains(&group.interval_secs),
+        "高可用检测间隔须为 10–3600 秒"
+    );
+    Ok(())
+}
 pub fn needs_mihomo(outbound: &Value) -> bool {
     // Keep SS handshakes, QUIC sessions and nested HTTPS TLS in the same core.
     matches!(
@@ -365,6 +432,39 @@ pub fn udp_supported(line: &Line, doc: &Document) -> Result<bool> {
                     .to_owned();
                 let ok = visit(next, doc, visited, cache)?;
                 (proto, ok)
+            } else if let Some(group_id) = reference.strip_prefix("exit_group:") {
+                ensure!(
+                    index + 1 == line.proxy_chain().len(),
+                    "高可用落地组仅可作为链式代理的最后一跳"
+                );
+                let group = doc
+                    .exit_groups
+                    .iter()
+                    .find(|g| g.id == group_id)
+                    .context("高可用落地组不存在")?;
+                validate_exit_group(doc, group)?;
+                let mut all_udp = true;
+                for ext_id in &group.external_ids {
+                    let pair = if let Some(cached) = cache.get(ext_id) {
+                        cached.clone()
+                    } else {
+                        let proxy = doc
+                            .externals
+                            .iter()
+                            .find(|e| e.id == *ext_id)
+                            .context("外部代理不存在")?;
+                        let proxy = crate::external::mihomo(&proxy.url, "capability")?;
+                        let pair = (
+                            proxy["type"].as_str().unwrap().to_owned(),
+                            proxy["udp"].as_bool().unwrap_or(true),
+                        );
+                        cache.insert(ext_id.clone(), pair.clone());
+                        pair
+                    };
+                    all_udp &= udp_after(udp, &pair.0, pair.1, index)?;
+                }
+                udp = all_udp;
+                continue;
             } else {
                 let id = reference.strip_prefix("external:").context("链式代理引用无效")?;
                 if let Some(cached) = cache.get(id) {
@@ -406,21 +506,26 @@ pub fn target_lines(doc: &Document, ids: &[String]) -> Result<BTreeSet<String>> 
 
 pub enum DeployedPatch<'a> {
     Sharing,
+    Access(&'a str, &'a crate::rules::CompiledPolicy),
     Lease(&'a [String]),
     Enabled(&'a [String], bool),
-    Limits(&'a [String], &'a Limits),
+    Limits(&'a [String], &'a LimitsInput),
+    ResetQuota(&'a [String]),
 }
 
 pub fn patch_deployed_specs(doc: &mut Document, patch: DeployedPatch<'_>) -> Result<()> {
     let selected = match patch {
-        DeployedPatch::Sharing => None,
-        DeployedPatch::Lease(ids) | DeployedPatch::Enabled(ids, _) | DeployedPatch::Limits(ids, _) => {
+        DeployedPatch::Sharing | DeployedPatch::Access(..) => None,
+        DeployedPatch::Lease(ids) | DeployedPatch::Enabled(ids, _) | DeployedPatch::Limits(ids, _)
+        | DeployedPatch::ResetQuota(ids) => {
             Some(target_lines(doc, ids)?)
         }
     };
-    let sharing = matches!(patch, DeployedPatch::Sharing).then(|| doc.applied_view());
+    let active_view = doc.applied_view();
+    let sharing = matches!(patch, DeployedPatch::Sharing | DeployedPatch::Access(..));
     let mut updates = Vec::new();
-    for line in &doc.applied_lines {
+    let mut applied_limits = Vec::new();
+    for (line_index, line) in doc.applied_lines.iter().enumerate() {
         if selected.as_ref().is_some_and(|ids| !ids.contains(&line.id)) { continue; }
         let entry = line.hops.first().and_then(|hop| {
             let (n, node) = doc.nodes.iter().enumerate().find(|(_, node)| node.id == hop.node_id)?;
@@ -433,15 +538,30 @@ pub fn patch_deployed_specs(doc: &mut Document, patch: DeployedPatch<'_>) -> Res
             continue;
         };
         let mut next = spec.clone();
-        next["resource_ids"] = json!(crate::resources::pools(doc, line));
-        if let Some(active) = &sharing {
-            next["access_policy"] = json!(crate::rules::compile(active, &line.id)?);
-            next["multiplier"] = json!(crate::resources::multiplier(active, line)?);
+        if matches!(patch, DeployedPatch::ResetQuota(_)) {
+            let mut limits = line.limits.clone();
+            limits.quota_reset_at = doc.lines.iter().find(|draft| draft.id == line.id).unwrap().limits.quota_reset_at;
+            next["limits"]["quota_reset_at"] = json!(limits.quota_reset_at);
+            applied_limits.push((line_index, limits));
+            if next != *spec { updates.push((n, i, next)); }
+            continue;
+        }
+        next["resource_ids"] = json!(crate::resources::pools(&active_view, line));
+        if sharing {
+            next["access_policy"] = match patch {
+                DeployedPatch::Access(key, policy) if key == line.id => json!(policy),
+                _ => json!(crate::rules::compile(&active_view, &line.id)?),
+            };
+            next["multiplier"] = json!(crate::resources::multiplier(&active_view, line)?);
         } else {
             next["lease"] = json!(crate::plans::lease(doc, &line.id).map(Rental::policy));
             match patch {
                 DeployedPatch::Enabled(_, enabled) => next["enabled"] = json!(enabled),
-                DeployedPatch::Limits(_, limits) => next["limits"] = json!(limits),
+                DeployedPatch::Limits(_, limits) => {
+                    let limits = limits.apply_to(&line.limits);
+                    next["limits"] = json!(limits);
+                    applied_limits.push((line_index, limits));
+                }
                 _ => {}
             }
         }
@@ -454,13 +574,10 @@ pub fn patch_deployed_specs(doc: &mut Document, patch: DeployedPatch<'_>) -> Res
         desired.config["_chain"][i] = spec;
         if changed_nodes.insert(n) { desired.revision = format!("operating-{}", id()); }
     }
-    if let Some(ids) = selected {
+    for (index, limits) in applied_limits { doc.applied_lines[index].limits = limits; }
+    if let (Some(ids), DeployedPatch::Enabled(_, enabled)) = (selected, patch) {
         for line in doc.applied_lines.iter_mut().filter(|line| ids.contains(&line.id)) {
-            match patch {
-                DeployedPatch::Enabled(_, enabled) => line.enabled = enabled,
-                DeployedPatch::Limits(_, limits) => line.limits = limits.clone(),
-                _ => {}
-            }
+            line.enabled = enabled;
         }
     }
     Ok(())
@@ -475,7 +592,7 @@ pub fn compile(doc: &Document) -> Result<BTreeMap<String, Value>> {
         let chain = line.proxy_chain();
         ensure!(chain.len() <= 8, "最多选择 8 个链式代理");
         let mut unique = BTreeSet::new();
-        for reference in chain {
+        for (index, reference) in chain.iter().enumerate() {
             ensure!(
                 unique.insert(reference.clone()),
                 "链式代理不能重复选择同一个代理"
@@ -488,6 +605,15 @@ pub fn compile(doc: &Document) -> Result<BTreeMap<String, Value>> {
                     .find(|l| l.id == id)
                     .context("引用的代理不存在")?;
                 check_chain(next, doc, visited)?;
+            } else if let Some(group_id) = reference.strip_prefix("exit_group:") {
+                ensure!(
+                    index + 1 == chain.len(),
+                    "高可用落地组仅可作为链式代理的最后一跳"
+                );
+                ensure!(
+                    doc.exit_groups.iter().any(|g| g.id == group_id),
+                    "高可用落地组不存在"
+                );
             } else {
                 ensure!(reference.starts_with("external:"), "链式代理引用无效");
             }
@@ -544,6 +670,9 @@ pub fn compile(doc: &Document) -> Result<BTreeMap<String, Value>> {
         }
     }
     let legacy_ranges = crate::legacy_config::node_ranges(doc)?;
+    for group in &doc.exit_groups {
+        validate_exit_group(doc, group)?;
+    }
     let mut ordered: Vec<_> = doc.lines.iter().collect();
     ordered.sort_by(|a, b| a.id.cmp(&b.id));
     for line in ordered {
@@ -577,6 +706,7 @@ pub fn compile(doc: &Document) -> Result<BTreeMap<String, Value>> {
                 );
                 let node = doc.nodes.iter().find(|n| n.id == h.node_id).unwrap();
                 let name = line.access.server_name(node).to_ascii_lowercase();
+                ensure!(domain_valid(&name), "统一 443 入口的 SNI 必须是合法域名");
                 ensure!(
                     shared_names.insert((h.node_id.clone(), name.clone())),
                     "统一 443 的 SNI {name} 重复；不同传输请使用不同 SNI 或独立端口"
@@ -588,7 +718,21 @@ pub fn compile(doc: &Document) -> Result<BTreeMap<String, Value>> {
         let chain = line.proxy_chain();
         let mut external = Vec::new();
         let mut links = Vec::new();
+        let mut terminal_group: Option<&ExitGroup> = None;
         for (index, reference) in chain.iter().enumerate() {
+            if let Some(group_id) = reference.strip_prefix("exit_group:") {
+                ensure!(
+                    index + 1 == chain.len(),
+                    "高可用落地组仅可作为链式代理的最后一跳"
+                );
+                let group = doc
+                    .exit_groups
+                    .iter()
+                    .find(|g| g.id == group_id)
+                    .context("高可用落地组不存在")?;
+                terminal_group = Some(group);
+                break;
+            }
             let link = if let Some(id) = reference.strip_prefix("external:") {
                 doc.externals
                     .iter()
@@ -602,7 +746,7 @@ pub fn compile(doc: &Document) -> Result<BTreeMap<String, Value>> {
                     .iter()
                     .find(|l| Some(l.id.as_str()) == reference.strip_prefix("line:"))
                     .context("引用的代理不存在")?;
-                share(next, doc)?
+                share_internal(next, doc)?
             };
             let tag = if index + 1 == chain.len() {
                 format!("line-{}-out", line.id)
@@ -618,7 +762,7 @@ pub fn compile(doc: &Document) -> Result<BTreeMap<String, Value>> {
             links.push(link);
         }
         udp_supported(line, doc)?;
-        let sidecar_chain = external.iter().any(needs_mihomo);
+        let sidecar_chain = terminal_group.is_some() || external.iter().any(needs_mihomo);
         if !sidecar_chain {
             for outbound in &mut external {
                 apply_outbound_keepalive(outbound);
@@ -690,6 +834,48 @@ pub fn compile(doc: &Document) -> Result<BTreeMap<String, Value>> {
                     }
                     sidecar["proxies"].as_array_mut().unwrap().push(proxy);
                 }
+                if let Some(group) = terminal_group {
+                    let mut member_tags = Vec::with_capacity(group.external_ids.len());
+                    for (cand_idx, ext_id) in group.external_ids.iter().enumerate() {
+                        let ext = doc.externals.iter().find(|e| e.id == *ext_id).unwrap();
+                        let cand_tag = format!("line-{}-eg-{cand_idx}", line.id);
+                        let mut proxy = crate::external::mihomo(&ext.url, &cand_tag)?;
+                        if proxy["type"] != "http" && proxy.get("udp").is_none() {
+                            proxy["udp"] = json!(true);
+                        }
+                        if let Some(previous) = external.last() {
+                            proxy["dialer-proxy"] = previous["tag"].clone();
+                            if proxy["type"] == "hysteria2"
+                                && previous["protocol"] == "shadowsocks"
+                                && previous["settings"]["servers"][0]["method"]
+                                    .as_str()
+                                    .is_some_and(|m| m.starts_with("2022-"))
+                            {
+                                let bridge_port = backend_port(&mut reserved, &legacy_ranges, node)?;
+                                let bridge = format!("{cand_tag}-udp-bridge");
+                                sidecar["listeners"].as_array_mut().unwrap().push(json!({"name":bridge,"type":"socks","listen":"127.0.0.1","port":bridge_port,"udp":true,"proxy":previous["tag"],"users":[{"username":line.id,"password":bridge_password}]}));
+                                sidecar["proxies"].as_array_mut().unwrap().push(json!({"name":bridge,"type":"socks5","server":"127.0.0.1","port":bridge_port,"udp":true,"username":line.id,"password":bridge_password}));
+                                proxy["dialer-proxy"] = json!(bridge);
+                            }
+                        }
+                        member_tags.push(cand_tag);
+                        sidecar["proxies"].as_array_mut().unwrap().push(proxy);
+                    }
+                    let group_type = match group.strategy {
+                        ExitStrategy::Failover => "fallback",
+                        ExitStrategy::UrlTest => "url-test",
+                    };
+                    if sidecar.get("proxy-groups").is_none() {
+                        sidecar["proxy-groups"] = json!([]);
+                    }
+                    sidecar["proxy-groups"].as_array_mut().unwrap().push(json!({
+                        "name": out_tag,
+                        "type": group_type,
+                        "proxies": member_tags,
+                        "url": group.check_url,
+                        "interval": group.interval_secs,
+                    }));
+                }
                 sidecar["listeners"].as_array_mut().unwrap().push(json!({"name":out_tag,"type":"socks","listen":"127.0.0.1","port":port,"udp":true,"proxy":out_tag,"users":[{"username":line.id,"password":bridge_password}]}));
                 outbound = json!({"tag":out_tag,"protocol":"socks","settings":{"servers":[{"address":"127.0.0.1","port":port,"users":[{"user":line.id,"pass":bridge_password}]}]}});
             }
@@ -717,14 +903,23 @@ pub fn compile(doc: &Document) -> Result<BTreeMap<String, Value>> {
                             }
                         }
                     }
-                    if line.access.transport.network == "xhttp" {
+                    if line.access.transport.network != "tcp" {
                         inbound["settings"]["clients"][0]
                             .as_object_mut()
                             .unwrap()
                             .remove("flow");
-                        inbound["streamSettings"]["network"] = json!("xhttp");
-                        inbound["streamSettings"]["xhttpSettings"] = json!({"path":line.access.transport.path,"host":line.access.transport.host,"mode":"auto"});
                     }
+                }
+                let transport = &line.access.transport;
+                if transport.network == "ws" {
+                    if line.access.protocol != Protocol::Vless {
+                        inbound["streamSettings"] = json!({"security":"none"});
+                    }
+                    inbound["streamSettings"]["network"] = json!("ws");
+                    inbound["streamSettings"]["wsSettings"] = json!({"path":transport.path,"host":transport.host});
+                } else if transport.network == "xhttp" {
+                    inbound["streamSettings"]["network"] = json!("xhttp");
+                    inbound["streamSettings"]["xhttpSettings"] = json!({"path":transport.path,"host":transport.host,"mode":"auto"});
                 }
                 let fallback_port = if !line.access.fallback.is_empty() {
                     let port = backend_port(&mut reserved, &legacy_ranges, node)?;
@@ -886,6 +1081,56 @@ mod tests {
         });
         d
     }
+    #[test]
+    fn publish_overrides_change_delivery_but_preserve_internal_chain_and_legacy_json() -> Result<()> {
+        use crate::access::{internal_endpoint, mihomo_node, public_endpoint};
+        let mut d = fixture();
+        d.lines[0].hops.truncate(1);
+        let legacy = serde_json::to_value(&d.lines[0])?;
+        assert!(legacy["access"].get("publish_host").is_none());
+        assert!(legacy["access"].get("publish_port").is_none());
+        let applied: Line = serde_json::from_value(legacy.clone())?;
+        assert_eq!(d.lines[0], applied);
+        assert_eq!(serde_json::to_value(&applied)?, legacy);
+
+        let mut client = applied.clone();
+        client.id = "entry".into();
+        client.hops[0].node_id = "b".into();
+        client.chain = vec![format!("line:{}", applied.id)];
+        d.lines.push(client);
+        let before = compile(&d)?;
+        let line = &mut d.lines[0];
+        assert_eq!(internal_endpoint(line, &d.nodes[0]), ("a.example.com".into(), 24443));
+        line.access.host = "origin.example".into();
+        line.access.publish_port = Some(8443);
+        assert_eq!(public_endpoint(line, &d.nodes[0]), ("origin.example".into(), 8443));
+        line.access.publish_host = "2001:db8::10".into();
+        line.access.publish_port = None;
+        assert_eq!(public_endpoint(line, &d.nodes[0]), ("2001:db8::10".into(), 24443));
+        line.access.publish_port = Some(8443);
+        line.access.transport.network = "xhttp".into();
+        line.access.transport.host = "transport.example".into();
+        let line = &d.lines[0];
+        let public = mihomo_node(line, &d)?;
+        assert_eq!(public["server"], "2001:db8::10");
+        assert_eq!(public["port"], 8443);
+        assert_eq!(public["servername"], d.nodes[0].reality.server_name);
+        assert_eq!(public["xhttp-opts"]["host"], "transport.example");
+        let url = Url::parse(&share(line, &d)?)?;
+        assert_eq!(url.host_str(), Some("[2001:db8::10]"));
+        assert_eq!(url.port(), Some(8443));
+        let cfg = compile(&d)?;
+        let out = cfg["b"]["outbounds"].as_array().unwrap().iter().find(|o| o["tag"] == "line-entry-out").unwrap();
+        let peer = &out["settings"]["vnext"][0];
+        assert_eq!(peer["address"], "origin.example");
+        assert_eq!(peer["port"], 24443);
+        d.lines[0] = applied;
+        d.lines[0].access.publish_host = "cdn.example".into();
+        d.lines[0].access.publish_port = Some(8443);
+        assert_eq!(compile(&d)?, before);
+        Ok(())
+    }
+
     #[test]
     fn reality_empty_node_requires_an_explicit_line_target() {
         let mut d = fixture();
@@ -1238,6 +1483,142 @@ mod tests {
         );
     }
     #[test]
+    fn tls_websocket_roundtrips_through_shared_ingress_exports_and_chain() -> Result<()> {
+        for (protocol, name) in [(Protocol::Vless, "vless"), (Protocol::Trojan, "trojan"), (Protocol::Vmess, "vmess")] {
+            let mut d = fixture();
+            let line = &mut d.lines[0];
+            line.hops.truncate(1);
+            line.hops[0].port = 443;
+            line.access.protocol = protocol;
+            line.access.shared_port = true;
+            line.access.password = "password".into();
+            line.access.tls = Tls { mode:"auto".into(), domain:"origin.example".into(), ..Default::default() };
+            line.access.publish_host = "cdn.example".into();
+            line.access.publish_port = Some(8443);
+            line.access.transport = Transport { network:"ws".into(), path:"/proxy/流".into(), ..Default::default() };
+            let mut chained = line.clone();
+            chained.id = "via-ws".into();
+            chained.hops[0].node_id = "b".into();
+            chained.access = Access::default();
+            chained.chain = vec![format!("line:{}", line.id)];
+            d.lines.push(chained);
+            for host in ["", "edge.example"] {
+                d.lines[0].access.transport.host = host.into();
+                let line = &d.lines[0];
+                let cfg = compile(&d)?;
+                let spec = &cfg["a"]["_chain"][0];
+                assert_eq!(cfg["a"]["_ingress"], json!([{"sni":"origin.example","port":spec["port"]}]));
+                assert_eq!((spec["listen"].as_str(), spec["proxy_protocol"].as_bool()), (Some("127.0.0.1"), Some(true)));
+                let ws = json!({"path":"/proxy/流","host":host});
+                for (suffix, backend) in [("in", "backend"), ("probe-in", "probe_backend")] {
+                    let tag = format!("line-{}-{suffix}", line.id);
+                    let inbound = cfg["a"]["inbounds"].as_array().unwrap().iter().find(|i| i["tag"] == tag).unwrap();
+                    assert_eq!(inbound["port"], spec[backend]);
+                    assert_eq!(inbound["protocol"], name);
+                    assert_eq!(inbound["streamSettings"]["network"], "ws");
+                    assert_eq!(inbound["streamSettings"]["wsSettings"], ws);
+                    assert_eq!(inbound["streamSettings"]["security"], if name == "vless" { "tls" } else { "none" });
+                    assert!(inbound["settings"]["clients"][0].get("flow").is_none());
+                }
+                let via = cfg["b"]["outbounds"].as_array().unwrap().iter().find(|o| o["tag"] == "line-via-ws-out").unwrap();
+                assert_eq!(via["protocol"], name);
+                let server_key = if name == "trojan" { "servers" } else { "vnext" };
+                assert_eq!(via["settings"][server_key][0]["address"], "origin.example");
+                assert_eq!(via["settings"][server_key][0]["port"], 443);
+                assert_eq!(via["streamSettings"]["wsSettings"], ws);
+                let link = share(line, &d)?;
+                if name != "vmess" {
+                    let url = Url::parse(&link)?;
+                    let query: BTreeMap<_, _> = url.query_pairs().into_owned().collect();
+                    assert_eq!(query["type"], "ws");
+                    assert!(!query.contains_key("flow") && !query.contains_key("mode"));
+                    assert_eq!(query.get("host").map(String::as_str), (!host.is_empty()).then_some(host));
+                }
+                let outbound = external_outbound(&link, "probe")?;
+                assert_eq!(outbound["protocol"], name);
+                assert_eq!(outbound["settings"][server_key][0]["address"], "cdn.example");
+                assert_eq!(outbound["settings"][server_key][0]["port"], 8443);
+                assert_eq!(outbound["streamSettings"]["wsSettings"], ws);
+                assert_eq!(outbound["streamSettings"]["tlsSettings"]["serverName"], "origin.example");
+                let node = crate::access::mihomo_node(line, &d)?;
+                assert_eq!(node["network"], "ws");
+                assert_eq!(node["ws-opts"]["path"], "/proxy/流");
+                assert_eq!(node["ws-opts"]["headers"]["Host"].as_str(), (!host.is_empty()).then_some(host));
+                assert_eq!(crate::external::mihomo(&link, "probe")?["ws-opts"], node["ws-opts"]);
+                let (_, _, body) = crate::access::SubscriptionFormat::Singbox.render(&[line], &d)?;
+                let converted: Value = serde_json::from_str(&body)?;
+                let out = &converted["outbounds"][0];
+                assert_eq!(out["transport"]["type"], "ws");
+                assert_eq!(out["transport"]["path"], "/proxy/流");
+                assert_eq!(out["transport"].get("headers"), node["ws-opts"].get("headers"));
+                assert_eq!(out["tls"]["server_name"], "origin.example");
+            }
+            d.lines[0].access.transport = Transport::default();
+            assert_eq!(compile(&d)?["a"]["_ingress"][0]["sni"], "origin.example");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn ws_validation_requires_supported_tls_and_shares_xhttp_path_rules() -> Result<()> {
+        let mut doc = fixture();
+        let line = &mut doc.lines[0];
+        line.hops.truncate(1);
+        line.access.transport.network = "ws".into();
+        for protocol in [Protocol::Vless, Protocol::Vmess, Protocol::Trojan] {
+            line.access.protocol = protocol;
+            line.access.tls.mode = "off".into();
+            assert!(crate::access::validate_line(line).unwrap_err().to_string().contains("WebSocket"));
+        }
+        line.access.tls = Tls { mode:"auto".into(), domain:"origin.example".into(), ..Default::default() };
+        for protocol in [Protocol::Http, Protocol::Socks, Protocol::Shadowsocks, Protocol::Tuic, Protocol::Hysteria2] {
+            line.access.protocol = protocol;
+            assert!(crate::access::validate_line(line).unwrap_err().to_string().contains("WebSocket"));
+        }
+        line.access.protocol = Protocol::Vless;
+        for network in ["xhttp", "ws"] {
+            line.access.transport.network = network.into();
+            for bad in ["", "no-slash", "/p?q", "/p#f", "/p\n", &format!("/{}", "a".repeat(256))] {
+                line.access.transport.path = bad.into();
+                assert!(crate::access::validate_line(line).is_err(), "{network}: {bad:?}");
+            }
+            line.access.transport.path = format!("/{}", "a".repeat(255));
+            line.access.transport.host = "example.com:80".into();
+            assert!(crate::access::validate_line(line).is_err());
+            line.access.transport.host.clear();
+            crate::access::validate_line(line)?;
+        }
+        line.access.fallback = "builtin".into();
+        assert!(crate::access::validate_line(line).unwrap_err().to_string().contains("回落"));
+        line.access.fallback.clear();
+        line.access.shared_port = true;
+        assert!(crate::access::validate_line(line).unwrap_err().to_string().contains("443"));
+        line.hops[0].port = 443;
+        line.access.protocol = Protocol::Vmess;
+        line.access.transport = Transport::default();
+        line.access.tls.mode = "off".into();
+        assert!(crate::access::validate_line(line).unwrap_err().to_string().contains("443"));
+        line.access.tls = Tls {mode:"manual".into(),domain:"127.0.0.1".into(),..Default::default()};
+        assert!(compile(&doc).unwrap_err().to_string().contains("SNI"));
+        Ok(())
+    }
+
+    #[test]
+    fn shared_ingress_sni_change_requires_runtime_apply() -> Result<()> {
+        let mut doc = fixture();
+        doc.lines[0].hops[0].port = 443;
+        doc.lines[0].access.shared_port = true;
+        let config = compile(&doc)?.remove("a").unwrap();
+        let mut next = config.clone();
+        next["_chain"][0]["limits"]["quota_reset_at"] = json!(123);
+        assert!(crate::gateway::same_core_config(&config, &next));
+        next["_ingress"][0]["sni"] = json!("new.example");
+        assert!(crate::gateway::same_listeners(&crate::gateway::specs(&config)?, &crate::gateway::specs(&next)?));
+        assert!(!crate::gateway::same_core_config(&config, &next));
+        Ok(())
+    }
+
+    #[test]
     fn shared_443_keeps_unique_sni_and_loopback_backends() {
         let mut d = fixture();
         d.lines[0].hops.truncate(1);
@@ -1500,5 +1881,53 @@ mod tests {
         ] {
             assert!(target(s).is_err(), "{s}");
         }
+    }
+
+    #[test]
+    fn exit_group_compiles_failover_validates_pools_udp_and_mihomo_kernel() -> Result<()> {
+        let mut doc = fixture();
+        doc.externals = vec![
+            External { id: "primary".into(), name: "JP-Primary".into(), url: "trojan://secret1@jp1.example:443?sni=jp1.example".into() },
+            External { id: "backup".into(), name: "JP-Backup".into(), url: "trojan://secret2@jp2.example:443?sni=jp2.example".into() },
+            External { id: "tcp-only".into(), name: "HTTP-Exit".into(), url: "https://u:p@web.example:443".into() },
+        ];
+        doc.exit_groups.push(ExitGroup {
+            id: "ha".into(),
+            name: "日本主备".into(),
+            strategy: ExitStrategy::Failover,
+            external_ids: vec!["primary".into(), "backup".into()],
+            check_url: default_exit_check_url(),
+            interval_secs: 120,
+        });
+        doc.lines[0].chain = vec!["exit_group:ha".into()];
+        assert!(udp_supported(&doc.lines[0], &doc)?);
+        assert_eq!(crate::resources::multiplier(&doc, &doc.lines[0])?, 4);
+        let compiled = compile(&doc)?;
+        let mihomo = &compiled["c"]["_mihomo"];
+        assert_eq!(mihomo["proxy-groups"][0]["type"], "fallback");
+        assert_eq!(mihomo["proxy-groups"][0]["proxies"].as_array().unwrap().len(), 2);
+        if std::path::Path::new("/usr/local/bin/mihomo").is_file() {
+            let dir = tempfile::tempdir()?;
+            let cfg = dir.path().join("mihomo.json");
+            std::fs::write(&cfg, serde_json::to_vec(mihomo)?)?;
+            let out = std::process::Command::new("/usr/local/bin/mihomo")
+                .args(["-d", dir.path().to_str().unwrap(), "-t", "-f", cfg.to_str().unwrap()])
+                .output()?;
+            assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        }
+
+        doc.lines[0].chain = vec!["exit_group:ha".into(), "external:primary".into()];
+        assert!(compile(&doc).is_err());
+        doc.lines[0].chain = vec!["exit_group:ha".into()];
+
+        doc.exit_groups[0].external_ids.push("tcp-only".into());
+        assert!(!udp_supported(&doc.lines[0], &doc)?);
+
+        doc.resources.resources.push(serde_json::from_value(json!({
+            "id": "pool-a", "name": "Pool A", "members": ["external:primary"],
+            "reset_day": 1, "reset_hour": 0, "timezone": "UTC"
+        }))?);
+        assert!(compile(&doc).unwrap_err().to_string().contains("相同的资源额度池"));
+        Ok(())
     }
 }

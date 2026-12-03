@@ -106,6 +106,7 @@ export function useFleet(state: PanelState) {
     remote: Remote;
     state: PanelState;
     line?: Line;
+    cloneFrom?: Line;
   }>();
   const [release, setRelease] = useState<{
       version: string;
@@ -429,11 +430,16 @@ export function useFleet(state: PanelState) {
     );
   }
 
-  async function openLine(r: Remote, line?: Line) {
+  async function openLine(r: Remote, line?: Line, clone = false) {
     const state = await freshState(r);
     const current = line && state.lines.find((l) => l.id === line.id);
     if (line && !current) throw new Error("该代理已不存在，请刷新列表。");
-    setEditor({ remote: r, state, line: current });
+    setEditor({
+      remote: r,
+      state,
+      line: clone ? undefined : current,
+      cloneFrom: clone ? current : undefined,
+    });
     setDetail(undefined);
   }
 

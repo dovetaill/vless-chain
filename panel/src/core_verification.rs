@@ -131,10 +131,14 @@ fn applied(node: &Value, doc: &Document) -> bool {
 
 // None means the panel cannot exercise this link from its own client IP or probe URL.
 fn probe_udp(doc: &Document, line: &Line, node: &Value, url: &url::Url) -> Result<Option<bool>> {
+    if chain_panel::rental::status(doc, line, now()) == "awaiting_first_use" {
+        return Ok(None);
+    }
     if let Some(policy) = doc.access_policies.get(&line.id) {
+        let traffic = &node["report"]["traffic"][&line.id];
         if let Some(limit) = policy.max_client_ips
-            && node["report"]["traffic"][&line.id]["client_ip_count"].as_u64()
-                .is_some_and(|count| count >= limit as u64)
+            && traffic["client_ip_count"].as_u64().is_some_and(|count|
+                count.saturating_sub(traffic["exempt_client_ip_count"].as_u64().unwrap_or(0)) >= limit as u64)
         {
             return Ok(None);
         }
@@ -220,7 +224,7 @@ async fn evaluate(binary: &std::path::Path, remote: bool, task: &Value, baseline
         "目标内核、新心跳和配置已核对，{http_count} 条升级前的入口通过 HTTP 传输，{udp_count} 条通过 UDP DNS 应答"
     );
     if http_count < doc.lines.len() {
-        scope.push_str("；受访问白名单或在线 IP 上限保护的线路需原客户端人工核对");
+        scope.push_str("；受访问白名单、在线 IP 上限或待首连激活保护的线路需原客户端人工核对");
     }
     if has_legacy {
         scope.push_str("；原生配置仍需使用其原客户端人工确认");
@@ -486,6 +490,10 @@ mod tests {
         let target = url::Url::parse("https://sub.allowed.test")?;
         let mut node = state["nodes"][0].clone();
         assert_eq!(probe_udp(&doc, &doc.lines[1], &node, &target)?, Some(false));
+        assert_eq!(probe_udp(&doc, &doc.lines[0], &node, &target)?, None);
+        node["report"]["traffic"]["limited"]["exempt_client_ip_count"] = json!(1);
+        assert_eq!(probe_udp(&doc, &doc.lines[0], &node, &target)?, Some(true));
+        node["report"]["traffic"]["limited"]["exempt_client_ip_count"] = json!(0);
         node["report"]["traffic"]["limited"]["client_ip_count"] = json!(1);
         assert_eq!(probe_udp(&doc, &doc.lines[0], &node, &target)?, Some(true));
         let mut doc = doc;

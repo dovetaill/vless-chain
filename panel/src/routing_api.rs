@@ -376,8 +376,12 @@ fn public_base(configured: Option<&str>, request: &Request) -> Option<String> {
         })
 }
 
+pub(super) fn request_base(request: &Request) -> Option<String> {
+    public_base(std::env::var_os("CHAIN_PUBLIC_URL").as_deref().and_then(std::ffi::OsStr::to_str), request)
+}
+
 pub(super) fn provider_base(request: &Request, token_hash: &str) -> Option<String> {
-    public_base(std::env::var("CHAIN_PUBLIC_URL").ok().as_deref(), request)
+    request_base(request)
         .map(|base| format!("{base}/ruleset/{}", derived_token(token_hash)))
 }
 

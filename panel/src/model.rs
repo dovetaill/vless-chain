@@ -104,6 +104,34 @@ pub struct External {
     pub url: String,
 }
 
+#[derive(Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq, Debug)]
+#[serde(rename_all = "snake_case")]
+pub enum ExitStrategy {
+    #[default]
+    Failover,
+    UrlTest,
+}
+
+pub fn default_exit_check_url() -> String {
+    "https://cp.cloudflare.com/generate_204".into()
+}
+pub fn default_exit_interval() -> u32 {
+    180
+}
+
+#[derive(Clone, Serialize, Deserialize, PartialEq, Eq, Debug)]
+pub struct ExitGroup {
+    pub id: String,
+    pub name: String,
+    #[serde(default)]
+    pub strategy: ExitStrategy,
+    pub external_ids: Vec<String>,
+    #[serde(default = "default_exit_check_url")]
+    pub check_url: String,
+    #[serde(default = "default_exit_interval")]
+    pub interval_secs: u32,
+}
+
 #[derive(Clone, Default, Serialize, Deserialize, PartialEq, Debug)]
 #[serde(rename_all = "snake_case")]
 pub enum Kind {
@@ -131,10 +159,14 @@ pub struct Tls {
     pub mode: String,
     #[serde(default)]
     pub domain: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub cert_domain: String,
     #[serde(default)]
     pub cert: String,
     #[serde(default)]
     pub key: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub challenge: String,
 }
 
 #[derive(Clone, Default, Serialize, Deserialize, PartialEq, Debug)]
@@ -149,6 +181,10 @@ pub struct Access {
     pub fallback: String,
     #[serde(default)]
     pub host: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub publish_host: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub publish_port: Option<u16>,
     #[serde(default)]
     pub protocol: Protocol,
     #[serde(default)]
@@ -215,6 +251,15 @@ pub struct RealityFallbackLimit {
     pub burst_bytes_per_sec: u64,
 }
 impl Access {
+    pub fn tls_websocket_capable(&self) -> bool {
+        matches!(self.protocol, Protocol::Vless | Protocol::Trojan | Protocol::Vmess)
+            && matches!(self.tls.mode.as_str(), "auto" | "manual")
+    }
+
+    pub fn shared_port_capable(&self) -> bool {
+        self.protocol == Protocol::Vless || self.tls_websocket_capable()
+    }
+
     pub fn reality_credentials<'a>(&'a self, node: &'a Node) -> (&'a str, &'a str, &'a str) {
         match self.reality.as_ref().and_then(|r| r.credentials.as_ref()) {
             Some(keys) => (&keys.private_key, &keys.public_key, &keys.short_id),
@@ -242,6 +287,22 @@ impl Access {
     }
 }
 
+#[derive(Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq, Debug)]
+#[serde(rename_all = "snake_case")]
+pub enum QuotaCycle {
+    #[default]
+    Monthly,
+    OneTime,
+}
+
+impl QuotaCycle {
+    fn is_monthly(&self) -> bool { *self == Self::Monthly }
+}
+
+fn is_zero_u64(value: &u64) -> bool { *value == 0 }
+fn is_zero_u32(value: &u32) -> bool { *value == 0 }
+fn is_zero(value: &usize) -> bool { *value == 0 }
+
 #[derive(Clone, Default, Serialize, Deserialize, PartialEq, Debug)]
 pub struct Limits {
     #[serde(default)]
@@ -250,11 +311,40 @@ pub struct Limits {
     pub download_mbps: Option<f64>,
     #[serde(default)]
     pub monthly_gib: Option<f64>,
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub quota_reset_at: u64,
+    #[serde(default, skip_serializing_if = "QuotaCycle::is_monthly")]
+    pub quota_cycle: QuotaCycle,
+}
+
+// Older forms omit the cycle on rate edits. Only an explicit choice switches it.
+#[derive(Deserialize)]
+pub struct LimitsInput {
+    quota_cycle: Option<QuotaCycle>,
+    #[serde(flatten)]
+    values: Limits,
+}
+
+impl LimitsInput {
+    pub fn apply_to(&self, previous: &Limits) -> Limits {
+        let mut next = self.values.clone();
+        next.quota_cycle = self.quota_cycle.unwrap_or(previous.quota_cycle);
+        if next.quota_reset_at == 0 {
+            if next.quota_cycle == previous.quota_cycle {
+                next.quota_reset_at = previous.quota_reset_at;
+            } else if next.quota_cycle == QuotaCycle::OneTime {
+                next.quota_reset_at = now().max(previous.quota_reset_at.saturating_add(1));
+            }
+        }
+        next
+    }
 }
 
 #[derive(Clone, Default, Serialize, Deserialize, PartialEq, Eq, Debug)]
 pub struct ClientIp {
     pub ip: String,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub exempt: bool,
     pub last_seen: u64,
     #[serde(default)]
     pub connections: u64,
@@ -281,6 +371,14 @@ pub struct Traffic {
     pub client_ips: Vec<ClientIp>,
     #[serde(default)]
     pub client_ip_count: usize,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub exempt_client_ip_count: usize,
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub last_active_at: u64,
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub activated_nonce: u64,
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub activated_at: u64,
     pub sampled_at: u64,
     pub blocked: bool,
     #[serde(default)]
@@ -529,6 +627,8 @@ pub struct Job {
     pub lines: Vec<Line>,
     pub nodes: Vec<Node>,
     pub externals: Vec<External>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub exit_groups: Vec<ExitGroup>,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -552,10 +652,39 @@ pub struct LegacyConfig {
     pub enabled: bool,
 }
 
+#[derive(Clone, Copy, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord, Debug)]
+pub enum AutomationScope {
+    #[serde(rename = "state:read")]
+    StateRead,
+    #[serde(rename = "lines:write")]
+    LinesWrite,
+    #[serde(rename = "subscriptions:write")]
+    SubscriptionsWrite,
+    #[serde(rename = "rentals:write")]
+    RentalsWrite,
+}
+
+#[derive(Clone, Serialize, Deserialize, PartialEq, Eq, Debug)]
+pub struct AutomationToken {
+    pub id: String,
+    pub name: String,
+    pub token_hash: String,
+    pub scopes: Vec<AutomationScope>,
+    #[serde(default)]
+    pub expires_at: u64,
+    pub created_at: u64,
+    #[serde(default)]
+    pub revoked_at: u64,
+    #[serde(default)]
+    pub last_used_at: u64,
+}
+
 #[derive(Clone, Default, Serialize, Deserialize)]
 pub struct Document {
     #[serde(default)]
     pub operator_members: Vec<OperatorMember>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub automation_tokens: Vec<AutomationToken>,
     #[serde(default)]
     pub operator_audit: Vec<OperatorAudit>,
     #[serde(default)]
@@ -594,6 +723,10 @@ pub struct Document {
     pub renewal_contact: String,
     pub nodes: Vec<Node>,
     pub externals: Vec<External>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub exit_groups: Vec<ExitGroup>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub applied_exit_groups: Vec<ExitGroup>,
     #[serde(default, deserialize_with = "deserialize_lines")]
     pub lines: Vec<Line>,
     #[serde(default, deserialize_with = "deserialize_lines")]
@@ -645,20 +778,67 @@ pub struct Rental {
     pub expires_at: u64,
     pub paid_months: u32,
     pub query_token_hash: String,
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub pending_days: u32,
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub pending_months: u32,
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub activation_nonce: u64,
 }
 impl Rental {
     pub fn policy(&self) -> LeasePolicy {
         LeasePolicy {
             cycle_anchor: self.started_at,
             expires_at: self.expires_at,
+            pending_days: self.pending_days,
+            pending_months: self.pending_months,
+            activation_nonce: self.activation_nonce,
         }
+    }
+    pub fn awaiting_first_use(&self) -> bool {
+        self.started_at == 0 && self.activation_nonce > 0 && (self.pending_days > 0 || self.pending_months > 0)
     }
 }
 
-#[derive(Clone, Serialize, Deserialize, Debug, PartialEq)]
+#[derive(Clone, Default, Serialize, Deserialize, Debug, PartialEq)]
 pub struct LeasePolicy {
     pub cycle_anchor: u64,
     pub expires_at: u64,
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub pending_days: u32,
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub pending_months: u32,
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub activation_nonce: u64,
+}
+impl LeasePolicy {
+    pub fn awaiting_first_use(&self) -> bool {
+        self.cycle_anchor == 0 && self.activation_nonce > 0 && (self.pending_days > 0 || self.pending_months > 0)
+    }
+    pub fn try_resolved(&self, activated_nonce: u64, activated_at: u64) -> anyhow::Result<Self> {
+        if self.awaiting_first_use() && activated_nonce == self.activation_nonce && activated_at > 0 {
+            let expires_at = if self.pending_days > 0 {
+                activated_at
+                    .checked_add(u64::from(self.pending_days).saturating_mul(86400))
+                    .ok_or_else(|| anyhow::anyhow!("激活租期超出有效日期范围"))?
+            } else {
+                crate::rental::add_months(activated_at, self.pending_months)?
+            };
+            Ok(Self {
+                cycle_anchor: activated_at,
+                expires_at,
+                pending_days: 0,
+                pending_months: 0,
+                activation_nonce: self.activation_nonce,
+            })
+        } else {
+            Ok(self.clone())
+        }
+    }
+    pub fn resolved(&self, activated_nonce: u64, activated_at: u64) -> Self {
+        self.try_resolved(activated_nonce, activated_at)
+            .unwrap_or_else(|_| self.clone())
+    }
 }
 
 #[derive(Clone, Serialize, Deserialize, Debug)]
@@ -689,7 +869,11 @@ pub struct RentalOrderItem {
     pub amount_fen: u64,
     pub started_at: u64,
     pub expires_at: u64,
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub activation_nonce: u64,
 }
+
+fn is_false_bool(value: &bool) -> bool { !*value }
 
 #[derive(Clone, Serialize, Deserialize, Debug)]
 pub struct RentalOrder {
@@ -700,6 +884,10 @@ pub struct RentalOrder {
     pub confirmed_at: u64,
     pub cancelled_at: u64,
     pub term: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub custom_days: Option<u32>,
+    #[serde(default, skip_serializing_if = "is_false_bool")]
+    pub activate_on_first_use: bool,
     pub amounts: BTreeMap<String, u64>,
     pub note: String,
     pub items: Vec<RentalOrderItem>,
@@ -733,6 +921,7 @@ impl Document {
             nodes: self.applied_nodes.clone(),
             lines: self.applied_lines.clone(),
             externals: self.applied_externals.clone(),
+            exit_groups: self.applied_exit_groups.clone(),
             legacy_configs: self.applied_legacy_configs.clone(),
             resources: crate::resources::State {
                 resources: self.resources.resources.clone(),

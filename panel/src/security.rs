@@ -65,6 +65,67 @@ impl Role {
     }
 }
 
+#[derive(Clone, Debug)]
+pub struct AutomationScopes(pub Vec<crate::model::AutomationScope>);
+
+impl crate::model::AutomationToken {
+    pub fn active(&self, at: u64) -> bool {
+        self.revoked_at == 0 && (self.expires_at == 0 || self.expires_at > at)
+    }
+
+    pub fn actor(&self) -> Actor {
+        use crate::model::AutomationScope::*;
+        let role = if self.scopes.contains(&LinesWrite) {
+            Role::Admin
+        } else if self.scopes.contains(&RentalsWrite) {
+            Role::Finance
+        } else {
+            Role::Ops
+        };
+        Actor {
+            id: format!("token:{}", self.id),
+            name: format!("API 令牌 · {}", self.name),
+            role,
+        }
+    }
+
+    pub fn allows(&self, method: &str, path: &str, at: u64) -> bool {
+        use crate::model::AutomationScope::*;
+        if !self.active(at) || path.contains('%') || path.contains("..") {
+            return false;
+        }
+        let has = |scope: crate::model::AutomationScope| self.scopes.contains(&scope);
+        let parts: Vec<_> = path.strip_prefix('/').unwrap_or(path).split('/').collect();
+        match (method, parts.as_slice()) {
+            ("GET", ["api", "state"]) => has(StateRead),
+            ("POST", ["api", "lines" | "preview" | "publish"])
+            | ("POST", ["api", "lines", "clone" | "batch" | "operate"])
+            | ("GET" | "POST", ["api", "externals"])
+            | ("POST", ["api", "externals", "batch"])
+            | ("POST", ["api", "exit-groups"]) => has(LinesWrite),
+            ("GET", ["api", "lines" | "externals", id, "export"])
+            | ("POST", ["api", "lines", id, "probe"])
+            | ("DELETE", ["api", "lines", id])
+            | ("POST" | "DELETE", ["api", "externals" | "exit-groups", id])
+            | ("GET" | "POST", ["api", "access", id])
+            | ("POST", ["api", "access", id, "reset"]) => has(LinesWrite) && !id.is_empty(),
+            ("POST", ["api", "subscriptions"])
+            | ("GET", ["api", "routing", "profiles"]) => has(SubscriptionsWrite),
+            ("PUT" | "DELETE", ["api", "subscriptions", id])
+            | ("POST", ["api", "subscriptions", id, "reset"]) => has(SubscriptionsWrite) && !id.is_empty(),
+            ("GET" | "POST", ["api", "customer-plans"])
+            | ("POST", ["api", "customers"])
+            | ("POST", ["api", "rentals", "renew" | "contact" | "orders" | "adjustments"]) => has(RentalsWrite),
+            ("GET", ["api", "rentals", "orders" | "adjustments", "by-request", id]) => has(RentalsWrite) && !id.is_empty(),
+            ("DELETE", ["api", "customers" | "customer-plans", id])
+            | ("POST", ["api", "rentals", id]
+                | ["api", "rentals", id, "query-link"]
+                | ["api", "rentals", "orders", id, "confirm" | "cancel"]) => has(RentalsWrite) && !id.is_empty(),
+            _ => false,
+        }
+    }
+}
+
 fn fields(value: &serde_json::Value, names: &[&str]) -> serde_json::Value {
     serde_json::Value::Object(names.iter().filter_map(|key| value.get(*key).map(|v| ((*key).into(), v.clone()))).collect())
 }
@@ -72,6 +133,7 @@ fn fields(value: &serde_json::Value, names: &[&str]) -> serde_json::Value {
 fn redact_client_ips(traffic: &mut serde_json::Value) {
     if let Some(row) = traffic.as_object_mut() {
         row.remove("client_ips");
+        row.remove("exempt_client_ip_count");
     }
 }
 
@@ -117,7 +179,7 @@ pub fn state_for(value: serde_json::Value, actor: &Actor) -> serde_json::Value {
         l["access"] = json!(crate::model::Access::default());
         l["access"]["protocol"] = line["access"]["protocol"].clone();
         l["share"] = Value::Null; l["chain"] = json!([]);
-        l["rental"] = if actor.role == Role::Finance { fields(&line["rental"], &["customer_id", "prices", "started_at", "expires_at", "next_reset_at", "query_link_exists", "permanent"]) } else { Value::Null };
+        l["rental"] = if actor.role == Role::Finance { fields(&line["rental"], &["customer_id", "prices", "started_at", "expires_at", "next_reset_at", "query_link_exists", "permanent", "awaiting_first_use", "pending_days", "pending_months"]) } else { Value::Null };
         if line["rental"].is_null() { l["rental"] = Value::Null; }
         if actor.role == Role::Finance {
             l["customer_plan_id"] = line["customer_plan_id"].clone();
@@ -125,7 +187,7 @@ pub fn state_for(value: serde_json::Value, actor: &Actor) -> serde_json::Value {
         }
         l
     }).collect::<Vec<_>>());
-    for key in ["externals", "legacy_configs", "pending_imports", "subscriptions", "resources"] { out[key] = json!([]); }
+    for key in ["externals", "exit_groups", "legacy_configs", "pending_imports", "subscriptions", "resources"] { out[key] = json!([]); }
     out["alerts"] = if actor.role == Role::Ops {
         json!(value["alerts"].as_array().into_iter().flatten().map(|a| {
             let mut item = fields(a, &["id", "level"]);
@@ -165,6 +227,44 @@ pub fn state_for(value: serde_json::Value, actor: &Actor) -> serde_json::Value {
         out[key] = if actor.role == Role::Finance { value.get(key).cloned().unwrap_or(json!([])) } else { json!([]) };
     }
     out["renewal_contact"] = if actor.role == Role::Finance { value["renewal_contact"].clone() } else { json!("") };
+    out
+}
+
+pub fn state_for_automation(
+    value: serde_json::Value,
+    actor: &Actor,
+    scopes: &[crate::model::AutomationScope],
+) -> serde_json::Value {
+    use crate::model::AutomationScope::*;
+    use serde_json::{Value, json};
+    let has = |s: crate::model::AutomationScope| scopes.contains(&s);
+    let base_actor = Actor {
+        id: actor.id.clone(),
+        name: actor.name.clone(),
+        role: if has(RentalsWrite) { Role::Finance } else { Role::Ops },
+    };
+    let mut out = state_for(value.clone(), &base_actor);
+    out["viewer"] = json!(actor);
+    if has(LinesWrite) {
+        out["lines"] = json!(value["lines"].as_array().into_iter().flatten().map(|line| {
+            let mut l = line.clone();
+            l["access"]["tls"]["key"] = json!("");
+            if l["access"]["reality"]["credentials"].is_object() {
+                l["access"]["reality"]["credentials"]["private_key"] = json!("");
+            }
+            if !has(RentalsWrite) {
+                l["rental"] = Value::Null;
+            }
+            l
+        }).collect::<Vec<_>>());
+        out["externals"] = value["externals"].clone();
+        if let Some(groups) = value.get("exit_groups") {
+            out["exit_groups"] = groups.clone();
+        }
+    }
+    if has(SubscriptionsWrite) {
+        out["subscriptions"] = value["subscriptions"].clone();
+    }
     out
 }
 
@@ -268,6 +368,7 @@ impl Challenge {
 pub struct AuthState {
     pub challenges: Mutex<HashMap<String, Challenge>>,
     pub enroll: Mutex<HashMap<String, (String, u64)>>,
+    pub login_notices: Mutex<Vec<(Option<String>, String, u64)>>,
     failures: Mutex<HashMap<String, Vec<u64>>>,
     reauth_failures: Mutex<HashMap<String, Vec<u64>>>,
 }
@@ -395,7 +496,7 @@ mod tests {
     #[test]
     fn client_addresses_are_only_visible_to_admin_and_ops() {
         use serde_json::json;
-        let traffic = json!({"connections":4,"client_ip_count":1,"client_ips":[{"ip":"203.0.113.78","connections":4,"last_seen":10}]});
+        let traffic = json!({"connections":4,"client_ip_count":1,"exempt_client_ip_count":1,"client_ips":[{"ip":"203.0.113.78","connections":4,"last_seen":10,"exempt":true}]});
         let raw = json!({"nodes":[{"report":{"traffic":{"line":traffic}}}],"lines":[{"traffic":traffic}]});
         for role in [Role::Admin, Role::Ops, Role::Finance, Role::Viewer] {
             let view = state_for(raw.clone(), &Actor { role, ..Actor::admin() });
@@ -403,6 +504,7 @@ mod tests {
                 assert_eq!(row["connections"], 4);
                 assert_eq!(row["client_ip_count"], 1);
                 assert_eq!(row.get("client_ips").is_some(), matches!(role, Role::Admin | Role::Ops));
+                assert_eq!(row.get("exempt_client_ip_count").is_some(), matches!(role, Role::Admin | Role::Ops));
             }
             assert_eq!(view.to_string().contains("203.0.113.78"), matches!(role, Role::Admin | Role::Ops));
         }

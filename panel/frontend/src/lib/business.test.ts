@@ -57,6 +57,10 @@ test("金额、租期与代理检索", () => {
   const ipv6 = { ...line, access: { ...line.access, host: "2001:db8::1" } };
   assert.equal(matchesLine(ipv6, state, "[2001:db8::1]:443"), true);
   assert.equal(matchesLine(ipv6, state, "[2001:db8::1]:8443"), false);
+  const published = { ...line, hops: [{ ...line.hops[0], port: 21457 }], access: { ...line.access, publish_host: "2001:db8::10", publish_port: 8443 } };
+  assert.equal(lineEndpoint(published, state.nodes), "[2001:db8::10]:8443");
+  assert.equal(matchesLine(published, state, "[2001:db8::10]:8443 proxy.example 21457"), true);
+  assert.equal(lineEndpoint({ ...published, access: { ...published.access, publish_port: null } }, []), "[2001:db8::10]:21457");
 
   const vmessB64 = Buffer.from(JSON.stringify({ add: "198.51.100.55", port: "8443", id: "secret-vmess-uuid" })).toString("base64url");
   assert.deepEqual(parseExternalSummary(`vmess://${vmessB64}#节点备注`), { protocol: "VMESS", target: "198.51.100.55:8443" });

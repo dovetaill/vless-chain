@@ -507,7 +507,8 @@ pub async fn component(
         etc.join("token"),
         service_path.clone(),
     ];
-    if options.dns_cloudflare.is_some() { paths.push(manager.path(super::https::CLOUDFLARE_FILE)); }
+    let cloudflare_target = etc.join("cloudflare.ini");
+    if options.dns_cloudflare.is_some() { paths.push(cloudflare_target.clone()); }
     let snapshots = paths
         .iter()
         .map(|path| -> Result<_> {
@@ -535,7 +536,7 @@ pub async fn component(
         }
         if let Some(source) = &options.dns_cloudflare {
             let (owner, group) = snapshots.last().and_then(Option::as_ref).map_or((uid, gid), |s| (s.1, s.2));
-            owned_write(&manager.path(super::https::CLOUDFLARE_FILE), &fs::read(source)?, 0o600, owner, group)?;
+            owned_write(&cloudflare_target, &fs::read(source)?, 0o600, owner, group)?;
         }
         fs::create_dir_all(service_path.parent().unwrap())?;
         atomic(

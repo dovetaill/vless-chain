@@ -12,11 +12,13 @@ async fn view(State(app): State<App>) -> Json<Value> {
     let mut channels = m.channels.clone();
     let telegram_set = !channels.telegram_token.is_empty();
     let password_set = !channels.smtp_password.is_empty();
+    let webhook_set = !channels.webhook_url.is_empty();
     channels.telegram_token.clear();
     channels.smtp_password.clear();
+    channels.webhook_url.clear();
     Json(
         json!({"local":m.local,"effective":m.policy(),"override":m.override_policy,
-        "controller":s.doc.fleet.controller_name,"channels":channels,"telegram_set":telegram_set,"password_set":password_set,
+        "controller":s.doc.fleet.controller_name,"channels":channels,"telegram_set":telegram_set,"password_set":password_set,"webhook_set":webhook_set,
         "conditions":m.conditions,"checks":m.checks,"notices":m.notices.iter().rev().take(100).collect::<Vec<_>>()}),
     )
 }
@@ -28,6 +30,8 @@ struct Settings {
     clear_telegram: bool,
     #[serde(default)]
     clear_password: bool,
+    #[serde(default)]
+    clear_webhook: bool,
 }
 async fn save(State(app): State<App>, Json(mut input): Json<Settings>) -> ApiResult<Json<Value>> {
     input.local.validate()?;
@@ -38,7 +42,15 @@ async fn save(State(app): State<App>, Json(mut input): Json<Settings>) -> ApiRes
         if input.channels.smtp_password.is_empty() && !input.clear_password {
             input.channels.smtp_password = d.monitoring.channels.smtp_password.clone();
         }
+        if input.channels.webhook_url.is_empty() && !input.clear_webhook {
+            input.channels.webhook_url = d.monitoring.channels.webhook_url.clone();
+        }
         input.channels.validate()?;
+        if d.monitoring.channels.webhook_url.is_empty() && !input.channels.webhook_url.is_empty() {
+            for notice in &mut d.monitoring.notices {
+                notice.webhook_done = true;
+            }
+        }
         d.monitoring.local = input.local;
         d.monitoring.channels = input.channels;
         Ok(())
@@ -53,7 +65,8 @@ async fn test(State(app): State<App>) -> ApiResult<Json<Value>> {
         );
         ensure!(
             !d.monitoring.channels.telegram_token.is_empty()
-                || !d.monitoring.channels.smtp_host.is_empty(),
+                || !d.monitoring.channels.smtp_host.is_empty()
+                || !d.monitoring.channels.webhook_url.is_empty(),
             "请先配置通知渠道"
         );
         d.monitoring.notice("Chain Panel 测试通知".into(), now());
@@ -196,7 +209,8 @@ fn local_conditions(doc: &mut Document, policy: &Policy) {
     for line in &doc.lines {
         if let (Some(t), Some(limit)) = (
             chain_panel::rental::safe_traffic(
-                doc.rentals.get(&line.id),
+                chain_panel::plans::lease(doc, &line.id),
+                &line.limits,
                 chain_panel::rental::traffic(doc, line),
                 at,
             ),
@@ -277,7 +291,8 @@ async fn notify(app: &App) -> Result<()> {
             .find(|n| {
                 n.retry_at <= now()
                     && ((!n.telegram_done && !channels.telegram_token.is_empty())
-                        || (!n.mail_done && !channels.smtp_host.is_empty()))
+                        || (!n.mail_done && !channels.smtp_host.is_empty())
+                        || (!n.webhook_done && !channels.webhook_url.is_empty()))
             })
             .map(|n| (n.clone(), channels))
     };
@@ -288,6 +303,12 @@ async fn notify(app: &App) -> Result<()> {
     if !notice.telegram_done && !channels.telegram_token.is_empty() {
         match chain_panel::notifications::telegram(&channels, &notice.message).await {
             Ok(()) => notice.telegram_done = true,
+            Err(e) => failures.push(e.to_string()),
+        }
+    }
+    if !notice.webhook_done && !channels.webhook_url.is_empty() {
+        match chain_panel::notifications::webhook(&channels, &notice.message).await {
+            Ok(()) => notice.webhook_done = true,
             Err(e) => failures.push(e.to_string()),
         }
     }
@@ -326,7 +347,12 @@ async fn notify(app: &App) -> Result<()> {
         .iter_mut()
         .find(|n| n.id == notice.id)
     {
-        *existing = notice;
+        existing.telegram_done |= notice.telegram_done;
+        existing.mail_done |= notice.mail_done;
+        existing.webhook_done |= notice.webhook_done;
+        existing.attempts = notice.attempts;
+        existing.retry_at = notice.retry_at;
+        existing.error = notice.error;
     }
     s.save()?;
     Ok(())
@@ -531,6 +557,133 @@ fn due_tasks<T>(mut pending: Vec<(u64, T)>, at: u64, capacity: usize) -> Vec<T> 
     pending.into_iter().take(capacity).map(|(_, task)| task).collect()
 }
 
+fn chain_touches_awaiting_first_use(
+    doc: &Document,
+    line: &Line,
+    at: u64,
+    visited: &mut BTreeSet<String>,
+) -> bool {
+    if !visited.insert(line.id.clone()) {
+        return false;
+    }
+    if chain_panel::rental::status(doc, line, at) == "awaiting_first_use" {
+        return true;
+    }
+    for r in line.proxy_chain() {
+        if let Some(next_id) = r.strip_prefix("line:")
+            && let Some(next_line) = doc.lines.iter().find(|l| l.id == next_id)
+            && chain_touches_awaiting_first_use(doc, next_line, at, visited)
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn telegram_bot_reply(doc: &Document, raw_command: &str) -> String {
+    let token = raw_command.split_whitespace().next().unwrap_or("");
+    let cmd = token.split('@').next().unwrap_or(token);
+    let at = now();
+    match cmd {
+        "/status" => {
+            let online_nodes = doc.nodes.iter().filter(|n| at.saturating_sub(n.seen) < 15).count();
+            let active_lines = doc
+                .lines
+                .iter()
+                .filter(|l| l.enabled && chain_panel::rental::status(doc, l, at) == "active")
+                .count();
+            let alerts = delivery_api::alerts(doc).len();
+            let mut summary = format!(
+                "Chain Panel v{}\n节点在线：{}/{}\n运行线路：{}/{}\n当前告警：{} 项",
+                env!("CARGO_PKG_VERSION"),
+                online_nodes,
+                doc.nodes.len(),
+                active_lines,
+                doc.lines.len(),
+                alerts
+            );
+            if !doc.fleet.remotes.is_empty() {
+                let policy = doc.monitoring.policy();
+                let online_remotes = doc
+                    .fleet
+                    .remotes
+                    .iter()
+                    .filter(|r| r.error.is_empty() && at.saturating_sub(r.seen) < policy.offline)
+                    .count();
+                summary.push_str(&format!(
+                    "\n受管远端 VPS：{}/{}",
+                    online_remotes,
+                    doc.fleet.remotes.len()
+                ));
+            }
+            summary
+        }
+        "/nodes" => {
+            if doc.nodes.is_empty() {
+                return "当前尚未接入任何服务器节点。".into();
+            }
+            let mut rows = vec![format!("服务器节点状态（共 {} 台）：", doc.nodes.len())];
+            for node in doc.nodes.iter().take(20) {
+                let online = at.saturating_sub(node.seen) < 15;
+                let cpu = node.report.system["cpu_percent"]
+                    .as_f64()
+                    .map(|v| format!(" · CPU {v:.0}%"))
+                    .unwrap_or_default();
+                let state_text = if !online {
+                    "离线"
+                } else if !node.report.error.is_empty() {
+                    "运行异常"
+                } else {
+                    "在线"
+                };
+                rows.push(format!("• {}：{state_text}{cpu}", node.name));
+            }
+            rows.join("\n")
+        }
+        "/expiring" => {
+            let mut items = Vec::new();
+            for line in &doc.lines {
+                if let Some(rental) = doc.rentals.get(&line.id)
+                    && rental.expires_at > 0
+                    && rental.expires_at <= at + 7 * 86_400
+                {
+                    let label = if rental.expires_at <= at {
+                        "已到期".to_owned()
+                    } else {
+                        format!("余 {} 天", (rental.expires_at - at).div_ceil(86_400))
+                    };
+                    items.push(format!("• {}（{label}）", line.name));
+                } else if let Some(ratio) = chain_panel::rental::quota_ratio(doc, line, at)
+                    && ratio >= 0.8
+                {
+                    items.push(format!("• {}（流量 {:.0}%）", line.name, ratio * 100.0));
+                }
+            }
+            for plan in &doc.customer_plans {
+                if let Some(rental) = doc.rentals.get(&plan.key())
+                    && rental.expires_at > 0
+                    && rental.expires_at <= at + 7 * 86_400
+                {
+                    let label = if rental.expires_at <= at {
+                        "已到期".to_owned()
+                    } else {
+                        format!("余 {} 天", (rental.expires_at - at).div_ceil(86_400))
+                    };
+                    items.push(format!("• 套餐 {}（{label}）", plan.name));
+                }
+            }
+            if items.is_empty() {
+                "未来 7 天内无即将到期或流量 ≥80% 的线路/套餐。".into()
+            } else {
+                let mut out = vec![format!("到期 / 高用量提醒（共 {} 项）：", items.len())];
+                out.extend(items.into_iter().take(20));
+                out.join("\n")
+            }
+        }
+        _ => "Chain Panel 只读监控助手\n可用命令：\n/status — 节点与代理运行总览\n/nodes — 各服务器在线与负载摘要\n/expiring — 7 天内到期或流量 ≥80% 提醒".into(),
+    }
+}
+
 pub async fn run(app: App, stop: tokio_util::sync::CancellationToken) {
     let mut jobs = tokio::task::JoinSet::new();
     let mut running_tasks = HashMap::new();
@@ -539,6 +692,9 @@ pub async fn run(app: App, stop: tokio_util::sync::CancellationToken) {
     let mut next_state = 0;
     let mut next_notice = 0;
     let mut notification_task: Option<tokio::task::JoinHandle<()>> = None;
+    let mut next_tg_poll = 0;
+    let mut tg_offset: Option<(String, i64)> = None;
+    let mut tg_task: Option<tokio::task::JoinHandle<(String, Result<(i64, Vec<String>, bool)>)>> = None;
     let mut next_batch = 0;
     let mut batch_task: Option<tokio::task::JoinHandle<()>> = None;
     let mut next_verification = 0;
@@ -570,6 +726,9 @@ pub async fn run(app: App, stop: tokio_util::sync::CancellationToken) {
             let _ = notification_task.take().unwrap().await;
         }
         if now() >= next_notice && notification_task.is_none() {
+            if let Err(e) = crate::flush_login_notices(&app) {
+                eprintln!("保存登录安全提醒失败：{e}");
+            }
             let app = app.clone();
             notification_task = Some(tokio::spawn(async move {
                 if let Err(e) = notify(&app).await {
@@ -577,6 +736,63 @@ pub async fn run(app: App, stop: tokio_util::sync::CancellationToken) {
                 }
             }));
             next_notice = now() + 5;
+        }
+        if tg_task.as_ref().is_some_and(|task| task.is_finished()) {
+            if let Ok((token_key, result)) = tg_task.take().unwrap().await {
+                match result {
+                    Ok((next_off, commands, conflict)) => {
+                        if conflict {
+                            eprintln!("Telegram Bot 轮询遇到 409 Conflict（已有其他实例或 Webhook 消费此 Bot），退避 120 秒");
+                            next_tg_poll = now() + 120;
+                        } else {
+                            tg_offset = Some((token_key, next_off));
+                            if !commands.is_empty() {
+                                let (channels, replies) = {
+                                    let s = app.store.lock().unwrap();
+                                    let replies: Vec<String> = commands
+                                        .iter()
+                                        .map(|cmd| telegram_bot_reply(&s.doc, cmd))
+                                        .collect();
+                                    (s.doc.monitoring.channels.clone(), replies)
+                                };
+                                let send_app = app.clone();
+                                tokio::spawn(async move {
+                                    let _ = send_app;
+                                    for reply in replies {
+                                        if let Err(e) = chain_panel::notifications::telegram(&channels, &reply).await {
+                                            eprintln!("Telegram 命令回复失败：{e}");
+                                        }
+                                    }
+                                });
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        eprintln!("Telegram 命令轮询：{e}");
+                        next_tg_poll = now() + 30;
+                    }
+                }
+            }
+        }
+        if now() >= next_tg_poll && tg_task.is_none() {
+            let poll_cfg = {
+                let s = app.store.lock().unwrap();
+                let ch = &s.doc.monitoring.channels;
+                (s.doc.fleet.controller_hash.is_empty()
+                    && ch.telegram_bot_commands
+                    && !ch.telegram_token.is_empty()
+                    && !ch.telegram_chat.is_empty())
+                .then(|| ch.clone())
+            };
+            if let Some(channels) = poll_cfg {
+                let token_key = digest(&format!("{}:{}", channels.telegram_token, channels.telegram_chat));
+                let offset = tg_offset.as_ref().and_then(|(k, off)| (k == &token_key).then_some(*off));
+                tg_task = Some(tokio::spawn(async move {
+                    let res = chain_panel::notifications::telegram_updates(&channels, offset).await;
+                    (token_key, res)
+                }));
+            }
+            next_tg_poll = now() + 6;
         }
         if batch_task.as_ref().is_some_and(|task| task.is_finished()) {
             let _ = batch_task.take().unwrap().await;
@@ -624,7 +840,10 @@ pub async fn run(app: App, stop: tokio_util::sync::CancellationToken) {
                 remotes = s.doc.fleet.remotes.clone();
                 if p.enabled && !s.doc.busy() {
                     local = s.doc.applied_view();
-                    for line in local.lines.iter().filter(|l| chain_panel::rental::status(&s.doc, l, at) == "active") {
+                    for line in local.lines.iter().filter(|l| {
+                        chain_panel::rental::status(&s.doc, l, at) == "active"
+                            && !chain_touches_awaiting_first_use(&local, l, at, &mut BTreeSet::new())
+                    }) {
                         let key = format!("local:{}", line.id);
                         if !running_tasks.contains_key(&key) {
                             pending.push((*due.get(&key).unwrap_or(&0), (key, MonitorTask::Probe {

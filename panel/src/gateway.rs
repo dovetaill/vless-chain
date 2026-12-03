@@ -2,7 +2,7 @@
 //! No host firewall or qdisc is changed. All listeners/tasks belong to this Agent.
 use crate::model::*;
 use anyhow::{Context, Result, ensure};
-use chrono::{Datelike, FixedOffset, TimeZone, Utc};
+use chrono::{FixedOffset, TimeZone, Utc};
 use rusqlite::Connection as Database;
 use serde::{Deserialize, Serialize};
 use std::{
@@ -128,10 +128,11 @@ struct Ledger {
 }
 
 impl Ledger {
-    fn billing_row(&mut self, id: &str, lease: Option<&LeasePolicy>, at: u64, month: &str,
+    fn billing_row(&mut self, id: &str, policy: &Policy, at: u64, month: &str,
         quota: &crate::quota::Journal) -> (&mut Traffic, bool) {
         let row = self.items.get_mut(id).unwrap();
-        let rolled = rollover(row, lease, at, month);
+        let resolved = policy.lease.as_ref().map(|l| l.resolved(row.activated_nonce, row.activated_at));
+        let rolled = rollover(row, resolved.as_ref(), &policy.limits, at, month);
         let floor = if rolled { quota.ceiling(id, row.cycle_start) } else { quota.recovered(id, row.cycle_start) };
         let recovered = floor > row.used();
         if recovered {
@@ -283,6 +284,7 @@ impl Book {
             for (id, mut traffic) in old {
                 traffic.client_ips.clear();
                 traffic.client_ip_count = 0;
+                traffic.exempt_client_ip_count = 0;
                 transaction.execute(
                     "INSERT INTO traffic(line_id,body) VALUES(?1,?2)",
                     (id, serde_json::to_string(&traffic)?),
@@ -308,6 +310,7 @@ impl Book {
             v.download_bps = 0.0;
             v.client_ips.clear();
             v.client_ip_count = 0;
+            v.exempt_client_ip_count = 0;
         }
         let quota = crate::quota::Journal::open(&dir.join("line-quota.db"));
         let ledger = Arc::new(Mutex::new(Ledger { items, ..Default::default() }));
@@ -363,6 +366,7 @@ impl Book {
             session.revoke();
         }
         state.verified.clear();
+        state.exempt.clear();
         state.observed.clear();
         state.probe_turn = None;
         Ok(())
@@ -428,25 +432,8 @@ impl Drop for Book {
         }
     }
 }
-fn rollover(t: &mut Traffic, lease: Option<&LeasePolicy>, at: u64, month: &str) -> bool {
-    let anchor = lease.map(|p| p.cycle_anchor).unwrap_or_else(|| {
-        let local = Utc
-            .timestamp_opt(at as i64, 0)
-            .single()
-            .unwrap()
-            .with_timezone(&FixedOffset::east_opt(8 * 3600).unwrap());
-        local
-            .timezone()
-            .with_ymd_and_hms(local.year(), local.month(), 1, 0, 0, 0)
-            .single()
-            .unwrap()
-            .timestamp() as u64
-    });
-    let (start, end) = if anchor == 0 {
-        (0, 0)
-    } else {
-        crate::rental::cycle(anchor, at)
-    };
+fn rollover(t: &mut Traffic, lease: Option<&LeasePolicy>, limits: &Limits, at: u64, month: &str) -> bool {
+    let (start, end) = crate::rental::effective_cycle(lease, limits, at);
     let mut rolled = false;
     if t.cycle_start != start {
         t.cycle_start = start;
@@ -478,12 +465,12 @@ struct Policy {
     limits: Limits,
 }
 impl Policy {
-    fn open(&self, at: u64) -> bool {
+    fn open_for(&self, row: Option<&Traffic>, at: u64) -> bool {
         self.enabled
             && self.lease.as_ref().is_none_or(|p| {
-                p.cycle_anchor > 0
-                    && at >= p.cycle_anchor
-                    && (p.expires_at == 0 || at < p.expires_at)
+                let r = row.map_or_else(|| p.clone(), |t| p.resolved(t.activated_nonce, t.activated_at));
+                r.awaiting_first_use()
+                    || (r.cycle_anchor > 0 && (r.expires_at == 0 || at < r.expires_at))
             })
     }
 }
@@ -515,9 +502,11 @@ impl VerifiedClient {
 const UNVERIFIED: u8 = 0;
 const VERIFIED: u8 = 1;
 const REVOKED: u8 = 2;
+const EXEMPT: u8 = 3;
 
 struct IngressSession {
     ip: IpAddr,
+    peer: IpAddr,
     activity: Arc<VerifiedClient>,
     last_probe_uplink: Arc<AtomicU64>,
     probe: bool,
@@ -537,6 +526,8 @@ struct ClientState {
     epoch: tokio::time::Instant,
     verified: BTreeMap<IpAddr, Arc<VerifiedClient>>,
     observed: BTreeMap<IpAddr, Arc<VerifiedClient>>,
+    exempt: BTreeMap<IpAddr, Arc<VerifiedClient>>,
+    exempt_nets: Vec<ipnet::IpNet>,
     observations: (mpsc::UnboundedSender<(u64, u64)>, mpsc::UnboundedReceiver<(u64, u64)>),
     ingress: BTreeMap<u64, IngressSession>,
     probe_turn: Option<(IpAddr, tokio::time::Instant, tokio::time::Instant)>,
@@ -549,6 +540,8 @@ impl Default for ClientState {
             epoch: tokio::time::Instant::now(),
             verified: BTreeMap::new(),
             observed: BTreeMap::new(),
+            exempt: BTreeMap::new(),
+            exempt_nets: Vec::new(),
             observations: mpsc::unbounded_channel(),
             ingress: BTreeMap::new(),
             probe_turn: None,
@@ -573,10 +566,10 @@ impl ClientState {
                 if id != 0 && !self.ingress.contains_key(&id) { continue; }
                 let mut sessions = self.ingress.values().filter(|s| live(s));
                 let Some(first) = sessions.next() else { continue };
-                if sessions.any(|s| s.ip != first.ip) { continue; }
+                if sessions.any(|s| s.ip != first.ip || s.admission.load(Ordering::Acquire) == EXEMPT) { continue; }
                 first
             };
-            if !self.verified.contains_key(&session.ip) {
+            if session.admission.load(Ordering::Acquire) != EXEMPT && !self.verified.contains_key(&session.ip) {
                 session.activity.last_seen_mono.fetch_max(at, Ordering::Release);
                 session.activity.observed.store(true, Ordering::Release);
                 self.observed.entry(session.ip).or_insert_with(|| session.activity.clone());
@@ -598,6 +591,7 @@ impl ClientState {
             v.fresh(at) || Arc::strong_count(v) > 1
         });
         self.observed.retain(|_, v| v.fresh(at) || Arc::strong_count(v) > 1);
+        self.exempt.retain(|_, v| v.fresh(at) || Arc::strong_count(v) > 1);
     }
 
     fn full(&self, limit: Option<usize>, at: u64) -> bool {
@@ -606,7 +600,7 @@ impl ClientState {
 
     fn cancel_unverified(&self, at: u64) {
         for session in self.ingress.values() {
-            if !self.verified.get(&session.ip).is_some_and(|v| v.fresh(at)) {
+            if session.admission.load(Ordering::Acquire) != EXEMPT && !self.verified.get(&session.ip).is_some_and(|v| v.fresh(at)) {
                 session.revoke();
             }
         }
@@ -620,7 +614,8 @@ impl ClientState {
 
     fn verify(&mut self, ip: IpAddr, limit: Option<usize>, at: u64) -> io::Result<()> {
         self.prune(at);
-        let session = self.ingress.values().find(|s| s.ip == ip && !s.cancel.is_cancelled())
+        let ordinary = |s: &&IngressSession| s.ip == ip && !s.cancel.is_cancelled() && s.admission.load(Ordering::Acquire) != EXEMPT;
+        let session = self.ingress.values().find(ordinary)
             .ok_or_else(|| io::Error::new(io::ErrorKind::PermissionDenied, "客户端入口连接已关闭"))?;
         if !self.verified.get(&ip).is_some_and(|v| v.fresh(at)) && self.full(limit, at) {
             return Err(io::Error::new(io::ErrorKind::PermissionDenied, "同时在线 IP 数量已达上限"));
@@ -628,7 +623,7 @@ impl ClientState {
         let client = session.activity.clone();
         client.observed.store(false, Ordering::Release);
         client.last_seen_mono.fetch_max(at, Ordering::Release);
-        for session in self.ingress.values().filter(|s| s.ip == ip && !s.cancel.is_cancelled()) {
+        for session in self.ingress.values().filter(ordinary) {
             session.admission.store(VERIFIED, Ordering::Release);
         }
         self.observed.remove(&ip);
@@ -639,10 +634,41 @@ impl ClientState {
         Ok(())
     }
 
-    fn apply_limit(&mut self, limit: Option<usize>) {
+    fn apply_limit(&mut self, policy: &crate::rules::CompiledPolicy) {
         let at = client_time(self.epoch);
         self.prune(at);
-        if let Some(limit) = limit {
+        if self.exempt_nets != policy.exempt_nets {
+            let trusted = |peer: IpAddr| policy.exempt_nets.iter().any(|net| net.contains(&peer));
+            let mut reclassified = std::collections::BTreeSet::new();
+            for session in self.ingress.values().filter(|s| !s.cancel.is_cancelled()) {
+                let was_exempt = session.admission.load(Ordering::Acquire) == EXEMPT;
+                let now_exempt = trusted(session.peer);
+                if was_exempt != now_exempt {
+                    if now_exempt {
+                        // Promote existing session to exempt in-place without dropping active transfers.
+                        session.admission.store(EXEMPT, Ordering::Release);
+                        self.exempt.entry(session.peer).or_insert_with(|| session.activity.clone());
+                        reclassified.insert(session.ip);
+                    } else {
+                        session.revoke();
+                    }
+                }
+            }
+            for session in self.ingress.values().filter(|s| !s.cancel.is_cancelled() && s.admission.load(Ordering::Acquire) != EXEMPT) {
+                reclassified.remove(&session.ip);
+            }
+            // Disconnected sources also retain slots until expiry. A narrower exemption
+            // cannot release an entire IPv6 /64 that may still represent ordinary peers.
+            let ordinary = |ip: &IpAddr, _: &mut Arc<VerifiedClient>| {
+                let group = crate::rules::client_ip_network(*ip);
+                !reclassified.contains(ip) && !policy.exempt_nets.iter().any(|net| net.contains(&group))
+            };
+            self.verified.retain(ordinary);
+            self.observed.retain(ordinary);
+            self.exempt.retain(|peer, _| trusted(*peer));
+            self.exempt_nets.clone_from(&policy.exempt_nets);
+        }
+        if let Some(limit) = policy.policy.max_client_ips {
             self.observed.clear();
             let mut recent: Vec<_> = self.verified.iter().filter(|(_, v)| v.fresh(at))
                 .map(|(ip, v)| (*ip, v.last_seen_mono.load(Ordering::Acquire))).collect();
@@ -665,16 +691,19 @@ impl ClientState {
         self.prune(at);
         let mut connections = BTreeMap::new();
         for session in self.ingress.values().filter(|s| !s.cancel.is_cancelled()) {
-            *connections.entry(session.ip).or_default() += 1;
+            *connections.entry((session.ip, session.admission.load(Ordering::Acquire) == EXEMPT)).or_default() += 1;
         }
         let unix = now();
-        row.client_ips = self.verified.iter().chain(&self.observed).filter(|(_, v)| v.fresh(at))
-            .map(|(ip, v)| ClientIp {
+        row.client_ips = self.verified.iter().chain(&self.observed).map(|(ip, v)| (ip, v, false))
+            .chain(self.exempt.iter().map(|(ip, v)| (ip, v, true))).filter(|(_, v, _)| v.fresh(at))
+            .map(|(ip, v, exempt)| ClientIp {
                 ip: ip.to_string(),
+                exempt,
                 last_seen: unix.saturating_sub(Duration::from_nanos(at.saturating_sub(v.last_seen_mono.load(Ordering::Acquire))).as_secs()),
-                connections: connections.get(ip).copied().unwrap_or(0),
+                connections: connections.get(&(*ip, exempt)).copied().unwrap_or(0),
             }).collect();
         row.client_ip_count = row.client_ips.len();
+        row.exempt_client_ip_count = row.client_ips.iter().filter(|v| v.exempt).count();
         row.client_ips.sort_by(|a, b| b.last_seen.cmp(&a.last_seen).then_with(|| a.ip.cmp(&b.ip)));
         row.client_ips.truncate(64);
     }
@@ -698,7 +727,7 @@ impl Drop for IngressGuard {
         let mut state = self.lane.clients.lock().unwrap();
         state.collect_observations();
         state.ingress.remove(&self.id);
-        if let Some((ip, _, deadline)) = state.probe_turn && ip == self.ip
+        if self.probe && let Some((ip, _, deadline)) = state.probe_turn && ip == self.ip
             && !state.ingress.values().any(|s| s.ip == ip && s.probe_deadline == Some(deadline))
         {
             state.probe_turn = None;
@@ -713,6 +742,7 @@ impl IngressGuard {
         if self.cancel.is_cancelled() {
             return Err(io::Error::new(io::ErrorKind::PermissionDenied, "客户端准入已取消"));
         }
+        if self.admission.load(Ordering::Acquire) == EXEMPT { return Ok(()); }
         let at = client_time(state.epoch);
         state.verify(self.ip, self.lane.ip_limit(), at)?;
         if state.probe_turn.is_some_and(|(ip, _, _)| ip == self.ip) {
@@ -742,7 +772,7 @@ impl IngressGuard {
                     return Err(error);
                 }
             }
-            VERIFIED => { self.activity.last_seen_mono.fetch_max(at, Ordering::Release); }
+            VERIFIED | EXEMPT => { self.activity.last_seen_mono.fetch_max(at, Ordering::Release); }
             UNVERIFIED if self.lane.ip_limit().is_none() && self.activity.observed.load(Ordering::Acquire) => {
                 self.activity.last_seen_mono.fetch_max(at, Ordering::Release);
             }
@@ -772,7 +802,8 @@ impl IngressGuard {
                         return Err(io::Error::new(io::ErrorKind::PermissionDenied, "同时在线 IP 数量已达上限"));
                     }
                     let other_uplink = state.ingress.values()
-                        .filter(|s| s.ip != self.ip && !s.cancel.is_cancelled() && (s.probe || self.lane.probe_backend.is_none()))
+                        .filter(|s| (s.ip != self.ip || s.admission.load(Ordering::Acquire) == EXEMPT)
+                            && !s.cancel.is_cancelled() && (s.probe || self.lane.probe_backend.is_none()))
                         .map(|s| s.last_probe_uplink.load(Ordering::Acquire))
                         .max()
                         .unwrap_or(0);
@@ -865,7 +896,7 @@ impl Lane {
         let clients = book.clients.lock().unwrap().entry(spec.id.clone()).or_default().clone();
         let (client_epoch, observations) = {
             let mut state = clients.lock().unwrap();
-            state.apply_limit(spec.access_policy.policy.max_client_ips);
+            state.apply_limit(&spec.access_policy);
             (state.epoch, state.observations.0.clone())
         };
         Arc::new(Self {
@@ -919,7 +950,7 @@ impl Lane {
             let mut state = self.clients.lock().unwrap();
             let limit = spec.access_policy.policy.max_client_ips;
             self.max_client_ips.store(limit.unwrap_or(0), Ordering::Release);
-            state.apply_limit(limit);
+            state.apply_limit(&spec.access_policy);
             if limit.is_none() {
                 state.probe_turn = None;
             }
@@ -942,34 +973,42 @@ impl Lane {
     }
 
     fn begin_ingress(self: &Arc<Self>, peer: IpAddr) -> Option<IngressGuard> {
-        let ip = crate::rules::normalize_client_ip(peer);
+        let peer = peer.to_canonical();
         let mut state = self.clients.lock().unwrap();
         let at = client_time(state.epoch);
         state.prune(at);
+        let exempt = state.exempt_nets.iter().any(|net| net.contains(&peer));
+        let ip = if exempt { peer } else { crate::rules::normalize_client_ip(peer) };
         let limit = self.ip_limit();
-        let verified = state.verified.get(&ip);
-        let known = verified.is_some_and(|v| v.fresh(at));
+        let verified = if exempt { state.exempt.get(&ip) } else { state.verified.get(&ip) };
+        let known = exempt || verified.is_some_and(|v| v.fresh(at));
         if !known && state.full(limit, at) {
             return None;
         }
-        if let Some((owner, _, deadline)) = state.probe_turn && owner == ip && tokio::time::Instant::now() >= deadline {
+        if !exempt && let Some((owner, _, deadline)) = state.probe_turn && owner == ip && tokio::time::Instant::now() >= deadline {
             state.close_probe(ip, deadline);
             return None;
         }
-        let activity = verified.or_else(|| state.observed.get(&ip)).cloned()
-            .or_else(|| state.ingress.values().find(|s| s.ip == ip && !s.cancel.is_cancelled()).map(|s| s.activity.clone()))
-            .unwrap_or_else(|| Arc::new(VerifiedClient::default()));
+        let activity = if exempt {
+            let activity = state.exempt.entry(ip).or_default().clone();
+            activity.last_seen_mono.fetch_max(at, Ordering::Release);
+            activity
+        } else {
+            verified.or_else(|| state.observed.get(&ip)).cloned()
+                .or_else(|| state.ingress.values().find(|s| s.ip == ip && !s.cancel.is_cancelled() && s.admission.load(Ordering::Acquire) != EXEMPT).map(|s| s.activity.clone()))
+                .unwrap_or_default()
+        };
         let sticky_probe = self.xhttp && state.ingress.values().any(|s| s.ip == ip && s.probe && !s.cancel.is_cancelled());
-        let probe = self.metered && limit.is_some() && (!known || sticky_probe);
+        let probe = !exempt && self.metered && limit.is_some() && (!known || sticky_probe);
         let backend = if probe { self.probe_backend.unwrap_or(self.backend) } else { self.backend };
         let id = state.next_id;
         state.next_id += 1;
         let cancel = CancellationToken::new();
         let last_probe_uplink = Arc::new(AtomicU64::new(0));
-        let admission = Arc::new(AtomicU8::new(if known { VERIFIED } else { UNVERIFIED }));
-        state.ingress.insert(id, IngressSession { ip, activity: activity.clone(), last_probe_uplink: last_probe_uplink.clone(),
+        let admission = Arc::new(AtomicU8::new(if exempt { EXEMPT } else if known { VERIFIED } else { UNVERIFIED }));
+        state.ingress.insert(id, IngressSession { ip, peer, activity: activity.clone(), last_probe_uplink: last_probe_uplink.clone(),
             probe, probe_deadline: None, admission: admission.clone(), cancel: cancel.clone() });
-        Some(IngressGuard { lane: self.clone(), id, ip, peer: peer.to_canonical(), backend, probe, activity, last_probe_uplink, admission, cancel })
+        Some(IngressGuard { lane: self.clone(), id, ip, peer, backend, probe, activity, last_probe_uplink, admission, cancel })
     }
 
     pub(crate) fn probe_lease(&self) -> Option<(IpAddr, tokio::time::Instant)> {
@@ -991,7 +1030,7 @@ impl Lane {
         }
         let state = self.clients.lock().unwrap();
         let mut verified = state.ingress.values().filter(|s| !s.probe
-            && s.admission.load(Ordering::Acquire) == VERIFIED && s.activity.fresh(at));
+            && matches!(s.admission.load(Ordering::Acquire), VERIFIED | EXEMPT) && s.activity.fresh(at));
         let first = verified.next().ok_or_else(|| io::Error::new(io::ErrorKind::PermissionDenied,
             "已验证计量入口缺少有效客户端"))?;
         if verified.all(|s| s.ip == first.ip) {
@@ -1012,7 +1051,7 @@ impl Lane {
             && state.probe_turn.is_some_and(|(owner, ready_at, turn_end)| owner == ip && turn_end == deadline && now >= ready_at && now < deadline)
         {
             let quiet = PROBE_QUIET_WINDOW.as_nanos() as u64;
-            if state.ingress.values().any(|s| s.ip != ip && !s.cancel.is_cancelled()
+            if state.ingress.values().any(|s| (s.ip != ip || s.admission.load(Ordering::Acquire) == EXEMPT) && !s.cancel.is_cancelled()
                 && (s.probe || self.probe_backend.is_none())
                 && {
                     let last = s.last_probe_uplink.load(Ordering::Acquire);
@@ -1026,7 +1065,7 @@ impl Lane {
             return Ok(());
         }
         if state.ingress.values().any(|s| !s.cancel.is_cancelled()
-            && (s.probe || self.probe_backend.is_none()) && s.admission.load(Ordering::Acquire) == VERIFIED && s.activity.fresh(at))
+            && (s.probe || self.probe_backend.is_none()) && matches!(s.admission.load(Ordering::Acquire), VERIFIED | EXEMPT) && s.activity.fresh(at))
             && (lease.is_none() || lease.is_some_and(|(ip, _)| state.verified.get(&ip).is_some_and(|v| v.fresh(at)))) {
             return Ok(());
         }
@@ -1073,10 +1112,10 @@ impl Lane {
         let mut flush_now = false;
         let (forced, exhausted, blocked) = {
             let mut state = self.book.ledger.lock().unwrap();
-            let forced = !policy.open(at);
+            let forced = !policy.open_for(state.items.get(&self.id), at);
             let (_, month) = state.day_labels(at);
             let (t, rolled) =
-                state.billing_row(&self.id, policy.lease.as_ref(), at, &month, &self.book.quota);
+                state.billing_row(&self.id, &policy, at, &month, &self.book.quota);
             let exhausted = policy.limits.monthly_gib.is_some_and(|q| {
                 t.used() >= (q * 1073741824.0) as u64
                     || ((q * 1073741824.0) as u64).saturating_sub(t.used())
@@ -1122,7 +1161,7 @@ impl Lane {
                 ]
                 .into_iter()
                 .flatten()
-                .filter(|t| *t > at)
+                .filter(|t| *t > at && *t != u64::MAX)
                 .min()
                 .unwrap_or(at + 86400)
             };
@@ -1196,7 +1235,7 @@ impl Lane {
             self.drain_transfers().await;
             return Err(io::Error::new(
                 io::ErrorKind::PermissionDenied,
-                "本月线路额度已用尽",
+                "当期线路额度已用尽",
             ));
         }
         let index = if upload { 0 } else { 1 };
@@ -1264,11 +1303,19 @@ impl Lane {
                 None
             };
             let (resource_ids, multiplier, used, cycle, limit, flush_rollover) = {
-                let p = self.policy.read().unwrap();
+                let mut p = self.policy.read().unwrap().clone();
                 let mut state = self.book.ledger.lock().unwrap();
                 let at = now();
+                if amount > 0 && p.lease.as_ref().is_some_and(|l| l.awaiting_first_use()) {
+                    let row = state.items.entry(self.id.clone()).or_default();
+                    if row.activated_nonce != p.lease.as_ref().unwrap().activation_nonce || row.activated_at == 0 {
+                        // Preview resolved cycle for quota reservation without committing activation before admission.
+                        p.lease = p.lease.map(|l| l.resolved(l.activation_nonce, at.max(1)));
+                    }
+                }
+                let _ = state.items.entry(self.id.clone()).or_default();
                 let (_, month) = state.day_labels(at);
-                let (row, rolled) = state.billing_row(&self.id, p.lease.as_ref(), at, &month, &self.book.quota);
+                let (row, rolled) = state.billing_row(&self.id, &p, at, &month, &self.book.quota);
                 let (used, cycle) = (row.used(), row.cycle_start);
                 if rolled {
                     state.mark_dirty(&self.id);
@@ -1321,17 +1368,31 @@ impl Lane {
         };
         drop(pacing);
         let mut flush_now = false;
+        let mut flush_sync = false;
         let reserved: io::Result<()> = (|| {
-            let policy = self.policy.read().unwrap();
+            let mut policy = self.policy.read().unwrap().clone();
             let billing_multiplier = cached_multiplier.unwrap_or(policy.multiplier);
             let at = now();
-            if stopped.is_cancelled() || !policy.open(at) {
+            let mut state = self.book.ledger.lock().unwrap();
+            let pending_first_use = amount > 0
+                && policy.lease.as_ref().is_some_and(|l| {
+                    l.awaiting_first_use()
+                        && state
+                            .items
+                            .get(&self.id)
+                            .is_none_or(|r| r.activated_nonce != l.activation_nonce || r.activated_at == 0)
+                });
+            let orig_lease = policy.lease.clone();
+            if pending_first_use {
+                policy.lease = policy.lease.map(|l| l.resolved(l.activation_nonce, at.max(1)));
+            }
+            if stopped.is_cancelled() || !policy.open_for(state.items.get(&self.id), at) {
                 return Err(io::ErrorKind::PermissionDenied.into());
             }
-            let limits = &policy.limits;
-            let mut state = self.book.ledger.lock().unwrap();
+            let _ = state.items.entry(self.id.clone()).or_default();
             let (day_key, month_key) = state.day_labels(at);
-            let (t, rolled) = state.billing_row(&self.id, policy.lease.as_ref(), at, &month_key, &self.book.quota);
+            let (t, rolled) = state.billing_row(&self.id, &policy, at, &month_key, &self.book.quota);
+            let limits = &policy.limits;
             let left = limits
                 .monthly_gib
                 .map(|q| ((q * 1073741824.0) as u64).saturating_sub(t.used()))
@@ -1350,14 +1411,20 @@ impl Lane {
                 }
                 return Err(io::Error::new(
                     io::ErrorKind::PermissionDenied,
-                    "本月线路额度不足",
+                    "当期线路额度不足",
                 ));
             }
             let debit_end = t.used().saturating_add((effective_amount as u64).saturating_mul(billing_multiplier as u64));
             if limits.monthly_gib.is_some() && self.book.quota.ceiling(&self.id, t.cycle_start) < debit_end {
                 return Err(io::Error::other("线路额度或账期已切换，需重新预留"));
             }
+            if pending_first_use && let Some(lease) = &orig_lease {
+                t.activated_nonce = lease.activation_nonce;
+                t.activated_at = at.max(1);
+                flush_sync = true;
+            }
             t.charged = Some(debit_end);
+            t.last_active_at = at;
             let day = t.days.entry(day_key).or_default();
             if upload {
                 t.upload = t.upload.saturating_add(effective_amount as u64);
@@ -1389,7 +1456,14 @@ impl Lane {
         })();
         drop(customer_permit);
         drop(_direction);
-        if flush_now {
+        if flush_sync {
+            let book = self.book.clone();
+            if let Err(err) = tokio::task::spawn_blocking(move || book.flush()).await.map_err(io::Error::other).and_then(|r| r.map_err(io::Error::other)) {
+                drop(transfer);
+                self.drain_transfers().await;
+                return Err(err);
+            }
+        } else if flush_now {
             self.book.notify_flush();
         }
         if let Err(error) = reserved {
@@ -2371,6 +2445,10 @@ pub fn specs(config: &serde_json::Value) -> Result<Vec<Spec>> {
     }
     Ok(specs)
 }
+pub fn same_core_config(a: &serde_json::Value, b: &serde_json::Value) -> bool {
+    xray_config(a) == xray_config(b) && ["_mihomo", "_legacy", "_ingress"].iter().all(|&key| a.get(key) == b.get(key))
+}
+
 pub fn xray_config(config: &serde_json::Value) -> serde_json::Value {
     let mut v = config.clone();
     if let Some(m) = v.as_object_mut() {
@@ -2447,7 +2525,11 @@ fn assemble_system_metrics(
     serde_json::json!({
         "agent_version": env!("CARGO_PKG_VERSION"),
         "gateway_version": 2,
-        "client_ip_limit_version": 1,
+        "client_ip_limit_version": 2,
+        "ws_inbound_version": 1,
+        "quota_cycle_version": 1,
+        "first_use_rental_version": 1,
+        "dns_cloudflare_version": 1,
         "customer_plan_version": 1,
         "sharing_version": 1,
         "legacy_config_version": 1,
@@ -3026,6 +3108,93 @@ mod tests {
     }
 
     #[test]
+    fn exempt_ipv6_peer_bypasses_full_slots_without_authorizing_its_prefix() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut s = spec(Limits::default());
+        s.probe_backend = Some(50001);
+        s.meter = Some(crate::meter::Spec {port:50002, probe_port:Some(50003), backend:50004, password:"test".into()});
+        s.access_policy.policy.max_client_ips = Some(2);
+        let peer: IpAddr = "2606:4700:1234::1".parse()?;
+        let sibling = "2606:4700:1234::2".parse()?;
+        assert_eq!(crate::rules::normalize_client_ip(peer), crate::rules::normalize_client_ip(sibling));
+        s.access_policy.exempt_nets = vec![peer.into()];
+        let book = Book::open(dir.path())?;
+        let lane = Lane::new(&s, book.clone());
+        let a = lane.begin_ingress("192.0.2.1".parse()?).unwrap();
+        a.verify_client_ip()?;
+        let b = lane.begin_ingress("192.0.2.2".parse()?).unwrap();
+        b.verify_client_ip()?;
+        let trusted = lane.begin_ingress(peer).unwrap();
+        trusted.note_activity(true)?;
+        assert_eq!(trusted.backend, s.backend);
+        lane.admit_verified_meter()?;
+        assert!(lane.begin_ingress(sibling).is_none());
+        s.access_policy.policy.max_client_ips = Some(1);
+        lane.update(&s);
+        let row = &book.snapshot()[&s.id];
+        assert_eq!((row.client_ip_count, row.exempt_client_ip_count), (2, 1));
+        assert_eq!(row.client_ips.iter().find(|c| c.exempt).unwrap().ip, peer.to_string());
+        assert!(!trusted.cancel.is_cancelled());
+        assert!(a.cancel.is_cancelled() != b.cancel.is_cancelled());
+        s.access_policy.exempt_nets.clear();
+        lane.update(&s);
+        assert!(trusted.cancel.is_cancelled());
+        assert!(lane.begin_ingress(peer).is_none());
+        assert_eq!(book.snapshot()[&s.id].exempt_client_ip_count, 0);
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn exempt_peer_on_a_combined_meter_cannot_authorize_a_sibling() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut s = spec(Limits::default());
+        s.meter = Some(crate::meter::Spec {port:1, probe_port:None, backend:2, password:"unit".into()});
+        s.access_policy.policy.max_client_ips = Some(1);
+        let trusted_ip: IpAddr = "2606:4700:1234::".parse()?;
+        s.access_policy.exempt_nets = vec![trusted_ip.into()];
+        let book = Book::open(dir.path())?;
+        let lane = Lane::new(&s, book.clone());
+        let trusted = lane.begin_ingress(trusted_ip).unwrap();
+        trusted.note_activity(true)?;
+        lane.admit_probe_meter(None)?;
+        let sibling = lane.begin_ingress("2606:4700:1234::1".parse()?).unwrap();
+        assert_eq!(sibling.ip, trusted.ip);
+        sibling.send_uplink(|| async { Ok(()) }).await?;
+        trusted.note_activity(true)?;
+        let lease = lane.probe_lease().unwrap();
+        assert_eq!(lane.admit_probe_meter(Some(lease)).unwrap_err().kind(), io::ErrorKind::PermissionDenied);
+        assert_eq!(book.snapshot()[&s.id].client_ip_count, 1);
+        drop(trusted);
+        assert_eq!(lane.probe_lease(), Some(lease));
+        lane.admit_probe_meter(Some(lease))?;
+        let row = &book.snapshot()[&s.id];
+        assert_eq!((row.client_ip_count, row.exempt_client_ip_count), (2, 1));
+        assert_eq!(row.client_ips.iter().find(|entry| !entry.exempt).unwrap().connections, 1);
+        Ok(())
+    }
+
+    #[test]
+    fn exempt_network_releases_the_previous_slot_only_if_it_covers_the_whole_group() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut s = spec(Limits::default());
+        s.access_policy.policy.max_client_ips = Some(1);
+        let book = Book::open(dir.path())?;
+        let lane = Lane::new(&s, book.clone());
+        let peer = lane.begin_ingress("2606:4700:1234::42".parse()?).unwrap();
+        peer.verify_client_ip()?;
+        drop(peer);
+        let other = "192.0.2.1".parse()?;
+        s.access_policy.exempt_nets = vec!["2606:4700:1234::/128".parse()?];
+        lane.update(&s);
+        assert!(lane.begin_ingress(other).is_none());
+        s.access_policy.exempt_nets = vec!["2606:4700:1234::/64".parse()?];
+        lane.update(&s);
+        lane.begin_ingress(other).unwrap().verify_client_ip()?;
+        assert_eq!(book.snapshot()[&s.id].client_ip_count, 1);
+        Ok(())
+    }
+
+    #[test]
     fn client_ip_admission_evicts_by_recency_and_expires_without_new_connections() {
         let dir = tempfile::tempdir().unwrap();
         let mut s = spec(Limits::default());
@@ -3576,6 +3745,46 @@ mod tests {
         assert!(!lane.available());
     }
     #[tokio::test]
+    async fn reset_quota_uses_a_fresh_durable_key_and_preserves_last_activity() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut s = spec(Limits { monthly_gib: Some(128.0 / 1073741824.0), quota_cycle: QuotaCycle::OneTime, ..Default::default() });
+        let book = Book::open(dir.path())?;
+        let lane = Lane::new(&s, book.clone());
+        assert_eq!(book.snapshot()[&s.id].last_active_at, 0);
+        assert_eq!(lane.charge(128, true, false).await?, 128);
+        let active = book.snapshot()[&s.id].last_active_at;
+        assert!(active > 0 && !lane.available());
+        s.limits.quota_reset_at = now();
+        lane.update(&s);
+        let cleared = &book.snapshot()[&s.id];
+        assert_eq!((cleared.cycle_start, cleared.used(), cleared.upload, cleared.download, cleared.blocked),
+            (s.limits.quota_reset_at, 0, 0, 0, false));
+        assert_eq!((cleared.total_upload, cleared.last_active_at), (128, active));
+        assert_eq!(lane.charge(0, true, false).await?, 0);
+        book.flush()?;
+        drop(lane);
+        drop(book);
+        let book = Book::open(dir.path())?;
+        let lane = Lane::new(&s, book.clone());
+        assert!(lane.available());
+        let row = &book.snapshot()[&s.id];
+        assert_eq!((row.used(), row.last_active_at), (0, active));
+        assert_eq!(book.quota.recovered(&s.id, 1), 128);
+        assert_eq!(book.quota.ceiling(&s.id, s.limits.quota_reset_at), 0);
+        assert_eq!(lane.charge(32, false, false).await?, 32);
+        book.finish()?;
+        drop(lane);
+        drop(book);
+        let book = Book::open(dir.path())?;
+        let lane = Lane::new(&s, book.clone());
+        assert!(lane.available());
+        let row = &book.snapshot()[&s.id];
+        assert_eq!((row.used(), row.total_upload, row.total_download, row.download), (32, 128, 32, 32));
+        assert!(row.last_active_at >= active);
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn quota_is_shared_between_directions_and_survives_reopen() {
         let temp = tempfile::tempdir().unwrap();
         let book = Book::open(temp.path()).unwrap();
@@ -3940,6 +4149,7 @@ mod tests {
         s.lease = Some(LeasePolicy {
             cycle_anchor: now() - 1,
             expires_at: now() + 1,
+            ..Default::default()
         });
         let lane = Lane::new(&s, Book::open(temp.path()).unwrap());
         let token = lane.cancellation();
@@ -3963,6 +4173,7 @@ mod tests {
         s.lease = Some(LeasePolicy {
             cycle_anchor: now() - 1,
             expires_at: 0,
+            ..Default::default()
         });
         let lane = Lane::new(&s, Book::open(temp.path()).unwrap());
         assert!(lane.available_at(now() + 400 * 86400));
@@ -3985,6 +4196,7 @@ mod tests {
         s.lease = Some(LeasePolicy {
             cycle_anchor: date("2028-01-31T23:30:00+08:00"),
             expires_at: date("2028-04-30T23:30:00+08:00"),
+            ..Default::default()
         });
         let book = Book::open(temp.path()).unwrap();
         let lane = Lane::new(&s, book.clone());
@@ -4000,12 +4212,54 @@ mod tests {
         assert_eq!((t.upload, t.total_upload), (0, 20));
         assert_eq!(t.cycle_end, date("2028-03-31T23:30:00+08:00"));
         assert!(!lane.available_at(date("2028-04-30T23:30:00+08:00")));
+        s.lease = Some(LeasePolicy::default());
+        lane.update(&s);
+        assert!(!lane.available());
+    }
+
+    #[tokio::test]
+    async fn first_use_lease_activates_on_first_payload_persists_offline_and_enforces_expiry() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut s = spec(Limits {
+            monthly_gib: Some(100.0 / 1073741824.0),
+            ..Default::default()
+        });
         s.lease = Some(LeasePolicy {
             cycle_anchor: 0,
             expires_at: 0,
+            pending_days: 7,
+            pending_months: 0,
+            activation_nonce: 42,
         });
-        lane.update(&s);
-        assert!(!lane.available());
+        let book = Book::open(temp.path()).unwrap();
+        let lane = Lane::new(&s, book.clone());
+        assert!(lane.available());
+        assert_eq!(book.snapshot()[&s.id].activated_at, 0);
+
+        assert_eq!(lane.charge(16, true, false).await.unwrap(), 16);
+        let snap = book.snapshot()[&s.id].clone();
+        assert_eq!(snap.activated_nonce, 42);
+        assert!(snap.activated_at > 0);
+        assert_eq!(snap.cycle_start, snap.activated_at);
+        assert_eq!(snap.cycle_end, crate::rental::add_months(snap.activated_at, 1).unwrap());
+        assert!(lane.available_at(snap.activated_at + 7 * 86400 - 1));
+        assert!(!lane.available_at(snap.activated_at + 7 * 86400));
+
+        book.finish().unwrap();
+        let reopened = Book::open(temp.path()).unwrap();
+        let lane2 = Lane::new(&s, reopened.clone());
+        let snap2 = reopened.snapshot()[&s.id].clone();
+        assert_eq!(snap2.activated_nonce, 42);
+        assert_eq!(snap2.activated_at, snap.activated_at);
+        assert!(!lane2.available_at(snap.activated_at + 7 * 86400));
+    }
+
+    #[test]
+    fn heartbeat_advertises_supported_entry_features() {
+        let system = assemble_system_metrics(None, 0, 0, None, None, None, Default::default(), serde_json::Value::Null);
+        assert_eq!(system["ws_inbound_version"], 1);
+        assert_eq!(system["client_ip_limit_version"], 2);
+        assert_eq!(system["quota_cycle_version"], 1);
     }
 
     #[test]

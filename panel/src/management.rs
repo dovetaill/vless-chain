@@ -80,6 +80,8 @@ impl Policy {
 pub struct Channels {
     pub telegram_token: String,
     pub telegram_chat: String,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub telegram_bot_commands: bool,
     pub smtp_host: String,
     pub smtp_port: u16,
     pub smtp_starttls: bool,
@@ -87,6 +89,10 @@ pub struct Channels {
     pub smtp_password: String,
     pub mail_from: String,
     pub mail_to: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub webhook_url: String,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub login_alert: bool,
 }
 impl Channels {
     pub fn validate(&self) -> Result<()> {
@@ -102,6 +108,31 @@ impl Channels {
             ensure!(
                 value.len() <= 1024 && !value.chars().any(|c| c.is_control()),
                 "通知配置包含无效字符"
+            );
+        }
+        ensure!(
+            self.webhook_url.len() <= 2048 && !self.webhook_url.chars().any(|c| c.is_control()),
+            "Webhook 地址包含无效字符或过长"
+        );
+        if !self.webhook_url.is_empty() {
+            let url = url::Url::parse(&self.webhook_url)
+                .map_err(|_| anyhow::anyhow!("Webhook 地址格式无效"))?;
+            ensure!(
+                url.scheme() == "https"
+                    && url.host_str().is_some()
+                    && url.username().is_empty()
+                    && url.password().is_none(),
+                "Webhook 须使用不含用户名密码的 HTTPS 地址"
+            );
+            let host = url.host_str().unwrap().trim_matches(['[', ']']);
+            if let Ok(ip) = host.parse::<std::net::IpAddr>() {
+                ensure!(crate::rules::public_ip(ip), "Webhook 目标地址必须为公网地址");
+            }
+        }
+        if self.telegram_bot_commands {
+            ensure!(
+                !self.telegram_token.is_empty() && !self.telegram_chat.is_empty(),
+                "开启 Telegram 只读查询命令需先配置 Bot Token 与 Chat ID"
             );
         }
         if !self.telegram_token.is_empty() {
@@ -186,6 +217,8 @@ pub struct Notice {
     pub message: String,
     pub telegram_done: bool,
     pub mail_done: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub webhook_done: bool,
     pub attempts: u32,
     pub retry_at: u64,
     pub error: String,
@@ -214,6 +247,7 @@ impl Monitoring {
             message,
             telegram_done: false,
             mail_done: false,
+            webhook_done: false,
             attempts: 0,
             retry_at: 0,
             error: String::new(),
@@ -294,8 +328,8 @@ pub fn machine_route(method: &str, path: &str) -> bool {
     match (method, parts.as_slice()) {
         ("GET", ["api", "federation", "state" | "document" | "task"]) => true,
         ("POST", ["api", "federation", "policy" | "ticket" | "revoke" | "task"]) => true,
-        ("POST", ["api", "lines" | "externals" | "preview" | "publish"]) => true,
-        ("POST", ["api", "lines", "operate" | "batch"]) => true,
+        ("POST", ["api", "lines" | "externals" | "exit-groups" | "preview" | "publish"]) => true,
+        ("POST", ["api", "lines", "operate" | "batch" | "clone"]) => true,
         ("GET" | "POST", ["api", "resources" | "rules"]) => true,
         ("POST", ["api", "resources", "groups" | "candidates"]) => true,
         ("POST", ["api", "externals", "batch"]) => true,
@@ -307,7 +341,7 @@ pub fn machine_route(method: &str, path: &str) -> bool {
         }
         ("POST", ["api", "reality", "check"]) => true,
         ("POST", ["api", "diagnostics", id, "logs" | "reality" | "reality-candidates" | "path"]) => uuid::Uuid::parse_str(id).is_ok(),
-        ("POST" | "DELETE", ["api", "externals", id]) => uuid::Uuid::parse_str(id).is_ok(),
+        ("POST" | "DELETE", ["api", "externals" | "exit-groups", id]) => uuid::Uuid::parse_str(id).is_ok(),
         ("DELETE", ["api", "lines", id]) => uuid::Uuid::parse_str(id).is_ok(),
         ("GET" | "PUT" | "DELETE", ["api", "legacy-configs", id]) => {
             uuid::Uuid::parse_str(id).is_ok()
@@ -343,6 +377,8 @@ mod tests {
         assert!(!machine_route("GET", "/api/state"));
         assert!(!machine_route("POST", "/api/fleet/connect"));
         assert!(machine_route("POST", "/api/lines"));
+        assert!(machine_route("POST", "/api/lines/clone"));
+        assert!(!machine_route("DELETE", "/api/lines/clone"));
         let id = uuid::Uuid::new_v4();
         assert!(machine_route("PUT", &format!("/api/legacy-configs/{id}")));
         assert!(!machine_route("PUT", "/api/legacy-configs/not-a-uuid"));

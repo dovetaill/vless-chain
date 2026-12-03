@@ -124,10 +124,16 @@ pub async fn save_contact(
     Ok(Json(json!({"ok":true})))
 }
 
+fn is_false(value: &bool) -> bool { !*value }
+
 #[derive(Deserialize, Serialize)]
 pub struct RenewalInput {
     line_ids: Vec<String>,
     term: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    custom_days: Option<u32>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    activate_on_first_use: bool,
     #[serde(default)]
     amounts: BTreeMap<String, u64>,
     #[serde(default)]
@@ -187,16 +193,40 @@ fn resolve_renewal(doc: &Document, input: &RenewalInput) -> Result<(u32, Vec<Res
         input.amounts.keys().all(|id| input.line_ids.contains(id)),
         "实收金额包含未选中的代理"
     );
-    let months = rental::term_months(&input.term)?;
+    if input.activate_on_first_use {
+        ensure!(
+            input.line_ids.iter().all(|id| !id.starts_with("plan:")),
+            "首次连接激活计期仅支持单条独立代理租赁，不支持共享套餐"
+        );
+    }
+    if input.term == "days" {
+        let days = input.custom_days.context("请填写自定义开通天数")?;
+        ensure!((1..=3650).contains(&days), "自定义天数须为 1–3650 天");
+        ensure!(
+            input.line_ids.iter().all(|id| !id.starts_with("plan:")),
+            "自定义天数卡仅支持单条独立代理租赁"
+        );
+    } else {
+        ensure!(input.custom_days.is_none(), "标准周期无需填写自定义天数");
+    }
+    let months = if input.term == "days" { 0 } else { rental::term_months(&input.term)? };
     let mut items = Vec::with_capacity(input.line_ids.len());
     for line_id in &input.line_ids {
         let (name, current) = billing_target(doc, line_id)?;
+        ensure!(
+            !current.awaiting_first_use(),
+            "该线路已有待首连激活的租期权益，请待客户首次连接激活后再续费"
+        );
         let customer = doc
             .customers
             .iter()
             .find(|c| c.id == current.customer_id)
             .context("客户不存在")?;
-        let quoted_fen = rental::price(&current.prices, &input.term)?;
+        let quoted_fen = if input.term == "days" {
+            input.amounts.get(line_id).copied().unwrap_or(0)
+        } else {
+            rental::price(&current.prices, &input.term)?
+        };
         let amount_fen = input.amounts.get(line_id).copied().unwrap_or(quoted_fen);
         ensure!(amount_fen <= rental::MAX_PRICE, "实收金额超出有效范围");
         items.push(ResolvedRenewalItem {
@@ -220,10 +250,24 @@ fn apply_resolved_renewal(
     items: Vec<ResolvedRenewalItem>,
     at: u64,
 ) -> Result<Vec<Payment>> {
+    if input.activate_on_first_use {
+        for id in &input.line_ids {
+            for line in doc.lines.iter().chain(&doc.applied_lines).filter(|l| &l.id == id) {
+                let entry = line.hops.first().and_then(|h| doc.nodes.iter().find(|n| n.id == h.node_id)).context("入口节点不存在")?;
+                require_entry_agent_first_use(entry)?;
+            }
+        }
+    }
     let mut records = Vec::with_capacity(items.len());
     let mut updates = Vec::with_capacity(items.len());
     for mut item in items {
-        let previous = rental::renew(&mut item.lease, &input.term, at)?;
+        let previous = rental::renew_with_options(
+            &mut item.lease,
+            &input.term,
+            input.custom_days,
+            input.activate_on_first_use,
+            at,
+        )?;
         records.push(Payment {
             id: id(),
             request_id: input.request_id.clone(),
@@ -232,7 +276,11 @@ fn apply_resolved_renewal(
             customer_id: item.customer_id,
             line_name: item.line_name,
             customer_name: item.customer_name,
-            term: input.term.clone(),
+            term: if input.term == "days" {
+                format!("days:{}", input.custom_days.unwrap_or(0))
+            } else {
+                input.term.clone()
+            },
             months,
             amount_fen: item.amount_fen,
             created: at,
@@ -301,6 +349,7 @@ fn pending_order(doc: &mut Document, input: &RenewalInput, at: u64, actor: Optio
             amount_fen: item.amount_fen,
             started_at: item.lease.started_at,
             expires_at: item.lease.expires_at,
+            activation_nonce: item.lease.activation_nonce,
         })
         .collect();
     let order = RentalOrder {
@@ -311,6 +360,8 @@ fn pending_order(doc: &mut Document, input: &RenewalInput, at: u64, actor: Optio
         confirmed_at: 0,
         cancelled_at: 0,
         term: input.term.clone(),
+        custom_days: input.custom_days,
+        activate_on_first_use: input.activate_on_first_use,
         amounts: input.amounts.clone(),
         note: input.note.clone(),
         items,
@@ -335,8 +386,12 @@ fn renew_ordered(doc: &mut Document, input: &RenewalInput, at: u64, actor: Optio
         for (item, current) in existing.items.iter().zip(resolved.iter()) {
             ensure!(current.lease.customer_id == item.customer_id, "订单客户归属已变化，请取消订单后重新核对");
             ensure!(current.quoted_fen == item.quoted_fen, "订单报价已变化，请取消订单后重新核对");
-            ensure!(current.lease.started_at == item.started_at && current.lease.expires_at == item.expires_at,
-                "订单权益已变化，请先核对是否已收款或续费，再取消重建");
+            ensure!(
+                current.lease.started_at == item.started_at
+                    && current.lease.expires_at == item.expires_at
+                    && current.lease.activation_nonce == item.activation_nonce,
+                "订单权益已变化，请先核对是否已收款或续费，再取消重建"
+            );
         }
         existing.id.clone()
     } else {
@@ -351,6 +406,7 @@ fn renew_ordered(doc: &mut Document, input: &RenewalInput, at: u64, actor: Optio
                 amount_fen: item.amount_fen,
                 started_at: item.lease.started_at,
                 expires_at: item.lease.expires_at,
+                activation_nonce: item.lease.activation_nonce,
             })
             .collect();
         let id = id();
@@ -362,6 +418,8 @@ fn renew_ordered(doc: &mut Document, input: &RenewalInput, at: u64, actor: Optio
             confirmed_at: 0,
             cancelled_at: 0,
             term: input.term.clone(),
+            custom_days: input.custom_days,
+            activate_on_first_use: input.activate_on_first_use,
             amounts: input.amounts.clone(),
             note: input.note.clone(),
             items,
@@ -393,7 +451,8 @@ pub async fn confirm_order(State(app): State<App>, Path(id): Path<String>, axum:
     let value = edit(&app, |doc| {
         let order = doc.rental_orders.iter().find(|o| o.id == id).context("订单不存在")?.clone();
         let input = RenewalInput { line_ids: order.items.iter().map(|i| i.line_id.clone()).collect(),
-            term: order.term, amounts: order.amounts, note: order.note, request_id: order.request_id };
+            term: order.term, custom_days: order.custom_days, activate_on_first_use: order.activate_on_first_use,
+            amounts: order.amounts, note: order.note, request_id: order.request_id };
         let payments = renew_ordered(doc, &input, now(), Some(&actor))?;
         Ok(json!({"ok":true,"payments":payments}))
     })?;
@@ -503,7 +562,7 @@ fn results(doc: &Document, ids: &[String]) -> Value {
 pub struct OperationInput {
     line_ids: Vec<String>,
     action: String,
-    limits: Option<Limits>,
+    limits: Option<LimitsInput>,
 }
 fn remove_selected(doc: &mut Document, ids: &[String]) -> Result<()> {
     selection(doc, ids)?;
@@ -600,9 +659,25 @@ fn unlimited(doc: &mut Document, ids: &[String], at: u64) -> Result<()> {
         }
         lease.expires_at = 0;
         lease.paid_months = 0;
+        lease.pending_days = 0;
+        lease.pending_months = 0;
     }
     patch_deployed_specs(doc, DeployedPatch::Lease(ids))
 }
+pub async fn operate_route(
+    state: State<App>,
+    scopes: Option<Extension<chain_panel::security::AutomationScopes>>,
+    Json(input): Json<OperationInput>,
+) -> ApiResult<Json<Value>> {
+    if let Some(Extension(scopes)) = scopes
+        && input.action == "unlimited"
+        && !scopes.0.contains(&AutomationScope::RentalsWrite)
+    {
+        return Err(error(StatusCode::FORBIDDEN, "设为无限期需要 rentals:write 作用域"));
+    }
+    operate(state, Json(input)).await
+}
+
 pub async fn operate(
     State(app): State<App>,
     Json(input): Json<OperationInput>,
@@ -621,17 +696,29 @@ pub async fn operate(
                 }
                 patch_deployed_specs(doc, DeployedPatch::Enabled(&input.line_ids, input.action == "enable"))?;
             }
-            "limits" => {
-                let limits = input.limits.as_ref().context("请填写额度和限速")?;
-                for line in doc
-                    .lines
-                    .iter_mut()
-                    .filter(|l| input.line_ids.contains(&l.id))
-                {
-                    line.limits = limits.clone();
-                    chain_panel::access::validate_line(line)?;
+            "limits" | "reset_quota" => {
+                let targets = doc.lines.iter_mut().filter(|l| input.line_ids.contains(&l.id));
+                let patch = if input.action == "limits" {
+                    let limits = input.limits.as_ref().context("请填写额度和限速")?;
+                    for line in targets {
+                        line.limits = limits.apply_to(&line.limits);
+                        chain_panel::access::validate_line(line)?;
+                    }
+                    DeployedPatch::Limits(&input.line_ids, limits)
+                } else {
+                    let at = now();
+                    for line in targets {
+                        line.limits.quota_reset_at = at.max(line.limits.quota_reset_at.saturating_add(1));
+                    }
+                    DeployedPatch::ResetQuota(&input.line_ids)
+                };
+                patch_deployed_specs(doc, patch)?;
+                for line in doc.lines.iter().chain(&doc.applied_lines).filter(|l| input.line_ids.contains(&l.id)) {
+                    if line.limits.quota_cycle == QuotaCycle::OneTime || line.limits.quota_reset_at > 0 {
+                        let entry = line.hops.first().and_then(|h| doc.nodes.iter().find(|n| n.id == h.node_id)).context("入口节点不存在")?;
+                        require_entry_agent(entry, false, false, false, true)?;
+                    }
                 }
-                patch_deployed_specs(doc, DeployedPatch::Limits(&input.line_ids, limits))?;
             }
             "delete" => remove_selected(doc, &input.line_ids)?,
             "unlimited" => unlimited(doc, &input.line_ids, now())?,
@@ -679,6 +766,8 @@ mod tests {
         RenewalInput {
             line_ids: vec!["a".into()],
             term: "monthly".into(),
+            custom_days: None,
+            activate_on_first_use: false,
             amounts: BTreeMap::new(),
             note: "线下收款".into(),
             request_id: "request".into(),
@@ -780,7 +869,7 @@ mod tests {
         doc.rentals.get_mut("a").unwrap().query_token_hash = "original-query-hash".into();
         renew_selected(&mut doc, &input(), 1_800_000_000).unwrap();
         doc.lines[0].enabled = false;
-        doc.lines[0].limits = Limits { monthly_gib: Some(100.0), upload_mbps: Some(20.0), download_mbps: Some(80.0) };
+        doc.lines[0].limits = Limits { monthly_gib: Some(100.0), upload_mbps: Some(20.0), download_mbps: Some(80.0), ..Default::default() };
         doc.lines[0].access.password = "original-proxy-password".into();
         doc.lines[0].hops = serde_json::from_value(json!([{"node_id":"node","port":24443,"uuid":"00000000-0000-4000-8000-000000000001"}])).unwrap();
         let mut node: Node = serde_json::from_value(json!({"id":"node","name":"原节点","host":"proxy.example",
@@ -941,7 +1030,8 @@ mod tests {
         assert_eq!(spec["access_policy"], json!({"original":true}));
         let targets = [published.id.clone()];
         let limits = doc.lines[0].limits.clone();
-        patch_deployed_specs(&mut doc, DeployedPatch::Limits(&targets, &limits)).unwrap();
+        let update = serde_json::from_value(json!(limits)).unwrap();
+        patch_deployed_specs(&mut doc, DeployedPatch::Limits(&targets, &update)).unwrap();
         assert_eq!(doc.applied_lines[0].limits, limits);
         assert_eq!(doc.applied_lines[0].enabled, published.enabled);
         doc.lines[0].limits.download_mbps = Some(16.0);
@@ -950,6 +1040,77 @@ mod tests {
         assert_eq!(spec["enabled"], false);
         assert_eq!(spec["limits"], json!(limits));
         assert_eq!(doc.applied_lines[0].chain, published.chain);
+    }
+
+    #[tokio::test]
+    async fn quota_reset_batch_is_atomic_and_edits_keep_each_lines_reset() {
+        let directory = tempfile::tempdir().unwrap();
+        let app = fleet_api::tests::app(directory.path());
+        let (mut doc, _) = plan_fixture();
+        for (i, node) in doc.nodes.iter_mut().enumerate() {
+            node.seen = now();
+            node.report.system = json!({"quota_cycle_version":if i == 0 { 1 } else { 0 }});
+            let limits = &mut doc.lines[i].limits;
+            limits.monthly_gib = Some(50.0);
+            limits.quota_reset_at = now() + 5 + i as u64;
+            doc.applied_lines[i].limits = limits.clone();
+            node.desired.as_mut().unwrap().config["_chain"][0]["limits"] = json!(limits);
+            limits.upload_mbps = Some(9.0); // Unpublished edit.
+        }
+        let old: Vec<_> = doc.lines.iter().map(|l| l.limits.quota_reset_at).collect();
+        app.store.lock().unwrap().doc = doc;
+        let run = |ids: &[&str], action: &str, limits: Option<Value>| operate(State(app.clone()), Json(OperationInput {
+            line_ids:ids.iter().map(|id| id.to_string()).collect(), action:action.into(), limits:limits.map(|v| serde_json::from_value(v).unwrap()),
+        }));
+        assert!(run(&["a", "b"], "reset_quota", None).await.unwrap_err().1.contains("请先升级节点 入口 的 Agent"));
+        {
+            let mut store = app.store.lock().unwrap();
+            assert_eq!(store.doc.lines[0].limits.quota_reset_at, old[0]);
+            assert_eq!(store.doc.nodes[0].desired.as_ref().unwrap().revision, "before");
+            store.doc.nodes[1].report.system["quota_cycle_version"] = json!(1);
+        }
+        let _ = run(&["a", "b"], "reset_quota", None).await.unwrap();
+        let _ = run(&["a"], "reset_quota", None).await.unwrap();
+        let stamps = {
+            let store = app.store.lock().unwrap();
+            let doc = &store.doc;
+            let stamps: Vec<_> = doc.lines.iter().map(|l| l.limits.quota_reset_at).collect();
+            assert!(stamps[0] >= old[0] + 2 && stamps[1] > old[1]);
+            for (i, line) in doc.applied_lines.iter().enumerate() {
+                assert_eq!(line.limits.quota_reset_at, stamps[i]);
+                assert_eq!(line.limits.upload_mbps, None);
+                let spec = &doc.nodes[i].desired.as_ref().unwrap().config["_chain"][0];
+                assert_eq!(spec["limits"], json!(line.limits));
+                assert_eq!(spec["unchanged"], "original-path");
+            }
+            stamps
+        };
+        let _ = run(&["a", "b"], "limits", Some(json!({"upload_mbps":7}))).await.unwrap();
+        {
+            let mut store = app.store.lock().unwrap();
+            let doc = &mut store.doc;
+            let update = json!({"id":"a","name":"edited","hops":doc.lines[0].hops,"limits":{"upload_mbps":8.0}});
+            let saved = put_line(doc, serde_json::from_value(update).unwrap()).unwrap();
+            assert_eq!(saved.limits.quota_reset_at, stamps[0]);
+            for (i, line) in doc.applied_lines.iter().enumerate() {
+                assert_eq!(line.limits.quota_reset_at, stamps[i]);
+                assert_eq!(doc.nodes[i].desired.as_ref().unwrap().config["_chain"][0]["limits"]["quota_reset_at"], stamps[i]);
+            }
+        }
+        let _ = run(&["a"], "limits", Some(json!({"quota_cycle":"one_time"}))).await.unwrap();
+        let current = || app.store.lock().unwrap().doc.applied_lines[0].limits.clone();
+        let initial_pack_reset = current().quota_reset_at;
+        assert_eq!(current().quota_cycle, QuotaCycle::OneTime);
+        assert!(initial_pack_reset > 0);
+        let _ = run(&["a"], "reset_quota", None).await.unwrap();
+        let reset = current().quota_reset_at;
+        assert!(reset > initial_pack_reset);
+        let _ = run(&["a", "b"], "limits", Some(json!({"download_mbps":5}))).await.unwrap();
+        assert_eq!((current().quota_cycle, current().quota_reset_at), (QuotaCycle::OneTime, reset));
+        let _ = run(&["a"], "limits", Some(json!({"quota_cycle":"monthly"}))).await.unwrap();
+        assert_eq!((current().quota_cycle, current().quota_reset_at), (QuotaCycle::Monthly, 0));
+        let _ = run(&["a"], "limits", Some(json!({"quota_cycle":"one_time"}))).await.unwrap();
+        assert!(current().quota_reset_at >= now().saturating_sub(2) && current().quota_reset_at > 1, "切回一次性额度不得复用旧账本起点 1");
     }
 
     #[tokio::test]
@@ -1045,5 +1206,88 @@ mod tests {
         assert_eq!(serde_json::to_value(&doc.rentals).unwrap(), lease);
         assert_eq!(serde_json::to_value(&doc.customer_ledgers).unwrap(), ledger);
         assert_eq!(doc.payments[0].amount_fen, payment.amount_fen);
+    }
+
+    #[tokio::test]
+    async fn first_use_day_card_order_and_exit_group_api_preserve_invariants() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = fleet_api::tests::app(dir.path());
+        let (mut doc, _) = plan_fixture();
+        let key = doc.customer_plans.remove(0).key();
+        let lease = doc.rentals.remove(&key).unwrap();
+        doc.rentals.insert("a".into(), lease);
+        doc.nodes[0].seen = now();
+        doc.externals = vec![
+            External { id: "e1".into(), name: "JP1".into(), url: "trojan://secret1@jp1.example:443?sni=jp1.example".into() },
+            External { id: "e2".into(), name: "JP2".into(), url: "trojan://secret2@jp2.example:443?sni=jp2.example".into() },
+        ];
+        app.store.lock().unwrap().doc = doc;
+
+        let finance = Actor { id: "finance".into(), name: "财务".into(), role: Role::Finance };
+        let req = RenewalInput {
+            request_id: "req-day-card-1".into(),
+            line_ids: vec!["a".into()],
+            term: "days".into(),
+            custom_days: Some(7),
+            activate_on_first_use: true,
+            amounts: BTreeMap::from([("a".into(), 990)]),
+            note: "7天预制卡".into(),
+        };
+        let Json(order) = create_order(State(app.clone()), Extension(finance.clone()), Json(req)).await.unwrap();
+        let order_id = order["id"].as_str().unwrap().to_owned();
+        // Old agent without first_use_rental_version must be rejected at confirm time!
+        assert!(confirm_order(State(app.clone()), Path(order_id.clone()), Extension(finance.clone())).await.unwrap_err().1.contains("请先升级节点"));
+        app.store.lock().unwrap().doc.nodes[0].report.system = json!({"first_use_rental_version": 1});
+        let Json(confirmed) = confirm_order(State(app.clone()), Path(order_id), Extension(finance)).await.unwrap();
+        assert_eq!(confirmed["payments"][0]["term"], "days:7");
+        let nonce = {
+            let mut store = app.store.lock().unwrap();
+            let r = &store.doc.rentals["a"];
+            assert!(r.awaiting_first_use() && r.pending_days == 7 && r.expires_at == 0);
+            let spec = &store.doc.nodes[0].desired.as_ref().unwrap().config["_chain"][0];
+            assert_eq!(spec["lease"]["pending_days"], 7);
+            let nonce = r.activation_nonce;
+            let activated_at = now() - 5;
+            store.doc.nodes[0].report.traffic.insert("a".into(), Traffic {
+                activated_nonce: nonce,
+                activated_at,
+                ..Default::default()
+            });
+            assert!(crate::materialize_node_first_use(&mut store.doc, 0, now()).unwrap());
+            let r = &store.doc.rentals["a"];
+            assert!(!r.awaiting_first_use());
+            assert_eq!(r.started_at, activated_at);
+            assert_eq!(r.expires_at, activated_at + 7 * 86_400);
+            assert_eq!(store.doc.nodes[0].desired.as_ref().unwrap().config["_chain"][0]["lease"]["expires_at"], activated_at + 7 * 86_400);
+            nonce
+        };
+        assert!(nonce > 0);
+
+        // ExitGroup CRUD + resource pool split protection
+        let Json(group) = crate::save_exit_group(State(app.clone()), Json(crate::ExitGroupInput {
+            id: None,
+            name: "日本主备组".into(),
+            strategy: ExitStrategy::Failover,
+            external_ids: vec!["e1".into(), "e2".into()],
+            check_url: default_exit_check_url(),
+            interval_secs: 180,
+        })).await.unwrap();
+        let gid = group["id"].as_str().unwrap().to_owned();
+        // Attempting to put only e1 into a resource pool must fail because e1 & e2 share ExitGroup!
+        let bad_pool = chain_panel::resources::Resource {
+            id: String::new(),
+            name: "Pool-Only-E1".into(),
+            members: vec!["external:e1".into()],
+            ..Default::default()
+        };
+        let split_err = edit(&app, |d| {
+            d.resources.resources.push(bad_pool.clone());
+            for g in d.exit_groups.iter().chain(&d.applied_exit_groups) {
+                chain_panel::compiler::validate_exit_group(d, g)?;
+            }
+            Ok(())
+        });
+        assert!(split_err.is_err());
+        assert_eq!(crate::remove_exit_group(State(app), Path(gid)).await.unwrap().0["ok"], true);
     }
 }

@@ -1,7 +1,9 @@
 import { useCallback, useEffect, useState, type ReactNode } from "react";
 import {
+  Code2,
   KeyRound,
   Fingerprint,
+  Plus,
   Smartphone,
   ShieldCheck,
   Trash2,
@@ -32,7 +34,7 @@ import {
 import { QR, SubscriptionFields, SubscriptionRecords, subscriptionSettings, useRoutingProfiles } from "./access-dialog";
 import { api } from "../api";
 import { registerPasskey } from "../passkey";
-import type { PanelState, SecurityAudit } from "../types";
+import type { AutomationScope, AutomationToken, PanelState, SecurityAudit } from "../types";
 
 type Member = {
   id: string;
@@ -607,6 +609,8 @@ export function SecuritySettings({
 
       <Members otp={security.totp_enabled} />
 
+      <AutomationTokens otp={security.totp_enabled} />
+
       <Card>
         <CardHeader>
           <CardHeading className="flex items-center gap-1.5 space-y-0">
@@ -706,5 +710,261 @@ export function SecuritySettings({
 
       {modal}
     </div>
+  );
+}
+
+const SCOPE_META: { id: AutomationScope; label: string; desc: string }[] = [
+  { id: "state:read", label: "状态只读 (state:read)", desc: "读取节点健康、流量与监控摘要（不含连接密钥）" },
+  { id: "lines:write", label: "线路与落地 (lines:write)", desc: "创建 / 幂等克隆 / 启停 / 发布代理线路与外部落地" },
+  { id: "subscriptions:write", label: "订阅管理 (subscriptions:write)", desc: "创建、更新、重置与撤销订阅链接" },
+  { id: "rentals:write", label: "客户与租期 (rentals:write)", desc: "维护客户档案、订单创建 / 确认收款与租期续费" },
+];
+
+function AutomationTokens({ otp }: { otp: boolean }) {
+  const [tokens, setTokens] = useState<AutomationToken[] | null>(null);
+  const [error, setError] = useState("");
+  const [modal, setModal] = useState<ReactNode>(null);
+  const close = () => setModal(null);
+
+  const load = useCallback(async () => {
+    try {
+      const value = await api<{ tokens: AutomationToken[] }>("/security/automation-tokens");
+      setTokens(value.tokens);
+      setError("");
+    } catch (e) {
+      setError(errorText(e));
+    }
+  }, []);
+
+  useEffect(() => {
+    void load();
+  }, [load]);
+
+  const nowSec = Math.floor(Date.now() / 1000);
+  const baseUrl = location.origin;
+  const curlExample = `# 1. 读取面板状态摘要\ncurl -fsSL -H "Authorization: Bearer cat_替换为你的令牌" "${baseUrl}/api/state"\n\n# 2. 幂等创建代理线路（写请求需附带 X-Chain-Request: 1；相同 request_id 超时重试不会重复建线）\ncurl -fsSL -X POST "${baseUrl}/api/lines" \\\n  -H "Authorization: Bearer cat_替换为你的令牌" \\\n  -H "X-Chain-Request: 1" \\\n  -H "Content-Type: application/json" \\\n  -d '{"request_id":"order-10001","name":"客户专线","hops":[{"node_id":"替换为节点ID"}],"access":{"protocol":"vless","reality":{"target":"www.microsoft.com:443","server_name":"www.microsoft.com"}}}'\n\n# 3. 应用待发布配置\ncurl -fsSL -X POST "${baseUrl}/api/publish" -H "Authorization: Bearer cat_替换为你的令牌" -H "X-Chain-Request: 1"`;
+
+  return (
+    <Card>
+      <CardHeader className="gap-3">
+        <CardHeading className="flex items-center gap-1.5 space-y-0">
+          <Code2 className="size-4 text-primary" />
+          <CardTitle>自动化 API 令牌与接口速查</CardTitle>
+          <InfoTip>
+            按最小权限签发带有效期的 Bearer 令牌，供发卡系统、探针面板或运维脚本调用；安全配置与多节点总控管理接口始终禁止令牌访问，所有写操作记入操作审计。
+          </InfoTip>
+        </CardHeading>
+        <CardToolbar>
+          <Button
+            size="sm"
+            variant="outline"
+            onClick={() =>
+              setModal(
+                <CreateAutomationTokenModal
+                  otp={otp}
+                  close={close}
+                  created={async (record, raw) => {
+                    await load();
+                    setModal(
+                      <Modal
+                        title="自动化 API 令牌（仅显示一次）"
+                        description={record.name}
+                        close={close}
+                      >
+                        <p className="muted">
+                          请立即复制保存。关闭窗口后仅保留哈希摘要，无法再次查看明文令牌。
+                        </p>
+                        <pre className="secret">{raw}</pre>
+                        <CopyButton value={raw} label="复制 API 令牌" />
+                      </Modal>,
+                    );
+                  }}
+                />,
+              )
+            }
+          >
+            <Plus />
+            签发 API 令牌
+          </Button>
+        </CardToolbar>
+      </CardHeader>
+
+      <CardContent className="space-y-4">
+        {error && (
+          <p role="alert" className="text-xs text-destructive">
+            {error}
+          </p>
+        )}
+        {tokens === null ? (
+          <p className="muted">正在读取 API 令牌列表…</p>
+        ) : !tokens.length ? (
+          <p className="muted">暂未签发自动化 API 令牌。</p>
+        ) : (
+          <div className="space-y-2">
+            {tokens.map((tok) => {
+              const expired = !tok.revoked_at && tok.expires_at > 0 && tok.expires_at <= nowSec;
+              return (
+                <div
+                  key={tok.id}
+                  className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-border bg-muted/20 px-4 py-3"
+                >
+                  <div className="min-w-0 space-y-1">
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <span className="break-all text-xs font-semibold text-foreground">{tok.name}</span>
+                      <Badge
+                        variant={tok.revoked_at ? "secondary" : expired ? "destructive" : "success"}
+                        appearance="light"
+                        size="xs"
+                      >
+                        {tok.revoked_at ? "已吊销" : expired ? "已过期" : "有效"}
+                      </Badge>
+                      {tok.scopes.map((s) => (
+                        <Badge key={s} variant="primary" appearance="light" size="xs">
+                          {s}
+                        </Badge>
+                      ))}
+                    </div>
+                    <p className="text-[11px] text-muted-foreground tabular-nums">
+                      创建于 {stamp(tok.created_at)}
+                      {" · "}
+                      {tok.expires_at ? `到期 ${stamp(tok.expires_at)}` : "长期有效"}
+                      {tok.last_used_at ? ` · 最近调用 ${stamp(tok.last_used_at)}` : " · 尚未调用"}
+                    </p>
+                  </div>
+                  {!tok.revoked_at && (
+                    <Button
+                      size="sm"
+                      variant="outline"
+                      onClick={() =>
+                        setModal(
+                          <Modal
+                            title="吊销自动化 API 令牌"
+                            description={`确认吊销「${tok.name}」？吊销后使用该令牌的脚本将立即收到 401 拒绝。`}
+                            submit="验证并吊销"
+                            close={close}
+                            action={async (data) => {
+                              await api(`/security/automation-tokens/${encodeURIComponent(tok.id)}/revoke`, "POST", {
+                                token: field(data, "token"),
+                                code: field(data, "code"),
+                              });
+                              await load();
+                              close();
+                            }}
+                          >
+                            <Proof otp={otp} />
+                          </Modal>,
+                        )
+                      }
+                    >
+                      吊销
+                    </Button>
+                  )}
+                </div>
+              );
+            })}
+          </div>
+        )}
+
+        <details className="details">
+          <summary>内置 API 权限对照与幂等调用示例</summary>
+          <div className="mt-3.5 space-y-3 text-xs text-muted-foreground">
+            <p>
+              调用方式：在 HTTP 请求头携带{" "}
+              <code className="rounded bg-card px-1.5 py-0.5 font-mono text-[11px] text-foreground">
+                Authorization: Bearer cat_...
+              </code>
+              ，非 GET 写操作同步携带{" "}
+              <code className="rounded bg-card px-1.5 py-0.5 font-mono text-[11px] text-foreground">
+                X-Chain-Request: 1
+              </code>
+              。
+            </p>
+            <ul className="space-y-1">
+              {SCOPE_META.map((s) => (
+                <li key={s.id}>
+                  <strong className="text-foreground">{s.label}</strong>：{s.desc}
+                </li>
+              ))}
+            </ul>
+            <pre className="mono max-h-56 overflow-auto whitespace-pre-wrap break-all rounded-lg bg-zinc-950 p-3 text-[11px] leading-relaxed text-zinc-200">
+              {curlExample}
+            </pre>
+            <CopyButton size="sm" value={curlExample} label="复制 curl 示例" />
+          </div>
+        </details>
+      </CardContent>
+      {modal}
+    </Card>
+  );
+}
+
+function CreateAutomationTokenModal({
+  otp,
+  close,
+  created,
+}: {
+  otp: boolean;
+  close: () => void;
+  created: (record: AutomationToken, token: string) => Promise<void>;
+}) {
+  const [scopes, setScopes] = useState<AutomationScope[]>(["state:read"]);
+  const toggleScope = (scope: AutomationScope, checked: boolean) => {
+    setScopes((prev) => (checked ? [...new Set([...prev, scope])] : prev.filter((item) => item !== scope)));
+  };
+  return (
+    <Modal
+      title="签发自动化 API 令牌"
+      submit="验证并签发"
+      close={close}
+      action={async (data) => {
+        if (!scopes.length) throw new Error("请至少勾选一项 API 作用域。");
+        const days = Number(field(data, "expires_in_days"));
+        const res = await api<{ record: AutomationToken; token: string }>(
+          "/security/automation-tokens",
+          "POST",
+          {
+            name: field(data, "name"),
+            scopes,
+            expires_in_days: days > 0 ? days : null,
+            token: field(data, "token"),
+            code: field(data, "code"),
+          },
+        );
+        await created(res.record, res.token);
+      }}
+    >
+      <div className="grid gap-3.5 sm:grid-cols-2">
+        <Field label="令牌用途名称">
+          <Input name="name" placeholder="例如：发卡机器人 / 状态大屏" maxLength={80} required />
+        </Field>
+        <Field label="有效期">
+          <select name="expires_in_days" className="select" defaultValue="90">
+            <option value="30">30 天</option>
+            <option value="90">90 天（推荐）</option>
+            <option value="365">365 天</option>
+            <option value="0">长期有效（手动吊销）</option>
+          </select>
+        </Field>
+      </div>
+      <Field label="授权作用域（最小权限原则）">
+        <div className="space-y-2 rounded-xl border border-border bg-muted/20 p-3">
+          {SCOPE_META.map((item) => (
+            <label key={item.id} className="flex items-start gap-2 text-xs">
+              <input
+                type="checkbox"
+                className="mt-0.5"
+                checked={scopes.includes(item.id)}
+                onChange={(e) => toggleScope(item.id, e.target.checked)}
+              />
+              <span>
+                <strong className="text-foreground">{item.label}</strong>
+                <span className="block text-[11px] text-muted-foreground">{item.desc}</span>
+              </span>
+            </label>
+          ))}
+        </div>
+      </Field>
+      <Proof otp={otp} />
+    </Modal>
   );
 }

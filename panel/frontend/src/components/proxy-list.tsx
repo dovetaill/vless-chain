@@ -7,6 +7,7 @@ import {
   Activity,
   Ban,
   CheckCircle2,
+  Copy,
   Download,
   FileText,
   Gauge,
@@ -158,7 +159,7 @@ export function ExportDialog({
 
 const PAGE_SIZE = 50;
 type ProxyDialog = {
-  kind: "remove" | "unlimited" | "renew" | "limits" | "export" | "subscription" | "rental" | "query" | "diagnostics" | "countries";
+  kind: "remove" | "unlimited" | "reset_quota" | "disable_expired" | "renew" | "limits" | "export" | "subscription" | "rental" | "query" | "diagnostics" | "countries";
   ids: string[];
   bulk: boolean;
 };
@@ -167,6 +168,7 @@ export function ProxyList({
   state,
   saved,
   edit,
+  clone,
   create,
   share,
   probe,
@@ -177,6 +179,7 @@ export function ProxyList({
   state: PanelState;
   saved: () => Promise<void>;
   edit: (line: Line) => void;
+  clone: (line: Line) => void;
   create: () => void;
   share: (line: Line) => void;
   probe: (line: Line) => void;
@@ -210,6 +213,12 @@ export function ProxyList({
   };
 
   const all = state.lines;
+  const expiredEnabled = all.filter(
+    (line) =>
+      line.enabled &&
+      !line.customer_plan_id &&
+      (line.rental_status === "expired" || line.rental_status === "quota_exhausted"),
+  );
   const lines = all.filter(
     (line) =>
       matchesLine(line, state, search) &&
@@ -218,7 +227,9 @@ export function ProxyList({
       (!attention ||
         (attention === "expiring"
           ? expiringSoon(line, state.time)
-          : lowQuota(line))),
+          : attention === "expired_or_exhausted"
+            ? line.rental_status === "expired" || line.rental_status === "quota_exhausted"
+            : lowQuota(line))),
   );
   const usageRatio = (l: Line) => l.traffic && l.limits.monthly_gib
     ? (l.traffic.charged ?? l.traffic.upload + l.traffic.download) / (l.limits.monthly_gib * 1024 ** 3) : -1;
@@ -278,12 +289,32 @@ export function ProxyList({
         lineId={line.id} canSyncTime={admin} close={close} />;
       default: {
         const deleting = modal.kind === "remove";
+        const resetting = modal.kind === "reset_quota";
+        const disablingExpired = modal.kind === "disable_expired";
+        const title = disablingExpired
+          ? "停用到期 / 耗尽线路"
+          : resetting
+            ? "重置当期流量"
+            : deleting
+              ? "删除代理"
+              : "设为无限期";
         return (
-          <Modal title={`${deleting ? "删除代理" : "设为无限期"} · ${targets.length} 条`}
-            description={deleting ? "删除所选代理并撤销其查询链接；同机其余代理可能短暂重连。" : "移除到期时间限制并同步，保持当前流量额度与限速设置。"}
-            submit={deleting ? "确认删除并下发" : "确认设为无限期并下发"} close={close}
+          <Modal title={`${title} · ${targets.length} 条`}
+            description={
+              disablingExpired
+                ? "确认批量停用以下已到期或额度用尽的独立代理？共享套餐成员不受影响，续费后可随时重新启用。"
+                : resetting
+                  ? "确认将所选线路当期已用流量清零？此操作无法撤销。"
+                  : deleting
+                    ? "删除所选代理并撤销其查询链接；同机其余代理可能短暂重连。"
+                    : "移除到期时间限制并同步，保持当前流量额度与限速设置。"
+            }
+            submit={`确认${title}并下发`} close={close}
             action={async () => {
-              await api("/lines/operate", "POST", { line_ids: targets.map((l) => l.id), action: deleting ? "delete" : "unlimited" });
+              await api("/lines/operate", "POST", {
+                line_ids: targets.map((l) => l.id),
+                action: deleting ? "delete" : disablingExpired ? "disable" : modal.kind,
+              });
               await completed();
               close();
             }}>
@@ -311,8 +342,13 @@ export function ProxyList({
             {lines.length} / {all.length}
           </Badge>
         </CardHeading>
-        {admin && !remote && <CardToolbar>
-          <Button size="sm" variant="outline" onClick={() => setYamlOpen(true)}><FileText />地区源码 (YAML)</Button>
+        {admin && (!remote || expiredEnabled.length > 0) && <CardToolbar className="flex-wrap">
+          {expiredEnabled.length > 0 && (
+            <Button size="sm" variant="outline" disabled={disabled} onClick={() => openDialog("disable_expired", expiredEnabled, true)}>
+              <Ban />停用到期 / 耗尽 ({expiredEnabled.length})
+            </Button>
+          )}
+          {!remote && <Button size="sm" variant="outline" onClick={() => setYamlOpen(true)}><FileText />地区源码 (YAML)</Button>}
         </CardToolbar>}
       </CardHeader>
 
@@ -421,6 +457,7 @@ export function ProxyList({
           <option value="">到期与余量</option>
           <option value="expiring">7 天内到期</option>
           <option value="low">余量 ≤10%</option>
+          <option value="expired_or_exhausted">已到期 / 额度耗尽</option>
         </select>
         <select className="select w-auto" aria-label="代理排序" value={sort} onChange={(e) => { setSort(e.target.value); setPage(1); }}>
           <option value="">默认排序</option>
@@ -526,6 +563,8 @@ export function ProxyList({
               额度 / 限速
             </Button>
           )}
+          {admin && <Button variant="outline" size="sm" disabled={disabled}
+            onClick={() => openDialog("reset_quota", chosen, true)}>重置当期流量</Button>}
           {admin && (
             <>
               <Button
@@ -762,6 +801,9 @@ export function ProxyList({
                                     <Gauge />
                                     调整额度 / 限速
                                   </DropdownMenuItem>
+                                  <DropdownMenuItem onSelect={() => openDialog("reset_quota", [line])}>
+                                    重置当期流量
+                                  </DropdownMenuItem>
                                   {!line.customer_plan_id && (
                                     <DropdownMenuItem
                                       onSelect={() => openDialog("unlimited", [line])}
@@ -804,6 +846,10 @@ export function ProxyList({
                                   >
                                     <Pencil />
                                     编辑代理配置
+                                  </DropdownMenuItem>
+                                  <DropdownMenuItem onSelect={() => clone(line)}>
+                                    <Copy />
+                                    克隆代理
                                   </DropdownMenuItem>
                                 </>
                               )}
